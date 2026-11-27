@@ -437,6 +437,7 @@ export class World {
     const ctrl = new VrmAvatarController(vrm);
     ctrl.setupLocalFirstPerson();
     this.localRoot.add(vrm.scene);
+    ctrl.resetSpringBones();
     this.localVrm = ctrl;
     if (this.localNameTag) {
       this.localNameTag.sprite.position.y = ctrl.headHeight;
@@ -623,6 +624,7 @@ export class World {
       current.placeholder.visible = false;
       const ctrl = new VrmAvatarController(vrm);
       current.root.add(vrm.scene);
+      ctrl.resetSpringBones();
       current.vrmCtrl = ctrl;
       current.nameTag.sprite.position.y = ctrl.headHeight;
       if (current.audioNode) {

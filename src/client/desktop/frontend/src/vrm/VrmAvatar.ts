@@ -320,11 +320,31 @@ export async function repairVrmExpressionBinds(gltf: GLTF, vrm: VRM): Promise<vo
   }
 }
 
+function deduplicateSpringBoneJoints(vrm: VRM): void {
+  const sb = vrm.springBoneManager;
+  if (!sb) return;
+  const seenBones = new Set<THREE.Object3D>();
+  const duplicates = [];
+  for (const joint of sb.joints) {
+    if (seenBones.has(joint.bone)) {
+      duplicates.push(joint);
+    } else {
+      seenBones.add(joint.bone);
+    }
+  }
+  for (const dup of duplicates) {
+    sb.deleteJoint(dup);
+  }
+}
+
 function prepareVrm(vrm: VRM): void {
   VRMUtils.removeUnnecessaryVertices(vrm.scene);
   VRMUtils.combineSkeletons(vrm.scene);
   // Align VRM 0.x models to face +Z so VRM 0.x and VRM 1.0 share identical orientation.
   VRMUtils.rotateVRM0(vrm);
+  deduplicateSpringBoneJoints(vrm);
+  vrm.scene.updateMatrixWorld(true);
+  vrm.springBoneManager?.reset();
 
   vrm.scene.traverse((obj) => {
     obj.frustumCulled = false;
@@ -340,6 +360,10 @@ function prepareVrm(vrm: VRM): void {
  * or remote VMC pose playback with smooth interpolation.
  */
 export class VrmAvatarController {
+  // VRM SpringBone Verlet integrator assumes a fixed 60 Hz step (dragForce is applied per step).
+  private static readonly SPRING_FIXED_DT = 1 / 60;
+  private static readonly MAX_SPRING_SUBSTEPS = 4;
+
   public readonly vrm: VRM;
   private readonly isVrm0: boolean;
   private mixer: THREE.AnimationMixer;
@@ -347,6 +371,11 @@ export class VrmAvatarController {
   private vrmaPaused = false;
   private vrmaName = "";
   private restHipsPos = new THREE.Vector3(0, 0.9, 0);
+
+  // Fixed-timestep SpringBone accumulator + render-frame slerp cache
+  private springAccumulator = 0;
+  private springPrevQuats = new Map<THREE.Object3D, THREE.Quaternion>();
+  private springCurrQuats = new Map<THREE.Object3D, THREE.Quaternion>();
 
   // Remote VMC interpolation targets
   private targetBoneQuats = new Map<VRMHumanBoneName, THREE.Quaternion>();
@@ -382,6 +411,102 @@ export class VrmAvatarController {
     this.vrm.update(0);
     this.vrm.scene.updateMatrixWorld(true);
     this.cachedEyeHeight = this.measureRestEyeHeight();
+    this.snapshotSpringQuats();
+  }
+
+  private snapshotSpringQuats(): void {
+    this.springPrevQuats.clear();
+    this.springCurrQuats.clear();
+    const sb = this.vrm.springBoneManager;
+    if (!sb) return;
+    for (const joint of sb.joints) {
+      this.springPrevQuats.set(joint.bone, joint.bone.quaternion.clone());
+      this.springCurrQuats.set(joint.bone, joint.bone.quaternion.clone());
+    }
+  }
+
+  /**
+   * Resets SpringBone tail history to current world-space pose.
+   * Must be called after attaching vrm.scene to a moved/rotated parent root or teleporting.
+   */
+  public resetSpringBones(): void {
+    this.vrm.scene.updateWorldMatrix(true, true);
+    this.vrm.springBoneManager?.reset();
+    this.springAccumulator = 0;
+    this.snapshotSpringQuats();
+  }
+
+  /**
+   * Updates humanoid/expressions/constraints/materials at full render framerate while
+   * stepping SpringBone physics on a deterministic 60 Hz fixed timestep with render-frame
+   * quaternion interpolation so high-refresh (120-240Hz) and low-FPS displays stay stable.
+   */
+  private stepVrm(dt: number): void {
+    this.vrm.humanoid.update();
+    this.vrm.lookAt?.update(dt);
+    this.vrm.expressionManager?.update();
+    this.vrm.nodeConstraintManager?.update();
+    if (this.vrm.materials) {
+      for (const material of this.vrm.materials) {
+        const updatable = material as unknown as { update?: (delta: number) => void };
+        updatable.update?.(dt);
+      }
+    }
+
+    const sb = this.vrm.springBoneManager;
+    if (!sb || sb.joints.size === 0) return;
+
+    const fixedDt = VrmAvatarController.SPRING_FIXED_DT;
+    const maxStepTime = fixedDt * VrmAvatarController.MAX_SPRING_SUBSTEPS;
+    this.springAccumulator += Math.min(Math.max(dt, 0), maxStepTime);
+
+    if (this.springAccumulator >= fixedDt) {
+      // Restore exact physics-step quaternions before advancing the solver
+      for (const joint of sb.joints) {
+        const curr = this.springCurrQuats.get(joint.bone);
+        if (curr) joint.bone.quaternion.copy(curr);
+      }
+
+      let steps = 0;
+      while (this.springAccumulator >= fixedDt && steps < VrmAvatarController.MAX_SPRING_SUBSTEPS) {
+        for (const joint of sb.joints) {
+          let prev = this.springPrevQuats.get(joint.bone);
+          if (!prev) {
+            prev = new THREE.Quaternion();
+            this.springPrevQuats.set(joint.bone, prev);
+          }
+          prev.copy(joint.bone.quaternion);
+        }
+
+        sb.update(fixedDt);
+
+        for (const joint of sb.joints) {
+          let curr = this.springCurrQuats.get(joint.bone);
+          if (!curr) {
+            curr = new THREE.Quaternion();
+            this.springCurrQuats.set(joint.bone, curr);
+          }
+          curr.copy(joint.bone.quaternion);
+        }
+
+        this.springAccumulator -= fixedDt;
+        steps++;
+      }
+
+      if (this.springAccumulator > fixedDt) {
+        this.springAccumulator = fixedDt;
+      }
+    }
+
+    // Interpolate between previous and current 60 Hz physics ticks for smooth high-Hz rendering
+    const alpha = THREE.MathUtils.clamp(this.springAccumulator / fixedDt, 0, 1);
+    for (const joint of sb.joints) {
+      const prev = this.springPrevQuats.get(joint.bone);
+      const curr = this.springCurrQuats.get(joint.bone);
+      if (prev && curr) {
+        joint.bone.quaternion.copy(prev).slerp(curr, alpha);
+      }
+    }
   }
 
   private measureRestEyeHeight(): number {
@@ -610,7 +735,7 @@ export class VrmAvatarController {
         expr.setValue(name, val);
       }
     }
-    this.vrm.update(dt);
+    this.stepVrm(dt);
   }
 
   private applyLipSync(dt: number): void {
@@ -799,7 +924,7 @@ export class VrmAvatarController {
       }
     }
     this.applyLipSync(dt);
-    this.vrm.update(dt);
+    this.stepVrm(dt);
   }
 
   public dispose(): void {
