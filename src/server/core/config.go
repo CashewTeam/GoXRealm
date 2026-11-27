@@ -7,7 +7,11 @@ import (
 	"path/filepath"
 )
 
-const ServerVersion = "0.2.0-phase5"
+const (
+	ServerVersion     = "0.2.0-phase5"
+	DefaultPort       = 25545
+	DefaultListenAddr = ":25545"
+)
 
 // Config holds persistent server configuration (saved as config.json).
 type Config struct {
@@ -28,7 +32,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		ServerName:          "VRMLanServer",
-		ListenAddr:          ":8080",
+		ListenAddr:          DefaultListenAddr,
 		MaxPlayers:          32,
 		RoomPassword:        "",
 		AvatarCacheDir:      "./cache/avatars",

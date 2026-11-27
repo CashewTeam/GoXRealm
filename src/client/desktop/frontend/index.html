@@ -60,13 +60,14 @@
             </div>
           </div>
 
-          <label class="field">
-            <span>服务器地址 (IP:端口)</span>
-            <div class="input-row">
-              <input id="input-server" type="text" value="127.0.0.1:8080" placeholder="127.0.0.1:8080" required />
+          <div class="field">
+            <span>服务器地址与端口</span>
+            <div class="input-row server-addr-row">
+              <input id="input-server" type="text" value="127.0.0.1" placeholder="127.0.0.1" title="服务器 IP 或域名" required />
+              <input id="input-port" type="number" class="port-input" value="25545" min="1" max="65535" placeholder="25545" title="服务器端口号" required />
               <button id="btn-discover" type="button" class="btn-scan" title="扫描局域网服务器">扫描</button>
             </div>
-          </label>
+          </div>
           <div id="discovered-list" class="discovered-list hidden"></div>
           <label class="field">
             <span>房间密码（可选）</span>

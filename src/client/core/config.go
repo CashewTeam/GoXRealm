@@ -36,7 +36,7 @@ func DefaultClientProfile() ClientProfile {
 	return ClientProfile{
 		UUID:           protocol.NewUUIDv4(),
 		Name:           fmt.Sprintf("Player-%03d", 100+rand.IntN(900)),
-		LastServerAddr: "127.0.0.1:8080",
+		LastServerAddr: "127.0.0.1:25545",
 		UpdatedAt:      time.Now().UnixMilli(),
 	}
 }
@@ -56,7 +56,7 @@ func (c *ClientProfile) Normalize() {
 	}
 	c.LastServerAddr = strings.TrimSpace(c.LastServerAddr)
 	if c.LastServerAddr == "" {
-		c.LastServerAddr = "127.0.0.1:8080"
+		c.LastServerAddr = "127.0.0.1:25545"
 	}
 	c.AvatarPlainHash = strings.ToLower(strings.TrimSpace(c.AvatarPlainHash))
 	if c.AvatarPlainHash != "" && !IsValidSHA256(c.AvatarPlainHash) {

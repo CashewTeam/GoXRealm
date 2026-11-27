@@ -513,6 +513,18 @@ body {
   color: #8cc4ff !important;
 }
 
+.server-addr-row input#input-server {
+  flex: 1;
+  min-width: 0;
+}
+
+.port-input {
+  width: 84px !important;
+  flex: 0 0 84px !important;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .field-header {
   display: flex;
   align-items: center;

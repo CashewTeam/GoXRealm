@@ -339,7 +339,7 @@ func detectLANAddresses(boundAddr, fallbackListen string) []string {
 	}
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil || port == "" {
-		port = "8080"
+		port = "25545"
 	}
 
 	var out []string

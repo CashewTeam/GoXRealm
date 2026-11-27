@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,8 @@ type ServerApp struct {
 
 	// Editable config form fields (string-bound for crisp native TextInput editing)
 	cfgServerName      string
-	cfgListenAddr      string
+	cfgListenHost      string
+	cfgListenPort      string
 	cfgMaxPlayers      string
 	cfgRoomPassword    string
 	cfgAvatarCacheDir  string
@@ -75,7 +77,17 @@ func NewServerApp(ctrl *ServerController) *ServerApp {
 
 func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	a.cfgServerName = cfg.ServerName
-	a.cfgListenAddr = cfg.ListenAddr
+	host, port, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr))
+	if err == nil && port != "" {
+		a.cfgListenHost = host
+		a.cfgListenPort = port
+	} else {
+		a.cfgListenHost = ""
+		a.cfgListenPort = strings.TrimPrefix(strings.TrimSpace(cfg.ListenAddr), ":")
+		if a.cfgListenPort == "" {
+			a.cfgListenPort = strconv.Itoa(core.DefaultPort)
+		}
+	}
 	a.cfgMaxPlayers = strconv.Itoa(cfg.MaxPlayers)
 	a.cfgRoomPassword = cfg.RoomPassword
 	a.cfgAvatarCacheDir = cfg.AvatarCacheDir
@@ -109,10 +121,25 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 	if err != nil || hbSec < 5 {
 		return core.Config{}, fmt.Errorf("心跳超时不能小于 5 秒")
 	}
-	listen := strings.TrimSpace(a.cfgListenAddr)
-	if listen == "" {
-		return core.Config{}, fmt.Errorf("监听地址不能为空（例如 :8080）")
+	rawPort := strings.TrimSpace(a.cfgListenPort)
+	if rawPort == "" {
+		return core.Config{}, fmt.Errorf("监听端口不能为空（例如 25545）")
 	}
+	listenHost := a.cfgListenHost
+	portStr := rawPort
+	if strings.Contains(rawPort, ":") {
+		if h, p, err := net.SplitHostPort(rawPort); err == nil {
+			listenHost = h
+			portStr = p
+		} else {
+			portStr = strings.TrimPrefix(rawPort, ":")
+		}
+	}
+	portNum, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return core.Config{}, fmt.Errorf("监听端口必须为 1~65535 的整数（例如 25545）")
+	}
+	listen := net.JoinHostPort(listenHost, strconv.Itoa(portNum))
 	cfg := core.Config{
 		ServerName:          strings.TrimSpace(a.cfgServerName),
 		ListenAddr:          listen,
@@ -193,7 +220,7 @@ func (a *ServerApp) renderHeader(c *ui.Context, snap DashboardSnapshot) {
 
 		// Row 2: Copyable LAN / local address bar
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			primaryAddr := "127.0.0.1:8080"
+			primaryAddr := "127.0.0.1:25545"
 			if len(snap.LANAddresses) > 0 {
 				primaryAddr = snap.LANAddresses[0]
 			}
@@ -274,7 +301,7 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Divider(c)
 
 					if len(room.Players) == 0 {
-						addr := "127.0.0.1:8080"
+						addr := "127.0.0.1:25545"
 						if len(snap.LANAddresses) > 0 {
 							addr = snap.LANAddresses[0]
 						}
@@ -332,8 +359,8 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Field(c, "服务器名称", func() {
 						ui.TextInput(c, &a.cfgServerName).FillWidth().Placeholder("VRMLanServer")
 					})
-					ui.Field(c, "单端口监听地址 (HTTP + WebSocket)", func() {
-						ui.TextInput(c, &a.cfgListenAddr).FillWidth().Placeholder(":8080")
+					ui.Field(c, "监听端口 (HTTP + WebSocket)", func() {
+						ui.TextInput(c, &a.cfgListenPort).FillWidth().Placeholder("25545")
 					})
 					ui.Field(c, "最大在线玩家数", func() {
 						ui.TextInput(c, &a.cfgMaxPlayers).FillWidth().Placeholder("32")

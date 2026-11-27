@@ -24,6 +24,7 @@ const btnLoginVrmClear = document.getElementById("btn-login-vrm-clear") as HTMLB
 const fileLoginVrm = document.getElementById("file-login-vrm") as HTMLInputElement;
 
 const inputServer = document.getElementById("input-server") as HTMLInputElement;
+const inputPort = document.getElementById("input-port") as HTMLInputElement;
 const inputPassword = document.getElementById("input-password") as HTMLInputElement;
 const btnDiscover = document.getElementById("btn-discover") as HTMLButtonElement;
 const discoveredList = document.getElementById("discovered-list")!;
@@ -96,6 +97,65 @@ let lastLiveMicRms = 0;
 let lastLiveMicTx = false;
 const exprSliderEls = new Map<string, { input: HTMLInputElement; valSpan: HTMLSpanElement; dragging: boolean }>();
 
+const DEFAULT_SERVER_PORT = 25545;
+
+function splitServerHostPort(raw: string): { host: string; port: string } {
+  const s = raw.trim();
+  if (!s) return { host: "127.0.0.1", port: String(DEFAULT_SERVER_PORT) };
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) {
+    try {
+      const u = new URL(s);
+      const port = u.port || String(DEFAULT_SERVER_PORT);
+      return { host: `${u.protocol}//${u.hostname}`, port };
+    } catch {
+      return { host: s, port: String(DEFAULT_SERVER_PORT) };
+    }
+  }
+  const bracketMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(s);
+  if (bracketMatch) {
+    return { host: `[${bracketMatch[1]}]`, port: bracketMatch[2] || String(DEFAULT_SERVER_PORT) };
+  }
+  const colonIdx = s.lastIndexOf(":");
+  if (colonIdx > 0 && s.indexOf(":") === colonIdx) {
+    const maybePort = s.slice(colonIdx + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      return { host: s.slice(0, colonIdx).trim() || "127.0.0.1", port: maybePort };
+    }
+  }
+  return { host: s, port: String(DEFAULT_SERVER_PORT) };
+}
+
+function getNormalizedPort(): string {
+  const n = Number(inputPort.value.trim());
+  if (Number.isInteger(n) && n >= 1 && n <= 65535) {
+    return String(n);
+  }
+  return String(DEFAULT_SERVER_PORT);
+}
+
+function composeServerAddr(): string {
+  const host = inputServer.value.trim();
+  if (!host) return "";
+  const port = getNormalizedPort();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(host)) {
+    try {
+      const u = new URL(host);
+      u.port = port;
+      return u.toString().replace(/\/$/, "");
+    } catch {
+      return `${host}:${port}`;
+    }
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return `${host}:${port}`;
+  }
+  if (host.includes(":") && !host.startsWith("[")) {
+    // Raw IPv6 address without brackets
+    return `[${host}]:${port}`;
+  }
+  return `${host}:${port}`;
+}
+
 function flashSavedBadge(msg = "已自动保存"): void {
   profileSaveBadge.textContent = msg;
   window.setTimeout(() => {
@@ -123,8 +183,12 @@ function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = fal
   if (!preserveTypingFocus || document.activeElement !== inputName) {
     inputName.value = active.name;
   }
+  const { host, port } = splitServerHostPort(active.lastServerAddr);
   if (!preserveTypingFocus || document.activeElement !== inputServer) {
-    inputServer.value = active.lastServerAddr;
+    inputServer.value = host;
+  }
+  if (!preserveTypingFocus || document.activeElement !== inputPort) {
+    inputPort.value = port;
   }
   inputUuid.value = active.uuid;
 
@@ -155,7 +219,7 @@ function scheduleProfileAutoSave(): void {
   autoSaveTimer = window.setTimeout(async () => {
     autoSaveTimer = null;
     const name = inputName.value.trim();
-    const lastServerAddr = inputServer.value.trim();
+    const lastServerAddr = composeServerAddr();
     if (!name && !lastServerAddr) return;
     const updated = await bridge.updateProfile(targetUuid, {
       name: name || undefined,
@@ -515,13 +579,14 @@ btnDiscover.addEventListener("click", async () => {
   btnDiscover.disabled = true;
   btnDiscover.textContent = "扫描中...";
   discoveredList.innerHTML = "";
+  const scanPort = Number(getNormalizedPort());
   try {
-    const servers = await bridge.discoverLanServers(8080);
+    const servers = await bridge.discoverLanServers(scanPort);
     discoveredList.classList.remove("hidden");
     if (servers.length === 0) {
       const empty = document.createElement("div");
       empty.className = "discovered-item";
-      empty.textContent = "未发现局域网服务端（默认扫描 UDP 8080）";
+      empty.textContent = `未发现局域网服务端（扫描 UDP ${scanPort}）`;
       discoveredList.appendChild(empty);
     } else {
       for (const s of servers) {
@@ -532,7 +597,9 @@ btnDiscover.addEventListener("click", async () => {
         const lock = s.passwordEnabled ? " 🔒" : "";
         btn.innerHTML = `<span>${s.name}${lock}</span><span>${addr} (${s.players}/${s.maxPlayers})</span>`;
         btn.addEventListener("click", () => {
-          inputServer.value = addr;
+          inputServer.value = s.host;
+          inputPort.value = String(s.port);
+          scheduleProfileAutoSave();
         });
         discoveredList.appendChild(btn);
       }
@@ -590,7 +657,20 @@ btnDelConfirm.addEventListener("click", async () => {
 });
 
 inputName.addEventListener("input", scheduleProfileAutoSave);
-inputServer.addEventListener("input", scheduleProfileAutoSave);
+inputServer.addEventListener("input", () => {
+  // If user pastes "host:port" into the host field, automatically split port into #input-port
+  const raw = inputServer.value.trim();
+  const match = /^([^:\s\/]+):(\d{1,5})$/.exec(raw);
+  if (match) {
+    const p = Number(match[2]);
+    if (p >= 1 && p <= 65535) {
+      inputServer.value = match[1];
+      inputPort.value = String(p);
+    }
+  }
+  scheduleProfileAutoSave();
+});
+inputPort.addEventListener("input", scheduleProfileAutoSave);
 
 btnLoginVrm.addEventListener("click", () => fileLoginVrm.click());
 fileLoginVrm.addEventListener("change", async () => {
@@ -629,7 +709,7 @@ btnLoginVrmClear.addEventListener("click", async () => {
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = inputName.value.trim();
-  const serverAddr = inputServer.value.trim();
+  const serverAddr = composeServerAddr();
   const password = inputPassword.value;
   const uuid = inputUuid.value.trim();
   if (!name || !serverAddr) return;

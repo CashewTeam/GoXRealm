@@ -45,7 +45,7 @@ func (e *EmbeddedServer) SetEventListener(l EventListener) {
 }
 
 // Start launches the single-port HTTP + WebSocket server inside the host mobile app.
-// Pass listenAddr such as ":8080", cacheDir as the app's private cache directory,
+// Pass listenAddr such as ":25545", cacheDir as the app's private cache directory,
 // and an optional roomPassword (empty string disables password auth).
 func (e *EmbeddedServer) Start(serverName, listenAddr, cacheDir, roomPassword string, maxPlayers int) error {
 	e.mu.Lock()

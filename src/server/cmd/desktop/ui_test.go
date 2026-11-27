@@ -89,3 +89,35 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 		t.Fatal("expected server stopped")
 	}
 }
+
+func TestServerAppPortFormNoColonAndDefault25545(t *testing.T) {
+	tmp := t.TempDir()
+	ctrl, err := NewServerController(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("new controller: %v", err)
+	}
+	defer ctrl.Close()
+
+	if ctrl.Snapshot().Config.ListenAddr != ":25545" {
+		t.Fatalf("expected default ListenAddr :25545, got %q", ctrl.Snapshot().Config.ListenAddr)
+	}
+
+	app := NewServerApp(ctrl)
+	if app.cfgListenPort != "25545" {
+		t.Fatalf("expected UI port field without colon '25545', got %q", app.cfgListenPort)
+	}
+
+	app.cfgListenPort = "26000"
+	parsed, err := app.parseFormConfig()
+	if err != nil {
+		t.Fatalf("parseFormConfig failed: %v", err)
+	}
+	if parsed.ListenAddr != ":26000" {
+		t.Fatalf("expected parsed ListenAddr :26000, got %q", parsed.ListenAddr)
+	}
+
+	app.cfgListenPort = "99999"
+	if _, err := app.parseFormConfig(); err == nil {
+		t.Fatal("expected out-of-range port to fail validation")
+	}
+}

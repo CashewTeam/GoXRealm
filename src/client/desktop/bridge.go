@@ -507,7 +507,7 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *localBridge) handleDiscover(w http.ResponseWriter, r *http.Request) {
-	port := 8080
+	port := 25545
 	if pStr := r.URL.Query().Get("port"); pStr != "" {
 		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
 			port = p

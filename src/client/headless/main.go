@@ -18,7 +18,7 @@ import (
 )
 
 func main() {
-	serverAddr := flag.String("server", "127.0.0.1:8080", "target VRMLanServer address (host:port)")
+	serverAddr := flag.String("server", "127.0.0.1:25545", "target VRMLanServer address (host:port)")
 	botCount := flag.Int("bots", 1, "number of concurrent headless bots to spawn")
 	namePrefix := flag.String("name", "AI-Bot", "display name prefix for bots")
 	password := flag.String("password", "", "optional room password")

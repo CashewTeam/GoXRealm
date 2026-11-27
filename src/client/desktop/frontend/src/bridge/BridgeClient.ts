@@ -299,7 +299,7 @@ export class BridgeClient {
     this.ws.send(frame);
   }
 
-  public async discoverLanServers(port = 8080): Promise<DiscoveryServer[]> {
+  public async discoverLanServers(port = 25545): Promise<DiscoveryServer[]> {
     if (!this.bridgeAddr) return [];
     const res = await fetch(`http://${this.bridgeAddr}/bridge/discover?port=${port}`);
     if (!res.ok) return [];

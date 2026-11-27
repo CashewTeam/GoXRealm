@@ -17,7 +17,7 @@ import (
 
 func main() {
 	cfgPath := flag.String("config", "config.json", "path to server config file")
-	addrFlag := flag.String("addr", "", "override listen address (e.g. :8080)")
+	addrFlag := flag.String("addr", "", "override listen address (e.g. :25545)")
 	flag.Parse()
 
 	cfg, err := core.LoadOrCreateConfig(*cfgPath)

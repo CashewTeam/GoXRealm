@@ -10,11 +10,11 @@ import (
 	"vrmlanserver/src/shared/protocol"
 )
 
-// DiscoverLANServers broadcasts VRM_LAN_DISCOVER_V1 on UDP to the target port (default 8080)
+// DiscoverLANServers broadcasts VRM_LAN_DISCOVER_V1 on UDP to the target port (default 25545)
 // and returns all unique responding VRMLanServer instances within timeout.
 func DiscoverLANServers(ctx context.Context, port int, timeout time.Duration) ([]protocol.DiscoveryInfo, error) {
 	if port <= 0 {
-		port = 8080
+		port = 25545
 	}
 	if timeout <= 0 {
 		timeout = 1200 * time.Millisecond
