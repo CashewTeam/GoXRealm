@@ -96,6 +96,10 @@ export class VrmAvatarController {
   private procTime = 0;
   private blinkTimer = 2.0;
 
+  // Voice lip-sync state (smoothed [0, 1])
+  private targetLipLevel = 0;
+  private currentLipLevel = 0;
+
   constructor(vrm: VRM) {
     this.vrm = vrm;
     this.isVrm0 = vrm.meta?.metaVersion === "0";
@@ -167,6 +171,13 @@ export class VrmAvatarController {
   }
 
   /**
+   * Feeds voice RMS amplitude [0..1] to drive subtle mouth lip-sync ("aa" expression).
+   */
+  public setSpeechLevel(rms: number): void {
+    this.targetLipLevel = Math.min(1, Math.max(0, rms * 5.5));
+  }
+
+  /**
    * Advances local animation (VRMA if loaded, otherwise procedural idle/walk + auto-blink)
    * and updates VRM internal constraints & spring bones.
    */
@@ -176,7 +187,20 @@ export class VrmAvatarController {
     } else {
       this.updateProceduralPose(dt, moveSpeed);
     }
+    this.applyLipSync(dt);
     this.vrm.update(dt);
+  }
+
+  private applyLipSync(dt: number): void {
+    const smooth = 1 - Math.exp(-22 * dt);
+    this.currentLipLevel += (this.targetLipLevel - this.currentLipLevel) * smooth;
+    this.targetLipLevel = Math.max(0, this.targetLipLevel - dt * 4.5);
+    if (this.currentLipLevel > 0.01) {
+      this.vrm.expressionManager?.setValue("aa", this.currentLipLevel);
+    } else if (this.currentLipLevel > 0) {
+      this.currentLipLevel = 0;
+      this.vrm.expressionManager?.setValue("aa", 0);
+    }
   }
 
   private updateProceduralPose(dt: number, moveSpeed: number): void {
@@ -329,6 +353,7 @@ export class VrmAvatarController {
         expr.setValue(preset, val);
       }
     }
+    this.applyLipSync(dt);
     this.vrm.update(dt);
   }
 

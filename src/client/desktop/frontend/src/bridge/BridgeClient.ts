@@ -5,8 +5,10 @@ import {
   decodeTransformPayload,
   encodeTransformFrame,
   encodeVmcFrame,
+  encodeVoiceFrame,
   MSG_TRANSFORM,
   MSG_VMC_OSC,
+  MSG_VOICE,
   PlayerState,
   Transform,
   UploadAvatarResult,
@@ -19,6 +21,7 @@ export interface BridgeHandlers {
   onAvatarUpdated: (ev: AvatarUpdatedData) => void;
   onTransform: (playerId: number, tf: Transform) => void;
   onVmc: (playerId: number, oscBytes: Uint8Array) => void;
+  onVoice: (playerId: number, flags: number, audioBytes: Uint8Array) => void;
   onChat: (msg: ChatBroadcastData) => void;
   onPong: (rttMs: number) => void;
   onDisconnected: (reason: string) => void;
@@ -36,6 +39,7 @@ export class BridgeClient {
   private playerId = 0;
   private seqTransform = 0;
   private seqVmc = 0;
+  private seqVoice = 0;
   private seqText = 0;
   private pingTimer: number | null = null;
 
@@ -198,6 +202,12 @@ export class BridgeClient {
     this.ws.send(frame);
   }
 
+  public sendVoice(codecFlag: number, audioPayload: Uint8Array): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const frame = encodeVoiceFrame(this.playerId, ++this.seqVoice, codecFlag, audioPayload);
+    this.ws.send(frame);
+  }
+
   public getAvatarUrl(hash: string): string {
     if (this.bridgeAddr) {
       return `http://${this.bridgeAddr}/bridge/avatar/${encodeURIComponent(hash)}`;
@@ -316,6 +326,13 @@ export class BridgeClient {
           decoded.payload.byteLength
         );
         this.handlers.onVmc(decoded.header.playerId, oscBytes);
+      } else if (decoded.header.msgType === MSG_VOICE) {
+        const audioBytes = new Uint8Array(
+          decoded.payload.buffer,
+          decoded.payload.byteOffset,
+          decoded.payload.byteLength
+        );
+        this.handlers.onVoice(decoded.header.playerId, decoded.header.flags, audioBytes);
       }
     }
   }

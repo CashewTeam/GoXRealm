@@ -16,9 +16,10 @@ type Config struct {
 	MaxPlayers          int    `json:"maxPlayers"`
 	RoomPassword        string `json:"roomPassword"`
 	AvatarCacheDir      string `json:"avatarCacheDir"`
-	MaxAvatarBytes      int64  `json:"maxAvatarBytes"`
-	MaxCacheBytes       int64  `json:"maxCacheBytes"`
-	HeartbeatTimeoutSec int    `json:"heartbeatTimeoutSec"`
+	MaxAvatarBytes      int64   `json:"maxAvatarBytes"`
+	MaxCacheBytes       int64   `json:"maxCacheBytes"`
+	HeartbeatTimeoutSec int     `json:"heartbeatTimeoutSec"`
+	VoiceMaxDistance    float32 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
 }
 
 func DefaultConfig() Config {
@@ -31,6 +32,7 @@ func DefaultConfig() Config {
 		MaxAvatarBytes:      100 * 1024 * 1024,      // 100 MB
 		MaxCacheBytes:       2 * 1024 * 1024 * 1024, // 2 GB
 		HeartbeatTimeoutSec: 15,
+		VoiceMaxDistance:    0,
 	}
 }
 

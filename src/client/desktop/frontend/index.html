@@ -15,7 +15,7 @@
           <div class="brand-badge">VRM</div>
           <div>
             <h1>VRMLanClient</h1>
-            <p>Phase 2 · VRM 模型分发 + VRMA 动画与 VMC 同步</p>
+            <p>Phase 3 · VRM/VMC 姿态 + 聊天与 3D 空间语音</p>
           </div>
         </div>
 
@@ -33,7 +33,7 @@
         </form>
 
         <div class="login-hint">
-          提示：进入大厅后可导入本地 .vrm 模型与 .vrma 动画测试 VMC 实时姿态同步。
+          提示：进入大厅后可导入 .vrm / .vrma 并开启麦克风体验 3D 空间语音。
         </div>
       </div>
     </div>
@@ -56,7 +56,7 @@
 
       <div class="hud-top-right">
         <div class="controls-card">
-          <div><kbd>WASD</kbd> 移动 · <kbd>Shift</kbd> 疾跑 · <kbd>Space</kbd> 跳跃</div>
+          <div><kbd>WASD</kbd> 移动 · <kbd>Shift</kbd> 疾跑 · <kbd>Space</kbd> 跳跃 · <kbd>V</kbd> 按键说话</div>
           <div><kbd>鼠标拖拽</kbd> 旋转视角 · <kbd>滚轮</kbd> 缩放镜头</div>
           <div id="hud-coords" class="coords">Pos: 0.00, 0.00, 0.00</div>
         </div>
@@ -74,6 +74,36 @@
           </div>
           <div id="avatar-status" class="avatar-status">当前模型：默认占位体</div>
           <div id="vmc-status" class="vmc-status">VMC：等待导入 VRM</div>
+        </div>
+
+        <div class="voice-panel">
+          <div class="avatar-actions">
+            <button id="btn-mic-toggle" type="button" class="btn-tool">开启麦克风</button>
+            <button id="btn-mic-mute" type="button" class="btn-tool subtle" disabled>静音</button>
+          </div>
+          <div class="voice-device">
+            <select id="select-mic-device" title="选择音频输入设备">
+              <option value="">系统默认麦克风</option>
+            </select>
+            <button id="btn-mic-refresh" type="button" class="btn-icon" title="刷新音频输入设备列表">↻</button>
+          </div>
+          <div class="voice-row">
+            <label class="voice-mode">
+              <span>模式</span>
+              <select id="select-voice-mode">
+                <option value="vad">自由麦 (VAD)</option>
+                <option value="ptt">按键说话 (按住 V)</option>
+              </select>
+            </label>
+            <label class="voice-check">
+              <input id="chk-loopback" type="checkbox" />
+              <span>耳返</span>
+            </label>
+          </div>
+          <div class="meter-track">
+            <div id="mic-meter-fill" class="meter-fill"></div>
+          </div>
+          <div id="voice-status" class="voice-status">语音：未开启（3D 空间接收已就绪）</div>
         </div>
       </div>
 

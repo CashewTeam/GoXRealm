@@ -11,8 +11,8 @@
 | :--- | :--- | :--- | :---: |
 | **Phase 1** | 双端 Go 核心 + 基础联机闭环 | 服务端启动，两个 Desktop 客户端进入公共大厅 `0`，第三人称移动互看 | `[x]` 已完成 |
 | **Phase 2** | VRM 模型缓存与 VMC 姿态同步 | 导入 VRM (0.x/1.0) 缓存分发 + `.vrma` 动画驱动并打包标准 VMC/OSC 同步骨骼与形态键 | `[x]` 已完成 |
-| **Phase 3** | 文本聊天与 3D 空间语音 | 房间内文本聊天 + 麦克风采集/VAD + 远端 3D `PositionalAudio` 播放 | `[ ]` 待开始 |
-| **Phase 4** | 服务端 MyGo Native UI | 桌面服务端可视化管理界面（启停/重启、配置、房间玩家监控、流量与日志调试） | `[ ]` 待开始 |
+| **Phase 3** | 文本聊天与 3D 空间语音 | 房间内文本聊天 + 麦克风采集/VAD + 远端 3D `PositionalAudio` 播放 | `[x]` 已完成 |
+| **Phase 4** | 服务端 MyGo Native UI | 桌面服务端可视化管理界面（启停/重启、配置、房间玩家监控、流量与日志调试） | `[x]` 已完成 |
 | **Phase 5** | 零证书加密、多房间与跨平台扩展 | X25519 + 房间密码 AES-256-GCM 加密、多房间管理、局域网发现、Headless 机器人与 Android 嵌入预研 | `[ ]` 待开始 |
 
 ---
@@ -61,29 +61,32 @@
 ### Phase 3：文本聊天与 3D 空间语音
 
 **服务端 (`src/server`)**
-- [ ] 完善 `chat` 文本消息广播（附带服务端时间戳）
-- [ ] 完善 `0x03 VOICE` 语音二进制帧原样转发（预留距离裁剪扩展位）
+- [x] 完善 `chat` 文本消息广播（附带服务端时间戳）
+- [x] 完善 `0x03 VOICE` 语音二进制帧原样转发，并在 `Config.VoiceMaxDistance` 中实现可选距离裁剪（含单元测试 `TestVoiceDistanceCulling`）
 
 **客户端 (`src/client`)**
-- [ ] 前端实现聊天输入框、消息记录面板与角色头顶聊天气泡（可选）
-- [ ] 前端实现麦克风采集（Web Audio `AudioWorklet`）、静音检测（VAD）、按键说话/自由麦切换与编码打包（支持 `PCM16` / `Opus`）
-- [ ] 前端实现远端语音解码与 Three.js `PositionalAudio` 绑定到远端角色头部节点
+- [x] MyGo Desktop 窗口配置 `PermissionMicrophone` 授权回调、`BackgroundThrottling: ThrottlingOff` 与 `Autoplay: AutoplayAllow`（保证双开测试失焦窗口不降频、正常播放 3D 语音）
+- [x] 前端实现带时间戳聊天面板与角色头顶 3D 聊天气泡（5 秒自动消失）
+- [x] 前端实现麦克风采集（内联 `AudioWorklet` 重采样至 16kHz 20ms `PCM16`）、**音频输入设备选择与热切换**、VAD 自动语音检测（含 240ms 尾音保持）与按键说话（按住 `V` 键）、静音切换、实时音量条与耳返自测
+- [x] 前端实现远端语音自适应抖动缓冲与 Three.js HRTF `PositionalAudio` 绑定至远端角色头部，同时联动名牌绿色说话指示灯与 VRM 口型动画（`aa`）
 
 **Phase 3 验收标准**
-- [ ] 双端可正常收发文字消息；开启麦克风说话时另一端能清晰听到，且走近/走远、左转/右转时有明显的 3D 空间方位与衰减效果。
+- [x] 自动化测试通过：`TestVoiceDistanceCulling`、`TestEndToEndTwoClientsInLobby`（含 `0x03 VOICE` 转发）、`bun test`（PCM16 编解码与重采样测试），成功编译最新 `bin/vrm-server.exe` 与 `bin/vrm-client-desktop.exe`
+- [ ] 手动双开测试：收发文字聊天验证头顶气泡；开启麦克风说话验证另一端 3D 空间方位、距离衰减与 VRM 口型同步
 
 ---
 
 ### Phase 4：服务端 MyGo Native UI
 
-- [ ] 初始化 `src/server/cmd/desktop`（MyGo Native UI 入口），对接 `core.Server` 生命周期与 `SubscribeEvents()`
-- [ ] 实现 **控制栏**：启动 / 停止 / 重启按钮、状态指示灯、本机局域网 IP + 端口一键复制
-- [ ] 实现 **配置面板**：端口、最大人数、房间密码、VRM 缓存上限修改与 `config.json` 持久化
-- [ ] 实现 **房间与在线玩家面板**：实时展示大厅 `0` 在线玩家（ID、昵称、类型、VRM Hash、延迟）
-- [ ] 实现 **调试信息面板**：实时吞吐统计（包/秒、KB/s）与可滚动过滤的日志流
+- [x] 初始化 `src/server/cmd/desktop`（MyGo Native UI 入口 + `controller.go` 生命周期管理），对接 `core.Server` 启停/重启与 `SubscribeEvents()`
+- [x] 实现 **控制栏**：启动 / 停止 / 重启按钮、状态指示灯与运行时长、本机局域网 IP + 端口一键复制
+- [x] 实现 **配置面板**：服务器名、单端口监听地址、最大人数、房间密码、VRM 缓存目录/上限、语音最大距离、心跳超时编辑，支持「仅保存」与「保存并重启」并持久化至 `config.json`
+- [x] 实现 **房间与在线玩家面板**：实时展示大厅 `0` 在线玩家（ID、昵称、客户端类型、VRM Hash、加入时间）
+- [x] 实现 **调试信息面板**：顶部 4 张 KPI 卡片（在线人数、实时包速率 pkt/s、实时带宽 KB/s 与丢帧数、VRM 缓存统计）+ 可按级别筛选与清空的滚动日志流
 
 **Phase 4 验收标准**
-- [ ] 双击服务端桌面程序即可可视化启停、改配置并重启；客户端接入/切换模型/发消息时，服务端 UI 实时刷新状态与调试日志。
+- [x] 自动化测试通过（`TestServerControllerLifecycleAndNativeUIViews`，含真实客户端接入快照、`ui.NewTester` 三标签页无头渲染验证与热重启），成功编译 `bin/vrm-server-ui.exe`
+- [ ] 双击 `bin/vrm-server-ui.exe` 手动实机体验启停、改配置重启与客户端联机监控
 
 ---
 
@@ -113,3 +116,5 @@
 | 2026-11-28 | 完成初版 [architecture.md](architecture.md)、[protocol.md](protocol.md) 与 [dev-plan.md](dev-plan.md)；确定单端口 `HTTP + WebSocket`、共享纯 Go `client/core`、MyGo Native UI / WebUI 双端形态及零证书应用层加密方向；配置 `.gitignore` 忽略本地测试素材 `assets/`。 |
 | 2026-11-28 | **Phase 1 开发完成**：实现共享协议包 `src/shared/protocol`、纯 Go 服务端核心 `src/server/core`、单端口 `HTTP + WebSocket` 网关 `src/server/transport`、命令行服务端 `src/server/cmd/headless`、共享 Go 客户端核心 `src/client/core` 与 MyGo WebUI + Three.js 桌面客户端 `src/client/desktop`；单元测试与端到端联机测试全部通过，成功编译 `bin/vrm-server.exe` 与 `bin/vrm-client-desktop.exe`。 |
 | 2026-11-28 | **Phase 2 开发完成**：实现服务端 `AvatarStore`（SHA-256 去重落盘 + LRU 淘汰）与 HTTP 缓存接口、`client/core` 本地磁盘 VRM 缓存与回环直出接口、前端 `@pixiv/three-vrm` + `@pixiv/three-vrm-animation` 集成及标准 OSC 1.0 VMC 打包/解包回放器；Go 测试与 Bun 单元测试全部通过，重新编译生成最新可执行文件。 |
+| 2026-11-28 | **Phase 3 开发完成**：实现服务端语音距离裁剪配置（`VoiceMaxDistance`）、MyGo 麦克风权限授权与后台不降频设置、前端 `AudioWorklet` 16kHz PCM16 麦克风采集（音频输入设备选择热切换 / VAD / 按住 `V` 键说话 / 耳返自测）、HRTF 3D `PositionalAudio` 空间语音、VRM 说话口型（`aa`）与角色头顶 3D 聊天气泡；全部测试通过并重新编译双端二进制。 |
+| 2026-11-28 | **Phase 4 开发完成**：基于 `github.com/egoist/mygo/ui` 实现纯 Go GPU 原生渲染服务端管理台 `src/server/cmd/desktop`（`ServerController` 生命周期与实时吞吐采样、启停/重启与一键复制局域网地址、房间/玩家监控、可视化 `config.json` 配置编辑、分级可筛选调试日志流），通过 `ui.NewTester` 无头渲染测试并编译产出 `bin/vrm-server-ui.exe`。 |

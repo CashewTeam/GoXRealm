@@ -1,5 +1,6 @@
 import "./style.css";
 import { BridgeClient } from "./bridge/BridgeClient";
+import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
 import { World } from "./scene/World";
 
 const canvasRoot = document.getElementById("canvas-root")!;
@@ -28,6 +29,15 @@ const btnVrmaStop = document.getElementById("btn-vrma-stop") as HTMLButtonElemen
 const avatarStatus = document.getElementById("avatar-status")!;
 const vmcStatus = document.getElementById("vmc-status")!;
 
+const btnMicToggle = document.getElementById("btn-mic-toggle") as HTMLButtonElement;
+const btnMicMute = document.getElementById("btn-mic-mute") as HTMLButtonElement;
+const selectMicDevice = document.getElementById("select-mic-device") as HTMLSelectElement;
+const btnMicRefresh = document.getElementById("btn-mic-refresh") as HTMLButtonElement;
+const selectVoiceMode = document.getElementById("select-voice-mode") as HTMLSelectElement;
+const chkLoopback = document.getElementById("chk-loopback") as HTMLInputElement;
+const micMeterFill = document.getElementById("mic-meter-fill")!;
+const voiceStatus = document.getElementById("voice-status")!;
+
 const chatLog = document.getElementById("chat-log")!;
 const chatForm = document.getElementById("chat-form") as HTMLFormElement;
 const chatInput = document.getElementById("chat-input") as HTMLInputElement;
@@ -37,6 +47,11 @@ inputName.value = `Player-${Math.floor(100 + Math.random() * 900)}`;
 let myPlayerId = 0;
 let lastVmcUiUpdate = 0;
 
+function formatTime(ts?: number): string {
+  const d = ts ? new Date(ts) : new Date();
+  return d.toTimeString().slice(0, 8);
+}
+
 function appendSystemMessage(text: string): void {
   const div = document.createElement("div");
   div.className = "chat-line sys";
@@ -45,11 +60,15 @@ function appendSystemMessage(text: string): void {
   chatLog.scrollTop = chatLog.scrollHeight;
 }
 
-function appendChatMessage(name: string, text: string): void {
+function appendChatMessage(name: string, text: string, timestamp?: number): void {
   const div = document.createElement("div");
   div.className = "chat-line";
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "chat-time";
+  timeSpan.textContent = formatTime(timestamp);
   const strong = document.createElement("strong");
   strong.textContent = `${name}: `;
+  div.appendChild(timeSpan);
   div.appendChild(strong);
   div.appendChild(document.createTextNode(text));
   chatLog.appendChild(div);
@@ -67,8 +86,22 @@ function resetAvatarHud(): void {
   btnVrmaPause.textContent = "暂停动画";
 }
 
+function resetVoiceHud(): void {
+  voice.stopMic();
+  voice.setMuted(false);
+  btnMicToggle.textContent = "开启麦克风";
+  btnMicToggle.classList.remove("active");
+  btnMicMute.disabled = true;
+  btnMicMute.textContent = "静音";
+  btnMicMute.classList.remove("muted");
+  micMeterFill.style.width = "0%";
+  voiceStatus.textContent = "语音：未开启（3D 空间接收已就绪）";
+  voiceStatus.classList.remove("tx");
+}
+
 function showLogin(errText?: string): void {
   myPlayerId = 0;
+  resetVoiceHud();
   world.setSessionActive(false);
   resetAvatarHud();
   hud.classList.add("hidden");
@@ -105,8 +138,15 @@ const bridge = new BridgeClient({
   onVmc(playerId, oscBytes) {
     world.applyRemoteVmc(playerId, oscBytes);
   },
+  onVoice(playerId, flags, audioBytes) {
+    const rms = voice.handleRemoteVoice(playerId, flags, audioBytes);
+    if (rms > 0) {
+      world.setRemoteSpeaking(playerId, rms);
+    }
+  },
   onChat(msg) {
-    appendChatMessage(msg.name, msg.text);
+    appendChatMessage(msg.name, msg.text, msg.timestamp);
+    world.showChatBubble(msg.playerId === myPlayerId ? "local" : msg.playerId, msg.text);
   },
   onPong(rttMs) {
     hudRtt.textContent = `${rttMs} ms`;
@@ -116,7 +156,34 @@ const bridge = new BridgeClient({
   },
 });
 
+const voice = new VoiceManager({
+  onSendVoiceFrame(codecFlag, payload) {
+    bridge.sendVoice(codecFlag, payload);
+  },
+  onLocalActivity(rms, transmitting) {
+    const pct = Math.min(100, Math.round(rms * 550));
+    micMeterFill.style.width = `${pct}%`;
+    world.setLocalSpeaking(rms, transmitting);
+
+    if (!voice.isMicActive) return;
+    if (voice.isMuted) {
+      voiceStatus.textContent = "语音：已静音";
+      voiceStatus.classList.remove("tx");
+    } else if (transmitting) {
+      voiceStatus.textContent = "语音：正在发送 (PCM16 16kHz · 3D)";
+      voiceStatus.classList.add("tx");
+    } else if (voice.voiceMode === "ptt") {
+      voiceStatus.textContent = "语音：按住 V 键说话";
+      voiceStatus.classList.remove("tx");
+    } else {
+      voiceStatus.textContent = "语音：VAD 监听待机中";
+      voiceStatus.classList.remove("tx");
+    }
+  },
+});
+
 const world = new World(canvasRoot, {
+  voiceManager: voice,
   onLocalTransform(tf) {
     bridge.sendTransform(tf);
   },
@@ -133,6 +200,20 @@ const world = new World(canvasRoot, {
   },
 });
 
+// Push-to-Talk key (V)
+window.addEventListener("keydown", (e) => {
+  if (e.code !== "KeyV" || e.repeat) return;
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return;
+  voice.setPttPressed(true);
+});
+window.addEventListener("keyup", (e) => {
+  if (e.code === "KeyV") {
+    voice.setPttPressed(false);
+  }
+});
+window.addEventListener("blur", () => voice.setPttPressed(false));
+
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = inputName.value.trim();
@@ -142,10 +223,12 @@ loginForm.addEventListener("submit", async (e) => {
   btnConnect.disabled = true;
   loginError.classList.add("hidden");
   try {
+    await voice.resumeAudioContext();
     const welcome = await bridge.connect(serverAddr, name);
     myPlayerId = welcome.playerId;
     chatLog.innerHTML = "";
     resetAvatarHud();
+    resetVoiceHud();
     world.setSessionActive(true, name, welcome.playerId);
 
     for (const p of welcome.players) {
@@ -163,6 +246,7 @@ loginForm.addEventListener("submit", async (e) => {
 
     loginOverlay.classList.add("hidden");
     hud.classList.remove("hidden");
+    void refreshMicDevices(true);
   } catch (err) {
     loginError.textContent = err instanceof Error ? err.message : String(err);
     loginError.classList.remove("hidden");
@@ -186,7 +270,6 @@ fileVrm.addEventListener("change", async () => {
   avatarStatus.textContent = `加载中：${file.name}...`;
   try {
     const buffer = await file.arrayBuffer();
-    // Parse locally first so the user sees their VRM immediately.
     await world.setLocalVrm(buffer.slice(0));
     avatarStatus.textContent = `同步缓存中：${file.name}...`;
 
@@ -238,6 +321,103 @@ btnVrmaStop.addEventListener("click", () => {
   vrmaControls.classList.add("hidden");
   btnVrmaPause.textContent = "暂停动画";
   appendSystemMessage("已停止 VRMA 动画，切回默认待机/行走动作");
+});
+
+async function refreshMicDevices(requestPermission = false): Promise<void> {
+  try {
+    const devices = requestPermission
+      ? await voice.listInputDevicesWithPermission()
+      : await voice.listInputDevices();
+    const prevValue = voice.inputDeviceId || selectMicDevice.value;
+    selectMicDevice.innerHTML = "";
+
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = "系统默认麦克风";
+    selectMicDevice.appendChild(defaultOpt);
+
+    let unnamedIdx = 1;
+    let foundPrev = prevValue === "";
+    for (const dev of devices) {
+      if (!dev.deviceId || dev.deviceId === "default" || dev.deviceId === "communications") {
+        continue;
+      }
+      const opt = document.createElement("option");
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label || `麦克风设备 ${unnamedIdx++}`;
+      selectMicDevice.appendChild(opt);
+      if (dev.deviceId === prevValue) {
+        foundPrev = true;
+      }
+    }
+    selectMicDevice.value = foundPrev ? prevValue : "";
+  } catch (err) {
+    if (requestPermission) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendSystemMessage(`获取麦克风列表失败：${msg}`);
+    }
+  }
+}
+
+navigator.mediaDevices?.addEventListener?.("devicechange", () => {
+  void refreshMicDevices(false);
+});
+
+btnMicToggle.addEventListener("click", async () => {
+  if (voice.isMicActive) {
+    resetVoiceHud();
+    appendSystemMessage("已关闭麦克风");
+    return;
+  }
+  btnMicToggle.disabled = true;
+  try {
+    await voice.startMic();
+    await refreshMicDevices(false);
+    btnMicToggle.textContent = "关闭麦克风";
+    btnMicToggle.classList.add("active");
+    btnMicMute.disabled = false;
+    voiceStatus.textContent =
+      voice.voiceMode === "ptt" ? "语音：按住 V 键说话" : "语音：VAD 监听待机中";
+    appendSystemMessage("麦克风已开启（回声消除 & 降噪已启用）");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    voiceStatus.textContent = `麦克风开启失败`;
+    appendSystemMessage(`开启麦克风失败：${msg}`);
+  } finally {
+    btnMicToggle.disabled = false;
+  }
+});
+
+selectMicDevice.addEventListener("change", async () => {
+  const deviceId = selectMicDevice.value;
+  const label = selectMicDevice.selectedOptions[0]?.textContent || "系统默认麦克风";
+  try {
+    await voice.setInputDevice(deviceId);
+    appendSystemMessage(`已切换音频输入设备：${label}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendSystemMessage(`切换麦克风失败：${msg}`);
+    await refreshMicDevices(false);
+  }
+});
+
+btnMicRefresh.addEventListener("click", () => {
+  void refreshMicDevices(true);
+});
+
+btnMicMute.addEventListener("click", () => {
+  const nextMuted = !voice.isMuted;
+  voice.setMuted(nextMuted);
+  btnMicMute.textContent = nextMuted ? "取消静音" : "静音";
+  btnMicMute.classList.toggle("muted", nextMuted);
+});
+
+selectVoiceMode.addEventListener("change", () => {
+  voice.setMode(selectVoiceMode.value as VoiceMode);
+});
+
+chkLoopback.addEventListener("change", () => {
+  voice.setLoopbackTest(chkLoopback.checked);
 });
 
 chatForm.addEventListener("submit", async (e) => {

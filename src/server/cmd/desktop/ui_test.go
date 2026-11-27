@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/protocol"
+)
+
+func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	ctrl, err := NewServerController(cfgPath)
+	if err != nil {
+		t.Fatalf("new controller: %v", err)
+	}
+	defer ctrl.Close()
+
+	cfg := core.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AvatarCacheDir = filepath.Join(tmp, "avatars")
+	if err := ctrl.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	snap := ctrl.Snapshot()
+	if !snap.Running || snap.BoundAddr == "" {
+		t.Fatalf("expected running server with bound addr, got %+v", snap)
+	}
+
+	// Connect a real client/core instance and verify Rooms snapshot reflects it
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli := clientcore.NewClient(clientcore.Callbacks{})
+	_ = cli.SetAvatarCacheDir(filepath.Join(tmp, "client_avatars"))
+	defer cli.Disconnect()
+
+	if _, err := cli.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: snap.BoundAddr,
+		Name:       "UIDashboardTester",
+		ClientType: protocol.ClientTypeDesktop,
+	}); err != nil {
+		t.Fatalf("connect test client: %v", err)
+	}
+
+	snap = ctrl.Snapshot()
+	if snap.Status.OnlinePlayers != 1 || len(snap.Rooms) != 1 || len(snap.Rooms[0].Players) != 1 {
+		t.Fatalf("expected 1 player in lobby snapshot, got online=%d rooms=%+v", snap.Status.OnlinePlayers, snap.Rooms)
+	}
+
+	// Render all 3 MyGo Native UI tabs headlessly via ui.NewTester to verify zero layout/runtime panics
+	// and verify Snapshot()+View() stays fast (no per-frame OS syscalls like net.Interfaces).
+	app := NewServerApp(ctrl)
+	app.disableClipboard = true
+	tester := ui.NewTester(app.View, 980, 680)
+	start := time.Now()
+	for i := 0; i < 15; i++ {
+		app.activeTab = i % 3
+		tester.Frame()
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("15 UI frames took too long (%v); check for blocking syscalls in View()", elapsed)
+	}
+
+	// Verify restart cleanly applies updated config
+	cfg.ServerName = "RestartedVRMServer"
+	if err := ctrl.Restart(&cfg); err != nil {
+		t.Fatalf("restart server: %v", err)
+	}
+	snap = ctrl.Snapshot()
+	if !snap.Running || snap.Config.ServerName != "RestartedVRMServer" {
+		t.Fatalf("expected restarted server with updated name, got %+v", snap.Config)
+	}
+
+	if err := ctrl.Stop(); err != nil {
+		t.Fatalf("stop server: %v", err)
+	}
+	if ctrl.Snapshot().Running {
+		t.Fatal("expected server stopped")
+	}
+}

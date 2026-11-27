@@ -372,10 +372,26 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 	copy(relay, raw)
 	protocol.OverwritePlayerID(relay, playerID)
 
+	var maxVoiceDistSq float32
+	var senderPos [3]float32
+	if hdr.MsgType == protocol.MsgVoice && s.cfg.VoiceMaxDistance > 0 {
+		maxVoiceDistSq = s.cfg.VoiceMaxDistance * s.cfg.VoiceMaxDistance
+		senderPos = player.State().Transform.Pos
+	}
+
 	targets := room.Targets(playerID)
 	for _, target := range targets {
 		if target.sender == nil {
 			continue
+		}
+		if maxVoiceDistSq > 0 {
+			tp := target.State().Transform.Pos
+			dx := tp[0] - senderPos[0]
+			dy := tp[1] - senderPos[1]
+			dz := tp[2] - senderPos[2]
+			if dx*dx+dy*dy+dz*dz > maxVoiceDistSq {
+				continue
+			}
 		}
 		if target.sender.SendBinary(relay) {
 			s.txPackets.Add(1)

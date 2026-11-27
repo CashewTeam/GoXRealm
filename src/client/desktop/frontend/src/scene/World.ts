@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { VRMAnimation } from "@pixiv/three-vrm-animation";
 import { PlayerState, Transform } from "../bridge/protocol";
+import { VoiceManager } from "../audio/VoiceManager";
 import { decodeVmcPacket } from "../vrm/oscVmc";
 import {
   loadVrmaFromBuffer,
@@ -9,47 +10,128 @@ import {
   VrmAvatarController,
 } from "../vrm/VrmAvatar";
 
+interface NameTagHandle {
+  sprite: THREE.Sprite;
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+  label: string;
+  speaking: boolean;
+}
+
+interface ChatBubbleHandle {
+  sprite: THREE.Sprite;
+  expiresAt: number;
+}
+
 interface RemoteAvatar {
   playerId: number;
   name: string;
   root: THREE.Group;
   placeholder: THREE.Group;
-  nameTag: THREE.Sprite;
+  nameTag: NameTagHandle;
+  chatBubble: ChatBubbleHandle | null;
+  audioNode: THREE.PositionalAudio | null;
   vrmCtrl: VrmAvatarController | null;
   avatarHash: string;
   loadToken: number;
+  speakingUntil: number;
   targetPos: THREE.Vector3;
   targetQuat: THREE.Quaternion;
 }
 
 const ACCENT_PALETTE = [0x4f8cff, 0xff6b81, 0x2ed573, 0xffa502, 0xa55eea, 0x1e90ff, 0x00d2d3];
 
-function createNameTag(text: string): THREE.Sprite {
-  const canvas = document.createElement("canvas");
-  canvas.width = 256;
-  canvas.height = 64;
+function drawNameTagCanvas(canvas: HTMLCanvasElement, text: string, speaking: boolean): void {
   const ctx = canvas.getContext("2d")!;
-  ctx.fillStyle = "rgba(15, 20, 32, 0.78)";
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  ctx.fillStyle = speaking ? "rgba(20, 56, 36, 0.86)" : "rgba(15, 20, 32, 0.78)";
   ctx.beginPath();
   ctx.roundRect(12, 12, 232, 40, 12);
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.22)";
-  ctx.lineWidth = 2;
+
+  ctx.strokeStyle = speaking ? "#3fb950" : "rgba(255,255,255,0.22)";
+  ctx.lineWidth = speaking ? 3 : 2;
   ctx.stroke();
+
+  if (speaking) {
+    ctx.fillStyle = "#3fb950";
+    ctx.beginPath();
+    ctx.arc(32, 32, 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   ctx.fillStyle = "#ffffff";
   ctx.font = "bold 22px 'Segoe UI', 'Microsoft YaHei', sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(text.slice(0, 16), 128, 33);
+  const displayText = text.slice(0, 15);
+  ctx.fillText(displayText, speaking ? 136 : 128, 33);
+}
+
+function createNameTag(text: string): NameTagHandle {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 64;
+  drawNameTagCanvas(canvas, text, false);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.6, 0.4, 1);
+  sprite.position.set(0, 2.05, 0);
+  return { sprite, canvas, texture, label: text, speaking: false };
+}
+
+function setNameTagSpeaking(tag: NameTagHandle, speaking: boolean): void {
+  if (tag.speaking === speaking) return;
+  tag.speaking = speaking;
+  drawNameTagCanvas(tag.canvas, tag.label, speaking);
+  tag.texture.needsUpdate = true;
+}
+
+function createChatBubbleSprite(text: string): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d")!;
+
+  const trimmed = text.length > 36 ? text.slice(0, 35) + "…" : text;
+  ctx.font = "600 26px 'Segoe UI', 'Microsoft YaHei', sans-serif";
+  const measured = Math.min(460, Math.max(120, ctx.measureText(trimmed).width + 44));
+  const x = (canvas.width - measured) / 2;
+
+  ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+  ctx.beginPath();
+  ctx.roundRect(x, 22, measured, 68, 18);
+  ctx.fill();
+
+  // Small tail triangle
+  ctx.beginPath();
+  ctx.moveTo(246, 90);
+  ctx.lineTo(266, 90);
+  ctx.lineTo(256, 108);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#111827";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(trimmed, canvas.width / 2, 56, measured - 28);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(1.6, 0.4, 1);
-  sprite.position.set(0, 2.05, 0);
+  sprite.scale.set(2.4, 0.6, 1);
   return sprite;
+}
+
+function disposeSprite(sprite: THREE.Sprite): void {
+  const mat = sprite.material as THREE.SpriteMaterial;
+  mat.map?.dispose();
+  mat.dispose();
 }
 
 function createPlaceholderBody(colorHex: number): THREE.Group {
@@ -93,10 +175,12 @@ export class World {
   private camera: THREE.PerspectiveCamera;
   private renderer: THREE.WebGLRenderer;
   private clock = new THREE.Clock();
+  private voiceManager: VoiceManager | null = null;
 
   private localRoot: THREE.Group | null = null;
   private localPlaceholder: THREE.Group | null = null;
-  private localNameTag: THREE.Sprite | null = null;
+  private localNameTag: NameTagHandle | null = null;
+  private localChatBubble: ChatBubbleHandle | null = null;
   private localVrm: VrmAvatarController | null = null;
   private pendingVrma: { anim: VRMAnimation; name: string } | null = null;
 
@@ -123,12 +207,14 @@ export class World {
   constructor(
     container: HTMLElement,
     opts: {
+      voiceManager?: VoiceManager;
       onLocalTransform?: (tf: Transform) => void;
       onLocalVmc?: (oscBytes: Uint8Array) => void;
       onCoordsUpdate?: (pos: THREE.Vector3) => void;
     }
   ) {
     this.container = container;
+    this.voiceManager = opts.voiceManager ?? null;
     this.onLocalTransform = opts.onLocalTransform;
     this.onLocalVmc = opts.onLocalVmc;
     this.onCoordsUpdate = opts.onCoordsUpdate;
@@ -143,6 +229,10 @@ export class World {
       0.1,
       200
     );
+    if (this.voiceManager) {
+      this.camera.add(this.voiceManager.listener);
+    }
+    this.scene.add(this.camera);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -213,7 +303,7 @@ export class World {
       this.localPlaceholder = createPlaceholderBody(color);
       this.localNameTag = createNameTag(localName);
       this.localRoot.add(this.localPlaceholder);
-      this.localRoot.add(this.localNameTag);
+      this.localRoot.add(this.localNameTag.sprite);
 
       const angle = ((localPlayerId ?? 1) * 1.7) % (Math.PI * 2);
       this.localPos.set(Math.cos(angle) * 2.2, 0, Math.sin(angle) * 2.2);
@@ -225,16 +315,24 @@ export class World {
   }
 
   private clearLocalAvatar(): void {
+    if (this.localChatBubble && this.localRoot) {
+      this.localRoot.remove(this.localChatBubble.sprite);
+      disposeSprite(this.localChatBubble.sprite);
+      this.localChatBubble = null;
+    }
     if (this.localVrm) {
       this.localRoot?.remove(this.localVrm.vrm.scene);
       this.localVrm.dispose();
       this.localVrm = null;
     }
+    if (this.localNameTag) {
+      disposeSprite(this.localNameTag.sprite);
+      this.localNameTag = null;
+    }
     if (this.localRoot) {
       this.scene.remove(this.localRoot);
       this.localRoot = null;
       this.localPlaceholder = null;
-      this.localNameTag = null;
     }
     this.pendingVrma = null;
   }
@@ -258,7 +356,7 @@ export class World {
     this.localRoot.add(vrm.scene);
     this.localVrm = ctrl;
     if (this.localNameTag) {
-      this.localNameTag.position.y = ctrl.headHeight;
+      this.localNameTag.sprite.position.y = ctrl.headHeight;
     }
 
     if (this.pendingVrma) {
@@ -287,6 +385,55 @@ export class World {
     return this.localVrm !== null;
   }
 
+  public setLocalSpeaking(rms: number, speaking: boolean): void {
+    if (this.localNameTag) {
+      setNameTagSpeaking(this.localNameTag, speaking);
+    }
+    if (speaking && this.localVrm) {
+      this.localVrm.setSpeechLevel(rms);
+    }
+  }
+
+  public setRemoteSpeaking(playerId: number, rms: number): void {
+    const remote = this.remotes.get(playerId);
+    if (!remote) return;
+    if (rms > 0.008) {
+      remote.speakingUntil = performance.now() + 260;
+      setNameTagSpeaking(remote.nameTag, true);
+      remote.vrmCtrl?.setSpeechLevel(rms);
+    }
+  }
+
+  public showChatBubble(target: "local" | number, text: string): void {
+    const now = performance.now();
+    const expiresAt = now + 5200;
+
+    if (target === "local") {
+      if (!this.localRoot) return;
+      if (this.localChatBubble) {
+        this.localRoot.remove(this.localChatBubble.sprite);
+        disposeSprite(this.localChatBubble.sprite);
+      }
+      const sprite = createChatBubbleSprite(text);
+      const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
+      sprite.position.set(0, baseY + 0.52, 0);
+      this.localRoot.add(sprite);
+      this.localChatBubble = { sprite, expiresAt };
+      return;
+    }
+
+    const remote = this.remotes.get(target);
+    if (!remote) return;
+    if (remote.chatBubble) {
+      remote.root.remove(remote.chatBubble.sprite);
+      disposeSprite(remote.chatBubble.sprite);
+    }
+    const sprite = createChatBubbleSprite(text);
+    sprite.position.set(0, remote.nameTag.sprite.position.y + 0.52, 0);
+    remote.root.add(sprite);
+    remote.chatBubble = { sprite, expiresAt };
+  }
+
   public upsertRemotePlayer(p: PlayerState, avatarUrl?: string): void {
     let remote = this.remotes.get(p.playerId);
     if (!remote) {
@@ -295,7 +442,15 @@ export class World {
       const placeholder = createPlaceholderBody(color);
       const nameTag = createNameTag(p.name);
       root.add(placeholder);
-      root.add(nameTag);
+      root.add(nameTag.sprite);
+
+      let audioNode: THREE.PositionalAudio | null = null;
+      if (this.voiceManager) {
+        audioNode = this.voiceManager.createRemoteChannel(p.playerId);
+        audioNode.position.set(0, 1.55, 0);
+        root.add(audioNode);
+      }
+
       root.position.set(p.transform.pos[0], p.transform.pos[1], p.transform.pos[2]);
       root.quaternion.set(p.transform.rot[0], p.transform.rot[1], p.transform.rot[2], p.transform.rot[3]);
       this.scene.add(root);
@@ -306,9 +461,12 @@ export class World {
         root,
         placeholder,
         nameTag,
+        chatBubble: null,
+        audioNode,
         vrmCtrl: null,
         avatarHash: "",
         loadToken: 0,
+        speakingUntil: 0,
         targetPos: root.position.clone(),
         targetQuat: root.quaternion.clone(),
       };
@@ -345,7 +503,10 @@ export class World {
       const ctrl = new VrmAvatarController(vrm);
       current.root.add(vrm.scene);
       current.vrmCtrl = ctrl;
-      current.nameTag.position.y = ctrl.headHeight;
+      current.nameTag.sprite.position.y = ctrl.headHeight;
+      if (current.audioNode) {
+        current.audioNode.position.y = Math.max(1.0, ctrl.headHeight - 0.35);
+      }
     } catch (err) {
       console.error(`Failed to load remote VRM for player ${playerId}:`, err);
     }
@@ -354,10 +515,16 @@ export class World {
   public removeRemotePlayer(playerId: number): void {
     const remote = this.remotes.get(playerId);
     if (remote) {
+      if (remote.chatBubble) {
+        remote.root.remove(remote.chatBubble.sprite);
+        disposeSprite(remote.chatBubble.sprite);
+      }
       if (remote.vrmCtrl) {
         remote.root.remove(remote.vrmCtrl.vrm.scene);
         remote.vrmCtrl.dispose();
       }
+      disposeSprite(remote.nameTag.sprite);
+      this.voiceManager?.removeRemoteChannel(playerId);
       this.scene.remove(remote.root);
       this.remotes.delete(playerId);
     }
@@ -378,14 +545,9 @@ export class World {
   }
 
   public clearRemotePlayers(): void {
-    for (const remote of this.remotes.values()) {
-      if (remote.vrmCtrl) {
-        remote.root.remove(remote.vrmCtrl.vrm.scene);
-        remote.vrmCtrl.dispose();
-      }
-      this.scene.remove(remote.root);
+    for (const id of Array.from(this.remotes.keys())) {
+      this.removeRemotePlayer(id);
     }
-    this.remotes.clear();
   }
 
   public getRemoteCount(): number {
@@ -414,6 +576,7 @@ export class World {
     dom.addEventListener("contextmenu", (e) => e.preventDefault());
     dom.addEventListener("mousedown", (e) => {
       if (!this.inputEnabled) return;
+      void this.voiceManager?.resumeAudioContext();
       this.isDragging = true;
       this.lastMouseX = e.clientX;
       this.lastMouseY = e.clientY;
@@ -448,11 +611,18 @@ export class World {
   private animate = (): void => {
     requestAnimationFrame(this.animate);
     const dt = Math.min(this.clock.getDelta(), 0.05);
+    const now = performance.now();
 
     if (this.inputEnabled && this.localRoot) {
       const moveSpeed = this.updateLocalPlayer(dt);
       this.localVrm?.updateLocal(dt, moveSpeed);
       this.updateCamera();
+
+      if (this.localChatBubble && now > this.localChatBubble.expiresAt) {
+        this.localRoot.remove(this.localChatBubble.sprite);
+        disposeSprite(this.localChatBubble.sprite);
+        this.localChatBubble = null;
+      }
 
       // Stream Transform + VMC/OSC at 25Hz
       this.syncAccumulator += dt;
@@ -475,12 +645,22 @@ export class World {
       this.camera.lookAt(0, 1.2, 0);
     }
 
-    // Smoothly interpolate remote players & remote VRM bones
+    // Smoothly interpolate remote players, VRM bones, speaking indicators & chat bubbles
     const alpha = 1 - Math.exp(-14 * dt);
     for (const remote of this.remotes.values()) {
       remote.root.position.lerp(remote.targetPos, alpha);
       remote.root.quaternion.slerp(remote.targetQuat, alpha);
       remote.vrmCtrl?.updateRemote(dt);
+
+      if (remote.speakingUntil > 0 && now > remote.speakingUntil) {
+        remote.speakingUntil = 0;
+        setNameTagSpeaking(remote.nameTag, false);
+      }
+      if (remote.chatBubble && now > remote.chatBubble.expiresAt) {
+        remote.root.remove(remote.chatBubble.sprite);
+        disposeSprite(remote.chatBubble.sprite);
+        remote.chatBubble = null;
+      }
     }
 
     this.renderer.render(this.scene, this.camera);

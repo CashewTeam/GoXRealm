@@ -6,6 +6,9 @@ export const MSG_TRANSFORM = 0x01;
 export const MSG_VMC_OSC = 0x02;
 export const MSG_VOICE = 0x03;
 
+export const FLAG_VOICE_OPUS = 0x0001;
+export const FLAG_VOICE_PCM16 = 0x0002;
+
 export interface Transform {
   pos: [number, number, number];
   rot: [number, number, number, number];
@@ -68,6 +71,23 @@ export function encodeVmcFrame(playerId: number, seqNum: number, oscPayload: Uin
   view.setUint32(4, playerId >>> 0, false);
   view.setUint32(8, seqNum >>> 0, false);
   new Uint8Array(buf, BINARY_HEADER_SIZE).set(oscPayload);
+  return buf;
+}
+
+export function encodeVoiceFrame(
+  playerId: number,
+  seqNum: number,
+  codecFlag: number,
+  audioPayload: Uint8Array
+): ArrayBuffer {
+  const buf = new ArrayBuffer(BINARY_HEADER_SIZE + audioPayload.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MSG_VOICE);
+  view.setUint16(2, codecFlag & 0xffff, false);
+  view.setUint32(4, playerId >>> 0, false);
+  view.setUint32(8, seqNum >>> 0, false);
+  new Uint8Array(buf, BINARY_HEADER_SIZE).set(audioPayload);
   return buf;
 }
 

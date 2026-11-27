@@ -115,3 +115,36 @@ func TestServerJoinRelayAndAntiSpoof(t *testing.T) {
 		t.Fatalf("expected player_leave sent to p1, got %d texts", len(s1.texts))
 	}
 }
+
+func TestVoiceDistanceCulling(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	cfg.VoiceMaxDistance = 10.0
+	srv := NewServer(cfg)
+
+	s1, s2, s3 := &mockSender{}, &mockSender{}, &mockSender{}
+	p1, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: 1, Name: "Speaker", ClientType: protocol.ClientTypeDesktop}, s1)
+	p2, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: 1, Name: "Near", ClientType: protocol.ClientTypeDesktop}, s2)
+	p3, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: 1, Name: "Far", ClientType: protocol.ClientTypeDesktop}, s3)
+
+	p1.SetTransform(protocol.Transform{Pos: [3]float32{0, 0, 0}, Rot: [4]float32{0, 0, 0, 1}})
+	p2.SetTransform(protocol.Transform{Pos: [3]float32{5, 0, 0}, Rot: [4]float32{0, 0, 0, 1}})
+	p3.SetTransform(protocol.Transform{Pos: [3]float32{25, 0, 0}, Rot: [4]float32{0, 0, 0, 1}})
+
+	voiceFrame := protocol.EncodeBinaryFrame(protocol.BinaryHeader{
+		Version:  protocol.ProtocolVersion,
+		MsgType:  protocol.MsgVoice,
+		Flags:    protocol.FlagVoicePCM16,
+		PlayerID: p1.ID,
+		SeqNum:   1,
+	}, []byte{1, 2, 3, 4})
+
+	srv.HandleBinaryFrame(p1.ID, voiceFrame)
+
+	if len(s2.binaries) != 1 {
+		t.Fatalf("expected near listener to receive voice frame, got %d", len(s2.binaries))
+	}
+	if len(s3.binaries) != 0 {
+		t.Fatalf("expected far listener to be culled, got %d", len(s3.binaries))
+	}
+}

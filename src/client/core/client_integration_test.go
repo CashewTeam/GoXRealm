@@ -35,6 +35,7 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 	leaveCh := make(chan protocol.PlayerLeaveData, 2)
 	tfCh := make(chan protocol.Transform, 2)
 	vmcCh := make(chan []byte, 2)
+	voiceCh := make(chan []byte, 2)
 	avatarCh := make(chan protocol.AvatarUpdatedData, 2)
 	chatCh := make(chan protocol.ChatBroadcastData, 2)
 
@@ -65,6 +66,8 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 				}
 			case protocol.MsgVMCOSC:
 				vmcCh <- append([]byte(nil), payload...)
+			case protocol.MsgVoice:
+				voiceCh <- append([]byte(nil), payload...)
 			}
 		},
 	})
@@ -151,6 +154,20 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for vmc relay")
+	}
+
+	// Voice binary relay
+	fakePCM := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
+	if err := c1.SendVoice(protocol.FlagVoicePCM16, fakePCM); err != nil {
+		t.Fatalf("c1 send voice: %v", err)
+	}
+	select {
+	case gotVoice := <-voiceCh:
+		if !bytes.Equal(gotVoice, fakePCM) {
+			t.Fatalf("voice payload mismatch")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for voice relay")
 	}
 
 	// Chat broadcast

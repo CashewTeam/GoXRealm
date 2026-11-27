@@ -49,7 +49,7 @@ func main() {
 	}
 
 	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
+		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "VRMLanClient (Desktop Prototype)",
 			Width:           1280,
 			Height:          800,
@@ -57,7 +57,23 @@ func main() {
 			MinHeight:       600,
 			BackgroundColor: "#0e1118",
 			URL:             targetURL,
+			Page: mygo.PageOptions{
+				BackgroundThrottling: mygo.ThrottlingOff,
+				Autoplay:             mygo.AutoplayAllow,
+			},
 		})
+		if win != nil {
+			if page := win.Page(); page != nil {
+				page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
+					for _, perm := range req.Permissions {
+						if perm == mygo.PermissionMicrophone || perm == mygo.PermissionCamera {
+							return true
+						}
+					}
+					return true
+				})
+			}
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

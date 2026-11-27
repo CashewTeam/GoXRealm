@@ -293,6 +293,134 @@ body {
   color: #7ee787;
 }
 
+.voice-panel {
+  width: 280px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.btn-tool.active {
+  border-color: rgba(63, 185, 80, 0.65);
+  background: rgba(63, 185, 80, 0.28);
+  color: #aff5b4;
+}
+
+.btn-tool.muted {
+  border-color: rgba(229, 83, 75, 0.55);
+  background: rgba(229, 83, 75, 0.25);
+  color: #ffb4b0;
+}
+
+.voice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.voice-device {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-device select {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(8, 12, 20, 0.85);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.voice-device select:focus {
+  border-color: var(--accent);
+}
+
+.btn-icon {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.btn-icon:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.voice-mode {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-mode select {
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(8, 12, 20, 0.85);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.voice-check {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.meter-track {
+  height: 6px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3fb950, #7ee787);
+  transition: width 50ms linear;
+}
+
+.voice-status {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.voice-status.tx {
+  color: #7ee787;
+}
+
+.chat-time {
+  color: rgba(147, 163, 184, 0.65);
+  font-size: 11px;
+  margin-right: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .controls-card kbd {
   padding: 1px 5px;
   border-radius: 4px;
