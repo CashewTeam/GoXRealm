@@ -1,0 +1,288 @@
+package core
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	ErrInvalidAvatarHash  = errors.New("avatar hash must be 64 lowercase hex characters")
+	ErrAvatarNotFound     = errors.New("avatar not found in cache")
+	ErrAvatarTooLarge     = errors.New("avatar exceeds maximum allowed file size")
+	ErrAvatarHashMismatch = errors.New("uploaded data sha256 does not match hash")
+)
+
+type avatarEntry struct {
+	hash       string
+	size       int64
+	lastAccess time.Time
+}
+
+// AvatarStore caches VRM binary blobs on disk indexed by SHA-256 with LRU eviction.
+type AvatarStore struct {
+	dir        string
+	maxFile    int64
+	maxCache   int64
+	inUseFn    func() map[string]struct{}
+	onEventFn  func(level EventLevel, msg string)
+
+	mu         sync.Mutex
+	entries    map[string]*avatarEntry
+	totalBytes int64
+}
+
+func NewAvatarStore(dir string, maxFileBytes, maxCacheBytes int64, inUseFn func() map[string]struct{}, onEvent func(EventLevel, string)) (*AvatarStore, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create avatar cache dir: %w", err)
+	}
+	store := &AvatarStore{
+		dir:       dir,
+		maxFile:   maxFileBytes,
+		maxCache:  maxCacheBytes,
+		inUseFn:   inUseFn,
+		onEventFn: onEvent,
+		entries:   make(map[string]*avatarEntry),
+	}
+	if err := store.scanDisk(); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+// IsValidSHA256 validates a 64-character lowercase hex SHA-256 string (also guards path traversal).
+func IsValidSHA256(hash string) bool {
+	if len(hash) != 64 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *AvatarStore) scanDisk() error {
+	dirEntries, err := os.ReadDir(a.dir)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, de := range dirEntries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasSuffix(name, ".vrm") {
+			continue
+		}
+		hash := strings.TrimSuffix(name, ".vrm")
+		if !IsValidSHA256(hash) {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		a.entries[hash] = &avatarEntry{
+			hash:       hash,
+			size:       info.Size(),
+			lastAccess: info.ModTime(),
+		}
+		a.totalBytes += info.Size()
+	}
+	return nil
+}
+
+func (a *AvatarStore) filePath(hash string) string {
+	return filepath.Join(a.dir, hash+".vrm")
+}
+
+func (a *AvatarStore) Has(hash string) (int64, bool) {
+	if !IsValidSHA256(hash) {
+		return 0, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	entry, ok := a.entries[hash]
+	if !ok {
+		return 0, false
+	}
+	if _, err := os.Stat(a.filePath(hash)); err != nil {
+		a.totalBytes -= entry.size
+		delete(a.entries, hash)
+		return 0, false
+	}
+	entry.lastAccess = time.Now()
+	return entry.size, true
+}
+
+// Open returns an open read-only file handle and its size for streaming over HTTP.
+func (a *AvatarStore) Open(hash string) (*os.File, int64, time.Time, error) {
+	if !IsValidSHA256(hash) {
+		return nil, 0, time.Time{}, ErrInvalidAvatarHash
+	}
+	a.mu.Lock()
+	entry, ok := a.entries[hash]
+	if ok {
+		entry.lastAccess = time.Now()
+	}
+	a.mu.Unlock()
+
+	if !ok {
+		return nil, 0, time.Time{}, ErrAvatarNotFound
+	}
+	f, err := os.Open(a.filePath(hash))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			a.mu.Lock()
+			if e, exists := a.entries[hash]; exists {
+				a.totalBytes -= e.size
+				delete(a.entries, hash)
+			}
+			a.mu.Unlock()
+			return nil, 0, time.Time{}, ErrAvatarNotFound
+		}
+		return nil, 0, time.Time{}, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, time.Time{}, err
+	}
+	return f, info.Size(), info.ModTime(), nil
+}
+
+// Put streams a VRM payload to disk, verifies its SHA-256 and max size, and enforces LRU cache limits.
+func (a *AvatarStore) Put(hash string, r io.Reader) (created bool, size int64, err error) {
+	if !IsValidSHA256(hash) {
+		return false, 0, ErrInvalidAvatarHash
+	}
+	if existingSize, ok := a.Has(hash); ok {
+		return false, existingSize, nil
+	}
+
+	tmpFile, err := os.CreateTemp(a.dir, ".upload-*.tmp")
+	if err != nil {
+		return false, 0, err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	limited := io.LimitReader(r, a.maxFile+1)
+	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
+	if err != nil {
+		return false, 0, err
+	}
+	if written > a.maxFile {
+		return false, 0, ErrAvatarTooLarge
+	}
+	if err := tmpFile.Close(); err != nil {
+		return false, 0, err
+	}
+
+	actualHash := hex.EncodeToString(hasher.Sum(nil))
+	if actualHash != hash {
+		return false, 0, ErrAvatarHashMismatch
+	}
+
+	targetPath := a.filePath(hash)
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		// On Windows, if a concurrent upload just placed the exact same hash file, treat as dedup hit.
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			_ = os.Remove(tmpPath)
+			cleanupTmp = false
+			a.mu.Lock()
+			if e, ok := a.entries[hash]; ok {
+				e.lastAccess = time.Now()
+				s := e.size
+				a.mu.Unlock()
+				return false, s, nil
+			}
+			a.mu.Unlock()
+			return false, written, nil
+		}
+		return false, 0, err
+	}
+	cleanupTmp = false
+
+	a.mu.Lock()
+	if _, exists := a.entries[hash]; !exists {
+		a.entries[hash] = &avatarEntry{
+			hash:       hash,
+			size:       written,
+			lastAccess: time.Now(),
+		}
+		a.totalBytes += written
+	}
+	evicted := a.evictLocked(hash)
+	a.mu.Unlock()
+
+	if a.onEventFn != nil {
+		a.onEventFn(LevelInfo, fmt.Sprintf("cached avatar %s (%.2f MB)", hash[:12], float64(written)/(1024*1024)))
+		for _, eh := range evicted {
+			a.onEventFn(LevelDebug, fmt.Sprintf("evicted LRU avatar %s", eh[:12]))
+		}
+	}
+	return true, written, nil
+}
+
+func (a *AvatarStore) Stats() (count int, totalBytes int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.entries), a.totalBytes
+}
+
+func (a *AvatarStore) evictLocked(protectHash string) []string {
+	if a.totalBytes <= a.maxCache {
+		return nil
+	}
+	var inUse map[string]struct{}
+	if a.inUseFn != nil {
+		inUse = a.inUseFn()
+	}
+
+	candidates := make([]*avatarEntry, 0, len(a.entries))
+	for _, e := range a.entries {
+		if e.hash == protectHash {
+			continue
+		}
+		if _, used := inUse[e.hash]; used {
+			continue
+		}
+		candidates = append(candidates, e)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].lastAccess.Before(candidates[j].lastAccess)
+	})
+
+	var evicted []string
+	for _, c := range candidates {
+		if a.totalBytes <= a.maxCache {
+			break
+		}
+		_ = os.Remove(a.filePath(c.hash))
+		delete(a.entries, c.hash)
+		a.totalBytes -= c.size
+		evicted = append(evicted, c.hash)
+	}
+	return evicted
+}

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -147,6 +149,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/disconnect", b.handleDisconnect)
 	mux.HandleFunc("POST /bridge/chat", b.handleChat)
 	mux.HandleFunc("GET /bridge/status", b.handleStatus)
+	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
+	mux.HandleFunc("GET /bridge/avatar/{hash}", b.handleAvatarGet)
 	mux.HandleFunc("/bridge/ws", b.handleWS)
 
 	srv := &http.Server{
@@ -255,6 +259,45 @@ func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"rttMs":     b.client.RTTMs(),
 		"players":   b.client.Players(),
 	})
+}
+
+func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request) {
+	const maxUploadBytes = 100 * 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxUploadBytes+1))
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading vrm body"})
+		return
+	}
+	if int64(len(data)) > maxUploadBytes {
+		writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "vrm file exceeds 100MB limit"})
+		return
+	}
+	fileName := r.URL.Query().Get("name")
+	if fileName == "" {
+		fileName = "avatar.vrm"
+	}
+	hash, uploaded, err := b.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"hash":     hash,
+		"fileName": fileName,
+		"size":     len(data),
+		"uploaded": uploaded,
+	})
+}
+
+func (b *localBridge) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
+	hash := strings.ToLower(r.PathValue("hash"))
+	filePath, _, err := b.client.GetAvatarFilePath(r.Context(), hash)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeFile(w, r, filePath)
 }
 
 func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {

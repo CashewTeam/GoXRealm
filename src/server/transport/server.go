@@ -46,6 +46,9 @@ func (s *Server) Start(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/rooms", s.handleRooms)
+	mux.HandleFunc("HEAD /api/v1/avatars/{hash}", s.handleAvatarHead)
+	mux.HandleFunc("PUT /api/v1/avatars/{hash}", s.handleAvatarPut)
+	mux.HandleFunc("GET /api/v1/avatars/{hash}", s.handleAvatarGet)
 	mux.HandleFunc("/ws", s.handleWS)
 
 	srv := &http.Server{

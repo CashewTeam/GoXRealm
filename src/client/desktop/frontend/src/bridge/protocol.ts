@@ -39,12 +39,36 @@ export interface ChatBroadcastData {
   timestamp: number;
 }
 
+export interface AvatarUpdatedData {
+  playerId: number;
+  avatarHash: string;
+}
+
+export interface UploadAvatarResult {
+  hash: string;
+  fileName: string;
+  size: number;
+  uploaded: boolean;
+}
+
 export interface BinaryHeader {
   version: number;
   msgType: number;
   flags: number;
   playerId: number;
   seqNum: number;
+}
+
+export function encodeVmcFrame(playerId: number, seqNum: number, oscPayload: Uint8Array): ArrayBuffer {
+  const buf = new ArrayBuffer(BINARY_HEADER_SIZE + oscPayload.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MSG_VMC_OSC);
+  view.setUint16(2, 0, false);
+  view.setUint32(4, playerId >>> 0, false);
+  view.setUint32(8, seqNum >>> 0, false);
+  new Uint8Array(buf, BINARY_HEADER_SIZE).set(oscPayload);
+  return buf;
 }
 
 export function encodeTransformFrame(playerId: number, seqNum: number, tf: Transform): ArrayBuffer {

@@ -30,7 +30,8 @@ type Server struct {
 	txBytes       atomic.Uint64
 	droppedFrames atomic.Uint64
 
-	events *eventBus
+	events      *eventBus
+	avatarStore *AvatarStore
 }
 
 func NewServer(cfg Config) *Server {
@@ -43,7 +44,38 @@ func NewServer(cfg Config) *Server {
 	}
 	// Always initialize built-in Public Lobby (Room 0).
 	s.rooms[protocol.LobbyRoomID] = newRoom(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers)
+
+	store, err := NewAvatarStore(
+		cfg.AvatarCacheDir,
+		cfg.MaxAvatarBytes,
+		cfg.MaxCacheBytes,
+		s.inUseAvatarHashes,
+		func(level EventLevel, msg string) {
+			s.events.Publish(level, "avatar", msg)
+		},
+	)
+	if err == nil {
+		s.avatarStore = store
+	} else {
+		s.events.Publish(LevelError, "avatar", fmt.Sprintf("init avatar store failed: %v", err))
+	}
 	return s
+}
+
+func (s *Server) AvatarStore() *AvatarStore {
+	return s.avatarStore
+}
+
+func (s *Server) inUseAvatarHashes() map[string]struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	used := make(map[string]struct{}, len(s.players))
+	for _, p := range s.players {
+		if h := p.State().AvatarHash; h != "" {
+			used[h] = struct{}{}
+		}
+	}
+	return used
 }
 
 func (s *Server) Config() Config {

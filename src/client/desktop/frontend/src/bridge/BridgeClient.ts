@@ -1,18 +1,24 @@
 import {
+  AvatarUpdatedData,
   ChatBroadcastData,
   decodeBinaryFrame,
   decodeTransformPayload,
   encodeTransformFrame,
+  encodeVmcFrame,
   MSG_TRANSFORM,
+  MSG_VMC_OSC,
   PlayerState,
   Transform,
+  UploadAvatarResult,
   WelcomeData,
 } from "./protocol";
 
 export interface BridgeHandlers {
   onPlayerJoin: (player: PlayerState) => void;
   onPlayerLeave: (playerId: number, reason: string) => void;
+  onAvatarUpdated: (ev: AvatarUpdatedData) => void;
   onTransform: (playerId: number, tf: Transform) => void;
+  onVmc: (playerId: number, oscBytes: Uint8Array) => void;
   onChat: (msg: ChatBroadcastData) => void;
   onPong: (rttMs: number) => void;
   onDisconnected: (reason: string) => void;
@@ -29,6 +35,7 @@ export class BridgeClient {
   private handlers: BridgeHandlers;
   private playerId = 0;
   private seqTransform = 0;
+  private seqVmc = 0;
   private seqText = 0;
   private pingTimer: number | null = null;
 
@@ -185,6 +192,68 @@ export class BridgeClient {
     this.ws.send(frame);
   }
 
+  public sendVmc(oscPayload: Uint8Array): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const frame = encodeVmcFrame(this.playerId, ++this.seqVmc, oscPayload);
+    this.ws.send(frame);
+  }
+
+  public getAvatarUrl(hash: string): string {
+    if (this.bridgeAddr) {
+      return `http://${this.bridgeAddr}/bridge/avatar/${encodeURIComponent(hash)}`;
+    }
+    const cleaned = (this.directServerAddr ?? "").replace(/^https?:\/\//, "").replace(/^wss?:\/\//, "");
+    return `http://${cleaned}/api/v1/avatars/${encodeURIComponent(hash)}`;
+  }
+
+  public async uploadAvatar(buffer: ArrayBuffer, fileName: string): Promise<UploadAvatarResult> {
+    if (this.bridgeAddr) {
+      const url = `http://${this.bridgeAddr}/bridge/avatar/upload?name=${encodeURIComponent(fileName)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: buffer,
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body.error || `上传模型失败 (${res.status})`);
+      }
+      return body as UploadAvatarResult;
+    }
+
+    // Direct browser fallback: compute SHA-256 -> HEAD -> PUT -> WS avatar_update
+    const digest = await crypto.subtle.digest("SHA-256", buffer);
+    const hash = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const cleaned = (this.directServerAddr ?? "").replace(/^https?:\/\//, "").replace(/^wss?:\/\//, "");
+    const avatarUrl = `http://${cleaned}/api/v1/avatars/${hash}`;
+
+    let uploaded = false;
+    const head = await fetch(avatarUrl, { method: "HEAD" });
+    if (head.status !== 200) {
+      const put = await fetch(avatarUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: buffer,
+      });
+      if (!put.ok) {
+        throw new Error(`上传 VRM 失败 (${put.status})`);
+      }
+      uploaded = put.status === 201;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: "avatar_update",
+          seq: ++this.seqText,
+          data: { avatarHash: hash, fileName, fileSize: buffer.byteLength },
+        })
+      );
+    }
+    return { hash, fileName, size: buffer.byteLength, uploaded };
+  }
+
   public disconnect(): void {
     this.stopDirectPing();
     if (this.ws) {
@@ -208,6 +277,9 @@ export class BridgeClient {
             break;
           case "player_leave":
             this.handlers.onPlayerLeave(env.data.playerId, env.data.reason || "disconnect");
+            break;
+          case "avatar_updated":
+            this.handlers.onAvatarUpdated(env.data as AvatarUpdatedData);
             break;
           case "chat":
             this.handlers.onChat(env.data as ChatBroadcastData);
@@ -237,6 +309,13 @@ export class BridgeClient {
         if (tf) {
           this.handlers.onTransform(decoded.header.playerId, tf);
         }
+      } else if (decoded.header.msgType === MSG_VMC_OSC) {
+        const oscBytes = new Uint8Array(
+          decoded.payload.buffer,
+          decoded.payload.byteOffset,
+          decoded.payload.byteLength
+        );
+        this.handlers.onVmc(decoded.header.playerId, oscBytes);
       }
     }
   }

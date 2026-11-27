@@ -213,6 +213,10 @@ body {
   position: absolute;
   top: 16px;
   right: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
 }
 
 .controls-card {
@@ -224,6 +228,69 @@ body {
   line-height: 1.7;
   color: var(--muted);
   backdrop-filter: blur(8px);
+}
+
+.avatar-panel {
+  width: 280px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.avatar-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.btn-tool {
+  flex: 1;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(79, 140, 255, 0.45);
+  background: rgba(79, 140, 255, 0.22);
+  color: #dbe9ff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-tool:hover {
+  background: rgba(79, 140, 255, 0.36);
+}
+
+.btn-tool:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.btn-tool.subtle {
+  border-color: var(--border);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.btn-tool.subtle:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.avatar-status {
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vmc-status {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #7ee787;
 }
 
 .controls-card kbd {

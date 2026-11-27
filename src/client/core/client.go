@@ -50,6 +50,7 @@ type Client struct {
 	room        protocol.RoomInfo
 	players     map[uint32]protocol.PlayerState
 	callbacks   Callbacks
+	avatarCache *AvatarCache
 	rttMs       atomic.Int64
 	seqText     atomic.Uint32
 	seqTrans    atomic.Uint32
@@ -59,10 +60,65 @@ type Client struct {
 }
 
 func NewClient(cb Callbacks) *Client {
+	cache, _ := NewAvatarCache("")
 	return &Client{
-		players:   make(map[uint32]protocol.PlayerState),
-		callbacks: cb,
+		players:     make(map[uint32]protocol.PlayerState),
+		callbacks:   cb,
+		avatarCache: cache,
 	}
+}
+
+func (c *Client) SetAvatarCacheDir(dir string) error {
+	cache, err := NewAvatarCache(dir)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.avatarCache = cache
+	c.mu.Unlock()
+	return nil
+}
+
+// UploadAndAnnounceAvatar caches the VRM locally, uploads to server if missing (HEAD->PUT),
+// and broadcasts avatar_update to the room.
+func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileName string) (hash string, uploaded bool, err error) {
+	c.mu.RLock()
+	cache := c.avatarCache
+	httpBase := c.serverBase
+	connected := c.connected
+	c.mu.RUnlock()
+	if !connected || httpBase == "" {
+		return "", false, errors.New("not connected")
+	}
+	if cache == nil {
+		return "", false, errors.New("avatar cache not initialized")
+	}
+	hash, uploaded, err = cache.EnsureUploaded(ctx, httpBase, data)
+	if err != nil {
+		return "", false, err
+	}
+	if err := c.SendAvatarUpdate(hash, fileName, int64(len(data))); err != nil {
+		return "", uploaded, err
+	}
+	return hash, uploaded, nil
+}
+
+// GetAvatarFilePath returns the local disk path for a VRM hash, downloading from the server on cache miss.
+func (c *Client) GetAvatarFilePath(ctx context.Context, hash string) (path string, cacheHit bool, err error) {
+	c.mu.RLock()
+	cache := c.avatarCache
+	httpBase := c.serverBase
+	c.mu.RUnlock()
+	if cache == nil {
+		return "", false, errors.New("avatar cache not initialized")
+	}
+	if cache.HasLocal(hash) {
+		return cache.Path(hash), true, nil
+	}
+	if httpBase == "" {
+		return "", false, errors.New("not connected")
+	}
+	return cache.EnsureDownloaded(ctx, httpBase, hash)
 }
 
 // NormalizeServerURLs parses user input ("127.0.0.1:8080", "localhost:8080", "ws://...", "https://...")

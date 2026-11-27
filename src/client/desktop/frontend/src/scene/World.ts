@@ -1,10 +1,23 @@
 import * as THREE from "three";
+import { VRMAnimation } from "@pixiv/three-vrm-animation";
 import { PlayerState, Transform } from "../bridge/protocol";
+import { decodeVmcPacket } from "../vrm/oscVmc";
+import {
+  loadVrmaFromBuffer,
+  loadVrmFromBuffer,
+  loadVrmFromUrl,
+  VrmAvatarController,
+} from "../vrm/VrmAvatar";
 
 interface RemoteAvatar {
   playerId: number;
   name: string;
   root: THREE.Group;
+  placeholder: THREE.Group;
+  nameTag: THREE.Sprite;
+  vrmCtrl: VrmAvatarController | null;
+  avatarHash: string;
+  loadToken: number;
   targetPos: THREE.Vector3;
   targetQuat: THREE.Quaternion;
 }
@@ -39,8 +52,8 @@ function createNameTag(text: string): THREE.Sprite {
   return sprite;
 }
 
-function createPlaceholderAvatar(name: string, colorHex: number): THREE.Group {
-  const group = new THREE.Group();
+function createPlaceholderBody(colorHex: number): THREE.Group {
+  const bodyGroup = new THREE.Group();
 
   const bodyMat = new THREE.MeshStandardMaterial({
     color: colorHex,
@@ -50,7 +63,7 @@ function createPlaceholderAvatar(name: string, colorHex: number): THREE.Group {
   const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.72, 8, 16), bodyMat);
   body.position.y = 0.72;
   body.castShadow = true;
-  group.add(body);
+  bodyGroup.add(body);
 
   const headMat = new THREE.MeshStandardMaterial({
     color: 0xf0f4f8,
@@ -59,10 +72,8 @@ function createPlaceholderAvatar(name: string, colorHex: number): THREE.Group {
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 18, 18), headMat);
   head.position.y = 1.48;
   head.castShadow = true;
-  group.add(head);
+  bodyGroup.add(head);
 
-  // Visor indicating forward (-Z in Three.js standard facing, or +Z; we face -Z? Let's face +Z for VRM 1.0!)
-  // VRM 1.0 characters face +Z in right-handed Y-up space.
   const visorMat = new THREE.MeshStandardMaterial({
     color: 0x162033,
     emissive: colorHex,
@@ -71,10 +82,9 @@ function createPlaceholderAvatar(name: string, colorHex: number): THREE.Group {
   });
   const visor = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.09, 0.08), visorMat);
   visor.position.set(0, 1.5, 0.19);
-  group.add(visor);
+  bodyGroup.add(visor);
 
-  group.add(createNameTag(name));
-  return group;
+  return bodyGroup;
 }
 
 export class World {
@@ -85,6 +95,11 @@ export class World {
   private clock = new THREE.Clock();
 
   private localRoot: THREE.Group | null = null;
+  private localPlaceholder: THREE.Group | null = null;
+  private localNameTag: THREE.Sprite | null = null;
+  private localVrm: VrmAvatarController | null = null;
+  private pendingVrma: { anim: VRMAnimation; name: string } | null = null;
+
   private localPos = new THREE.Vector3(0, 0, 0);
   private localVelY = 0;
   private localQuat = new THREE.Quaternion();
@@ -92,8 +107,8 @@ export class World {
 
   // Third-person camera orbit state
   private camYaw = 0;
-  private camPitch = 0.32;
-  private camDist = 4.6;
+  private camPitch = 0.28;
+  private camDist = 4.2;
   private isDragging = false;
   private lastMouseX = 0;
   private lastMouseY = 0;
@@ -102,17 +117,20 @@ export class World {
   private inputEnabled = false;
   private syncAccumulator = 0;
   private onLocalTransform?: (tf: Transform) => void;
+  private onLocalVmc?: (oscBytes: Uint8Array) => void;
   private onCoordsUpdate?: (pos: THREE.Vector3) => void;
 
   constructor(
     container: HTMLElement,
     opts: {
       onLocalTransform?: (tf: Transform) => void;
+      onLocalVmc?: (oscBytes: Uint8Array) => void;
       onCoordsUpdate?: (pos: THREE.Vector3) => void;
     }
   ) {
     this.container = container;
     this.onLocalTransform = opts.onLocalTransform;
+    this.onLocalVmc = opts.onLocalVmc;
     this.onCoordsUpdate = opts.onCoordsUpdate;
 
     this.scene = new THREE.Scene();
@@ -129,6 +147,7 @@ export class World {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
@@ -139,10 +158,10 @@ export class World {
   }
 
   private buildEnvironment(): void {
-    const hemi = new THREE.HemisphereLight(0xcfe0ff, 0x263248, 0.9);
+    const hemi = new THREE.HemisphereLight(0xdce8ff, 0x263248, 1.0);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xffffff, 1.35);
+    const sun = new THREE.DirectionalLight(0xffffff, 1.4);
     sun.position.set(12, 20, 10);
     sun.castShadow = true;
     sun.shadow.mapSize.set(1024, 1024);
@@ -167,7 +186,6 @@ export class World {
     grid.position.y = 0.004;
     this.scene.add(grid);
 
-    // Subtle spatial landmarks around Lobby 0 center
     const pillarMat = new THREE.MeshStandardMaterial({ color: 0x2b3a55, roughness: 0.6 });
     const ringPoints: [number, number][] = [
       [8, 8],
@@ -186,16 +204,17 @@ export class World {
 
   public setSessionActive(active: boolean, localName?: string, localPlayerId?: number): void {
     this.inputEnabled = active;
-    if (this.localRoot) {
-      this.scene.remove(this.localRoot);
-      this.localRoot = null;
-    }
+    this.clearLocalAvatar();
     this.clearRemotePlayers();
 
     if (active && localName) {
       const color = ACCENT_PALETTE[(localPlayerId ?? 0) % ACCENT_PALETTE.length];
-      this.localRoot = createPlaceholderAvatar(localName, color);
-      // Spawn slightly offset by playerId so two clients don't overlap identically.
+      this.localRoot = new THREE.Group();
+      this.localPlaceholder = createPlaceholderBody(color);
+      this.localNameTag = createNameTag(localName);
+      this.localRoot.add(this.localPlaceholder);
+      this.localRoot.add(this.localNameTag);
+
       const angle = ((localPlayerId ?? 1) * 1.7) % (Math.PI * 2);
       this.localPos.set(Math.cos(angle) * 2.2, 0, Math.sin(angle) * 2.2);
       this.localVelY = 0;
@@ -205,28 +224,140 @@ export class World {
     }
   }
 
-  public upsertRemotePlayer(p: PlayerState): void {
+  private clearLocalAvatar(): void {
+    if (this.localVrm) {
+      this.localRoot?.remove(this.localVrm.vrm.scene);
+      this.localVrm.dispose();
+      this.localVrm = null;
+    }
+    if (this.localRoot) {
+      this.scene.remove(this.localRoot);
+      this.localRoot = null;
+      this.localPlaceholder = null;
+      this.localNameTag = null;
+    }
+    this.pendingVrma = null;
+  }
+
+  public async setLocalVrm(buffer: ArrayBuffer): Promise<void> {
+    if (!this.localRoot) {
+      throw new Error("尚未进入房间");
+    }
+    const vrm = await loadVrmFromBuffer(buffer);
+
+    if (this.localVrm) {
+      this.localRoot.remove(this.localVrm.vrm.scene);
+      this.localVrm.dispose();
+      this.localVrm = null;
+    }
+    if (this.localPlaceholder) {
+      this.localPlaceholder.visible = false;
+    }
+
+    const ctrl = new VrmAvatarController(vrm);
+    this.localRoot.add(vrm.scene);
+    this.localVrm = ctrl;
+    if (this.localNameTag) {
+      this.localNameTag.position.y = ctrl.headHeight;
+    }
+
+    if (this.pendingVrma) {
+      ctrl.playVrma(this.pendingVrma.anim, this.pendingVrma.name);
+    }
+  }
+
+  public async loadLocalVrma(buffer: ArrayBuffer, name: string): Promise<void> {
+    const anim = await loadVrmaFromBuffer(buffer);
+    this.pendingVrma = { anim, name };
+    if (this.localVrm) {
+      this.localVrm.playVrma(anim, name);
+    }
+  }
+
+  public toggleLocalVrmaPause(): boolean {
+    return this.localVrm ? this.localVrm.toggleVrmaPause() : false;
+  }
+
+  public stopLocalVrma(): void {
+    this.pendingVrma = null;
+    this.localVrm?.stopVrma();
+  }
+
+  public get hasLocalVrm(): boolean {
+    return this.localVrm !== null;
+  }
+
+  public upsertRemotePlayer(p: PlayerState, avatarUrl?: string): void {
     let remote = this.remotes.get(p.playerId);
     if (!remote) {
       const color = ACCENT_PALETTE[p.playerId % ACCENT_PALETTE.length];
-      const root = createPlaceholderAvatar(p.name, color);
+      const root = new THREE.Group();
+      const placeholder = createPlaceholderBody(color);
+      const nameTag = createNameTag(p.name);
+      root.add(placeholder);
+      root.add(nameTag);
       root.position.set(p.transform.pos[0], p.transform.pos[1], p.transform.pos[2]);
       root.quaternion.set(p.transform.rot[0], p.transform.rot[1], p.transform.rot[2], p.transform.rot[3]);
       this.scene.add(root);
+
       remote = {
         playerId: p.playerId,
         name: p.name,
         root,
+        placeholder,
+        nameTag,
+        vrmCtrl: null,
+        avatarHash: "",
+        loadToken: 0,
         targetPos: root.position.clone(),
         targetQuat: root.quaternion.clone(),
       };
       this.remotes.set(p.playerId, remote);
+    }
+
+    if (p.avatarHash && avatarUrl) {
+      void this.loadRemoteAvatar(p.playerId, p.avatarHash, avatarUrl);
+    }
+  }
+
+  public async loadRemoteAvatar(playerId: number, avatarHash: string, url: string): Promise<void> {
+    const remote = this.remotes.get(playerId);
+    if (!remote || !avatarHash || remote.avatarHash === avatarHash) {
+      return;
+    }
+    remote.avatarHash = avatarHash;
+    const token = ++remote.loadToken;
+
+    try {
+      const vrm = await loadVrmFromUrl(url);
+      const current = this.remotes.get(playerId);
+      if (!current || current.loadToken !== token) {
+        new VrmAvatarController(vrm).dispose();
+        return;
+      }
+
+      if (current.vrmCtrl) {
+        current.root.remove(current.vrmCtrl.vrm.scene);
+        current.vrmCtrl.dispose();
+        current.vrmCtrl = null;
+      }
+      current.placeholder.visible = false;
+      const ctrl = new VrmAvatarController(vrm);
+      current.root.add(vrm.scene);
+      current.vrmCtrl = ctrl;
+      current.nameTag.position.y = ctrl.headHeight;
+    } catch (err) {
+      console.error(`Failed to load remote VRM for player ${playerId}:`, err);
     }
   }
 
   public removeRemotePlayer(playerId: number): void {
     const remote = this.remotes.get(playerId);
     if (remote) {
+      if (remote.vrmCtrl) {
+        remote.root.remove(remote.vrmCtrl.vrm.scene);
+        remote.vrmCtrl.dispose();
+      }
       this.scene.remove(remote.root);
       this.remotes.delete(playerId);
     }
@@ -239,8 +370,19 @@ export class World {
     remote.targetQuat.set(tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3]).normalize();
   }
 
+  public applyRemoteVmc(playerId: number, oscBytes: Uint8Array): void {
+    const remote = this.remotes.get(playerId);
+    if (!remote || !remote.vrmCtrl) return;
+    const frame = decodeVmcPacket(oscBytes);
+    remote.vrmCtrl.applyVmcFrame(frame);
+  }
+
   public clearRemotePlayers(): void {
     for (const remote of this.remotes.values()) {
+      if (remote.vrmCtrl) {
+        remote.root.remove(remote.vrmCtrl.vrm.scene);
+        remote.vrmCtrl.dispose();
+      }
       this.scene.remove(remote.root);
     }
     this.remotes.clear();
@@ -292,7 +434,7 @@ export class World {
       "wheel",
       (e) => {
         if (!this.inputEnabled) return;
-        this.camDist = THREE.MathUtils.clamp(this.camDist + e.deltaY * 0.004, 2.0, 12.0);
+        this.camDist = THREE.MathUtils.clamp(this.camDist + e.deltaY * 0.004, 1.6, 12.0);
       },
       { passive: true }
     );
@@ -308,10 +450,11 @@ export class World {
     const dt = Math.min(this.clock.getDelta(), 0.05);
 
     if (this.inputEnabled && this.localRoot) {
-      this.updateLocalPlayer(dt);
+      const moveSpeed = this.updateLocalPlayer(dt);
+      this.localVrm?.updateLocal(dt, moveSpeed);
       this.updateCamera();
 
-      // Send local Transform at ~25Hz
+      // Stream Transform + VMC/OSC at 25Hz
       this.syncAccumulator += dt;
       if (this.syncAccumulator >= 0.04) {
         this.syncAccumulator = 0;
@@ -319,25 +462,31 @@ export class World {
           pos: [this.localPos.x, this.localPos.y, this.localPos.z],
           rot: [this.localQuat.x, this.localQuat.y, this.localQuat.z, this.localQuat.w],
         });
+        if (this.localVrm && this.onLocalVmc) {
+          const osc = this.localVrm.sampleVmcBundle();
+          if (osc.byteLength > 0) {
+            this.onLocalVmc(osc);
+          }
+        }
       }
     } else {
-      // Idle scenic orbit behind login overlay
       const t = this.clock.elapsedTime * 0.15;
       this.camera.position.set(Math.sin(t) * 10, 5.5, Math.cos(t) * 10);
       this.camera.lookAt(0, 1.2, 0);
     }
 
-    // Smoothly interpolate all remote players
+    // Smoothly interpolate remote players & remote VRM bones
     const alpha = 1 - Math.exp(-14 * dt);
     for (const remote of this.remotes.values()) {
       remote.root.position.lerp(remote.targetPos, alpha);
       remote.root.quaternion.slerp(remote.targetQuat, alpha);
+      remote.vrmCtrl?.updateRemote(dt);
     }
 
     this.renderer.render(this.scene, this.camera);
   };
 
-  private updateLocalPlayer(dt: number): void {
+  private updateLocalPlayer(dt: number): number {
     let moveX = 0;
     let moveZ = 0;
     if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) moveZ += 1;
@@ -346,9 +495,10 @@ export class World {
     if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) moveX += 1;
 
     const speed = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight") ? 6.8 : 3.8;
+    let activeSpeed = 0;
 
     if (moveX !== 0 || moveZ !== 0) {
-      // Forward vector projected on XZ plane based on camera yaw
+      activeSpeed = speed;
       const forward = new THREE.Vector3(-Math.sin(this.camYaw), 0, -Math.cos(this.camYaw));
       const right = new THREE.Vector3(Math.cos(this.camYaw), 0, -Math.sin(this.camYaw));
       const dir = new THREE.Vector3()
@@ -358,13 +508,11 @@ export class World {
 
       this.localPos.addScaledVector(dir, speed * dt);
 
-      // Character faces movement direction (+Z forward convention for VRM 1.0)
       const targetYaw = Math.atan2(dir.x, dir.z);
       const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetYaw);
       this.localQuat.slerp(targetQuat, 1 - Math.exp(-14 * dt));
     }
 
-    // Jump & gravity
     if (this.keys.has("Space") && this.localPos.y <= 0.001) {
       this.localVelY = 6.2;
     }
@@ -378,6 +526,7 @@ export class World {
     this.localRoot!.position.copy(this.localPos);
     this.localRoot!.quaternion.copy(this.localQuat);
     this.onCoordsUpdate?.(this.localPos);
+    return activeSpeed;
   }
 
   private updateCamera(): void {
