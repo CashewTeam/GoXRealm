@@ -1,0 +1,122 @@
+package protocol
+
+import "encoding/json"
+
+// Envelope is the common JSON wrapper for WebSocket text signaling messages.
+type Envelope struct {
+	Type string          `json:"type"`
+	Seq  uint32          `json:"seq,omitempty"`
+	Data json.RawMessage `json:"data,omitempty"`
+}
+
+// MarshalEnvelope encodes a typed signaling payload into a JSON envelope.
+func MarshalEnvelope(msgType string, seq uint32, data any) ([]byte, error) {
+	var raw json.RawMessage
+	if data != nil {
+		b, err := json.Marshal(data)
+		if err != nil {
+			return nil, err
+		}
+		raw = b
+	}
+	return json.Marshal(Envelope{
+		Type: msgType,
+		Seq:  seq,
+		Data: raw,
+	})
+}
+
+type HelloData struct {
+	ProtocolVersion uint8      `json:"protocolVersion"`
+	Name            string     `json:"name"`
+	ClientType      ClientType `json:"clientType"`
+	RoomID          uint32     `json:"roomId"`
+	AvatarHash      string     `json:"avatarHash"`
+	ClientPubKey    string     `json:"clientPubKey,omitempty"`
+	RoomAuth        string     `json:"roomAuth,omitempty"`
+}
+
+type RoomInfo struct {
+	RoomID      uint32 `json:"roomId"`
+	Name        string `json:"name"`
+	PlayerCount int    `json:"playerCount,omitempty"`
+	MaxPlayers  int    `json:"maxPlayers,omitempty"`
+}
+
+type PlayerState struct {
+	PlayerID   uint32     `json:"playerId"`
+	Name       string     `json:"name"`
+	ClientType ClientType `json:"clientType"`
+	AvatarHash string     `json:"avatarHash"`
+	Transform  Transform  `json:"transform"`
+}
+
+type WelcomeData struct {
+	PlayerID     uint32        `json:"playerId"`
+	ServerPubKey string        `json:"serverPubKey,omitempty"`
+	RoomKeyEnc   string        `json:"roomKeyEnc,omitempty"`
+	Room         RoomInfo      `json:"room"`
+	Players      []PlayerState `json:"players"`
+}
+
+type PlayerJoinData = PlayerState
+
+type PlayerLeaveData struct {
+	PlayerID uint32 `json:"playerId"`
+	Reason   string `json:"reason"`
+}
+
+type AvatarUpdateData struct {
+	AvatarHash string `json:"avatarHash"`
+	FileName   string `json:"fileName,omitempty"`
+	FileSize   int64  `json:"fileSize,omitempty"`
+	Encrypted  bool   `json:"encrypted,omitempty"`
+	IV         string `json:"iv,omitempty"`
+}
+
+type AvatarUpdatedData struct {
+	PlayerID   uint32 `json:"playerId"`
+	AvatarHash string `json:"avatarHash"`
+	Encrypted  bool   `json:"encrypted,omitempty"`
+	IV         string `json:"iv,omitempty"`
+}
+
+type ChatRequestData struct {
+	Text      string `json:"text"`
+	Encrypted bool   `json:"encrypted,omitempty"`
+	IV        string `json:"iv,omitempty"`
+}
+
+type ChatBroadcastData struct {
+	PlayerID  uint32 `json:"playerId"`
+	Name      string `json:"name"`
+	Text      string `json:"text"`
+	Encrypted bool   `json:"encrypted,omitempty"`
+	IV        string `json:"iv,omitempty"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+type PingData struct {
+	T int64 `json:"t"`
+}
+
+type PongData struct {
+	T int64 `json:"t"`
+}
+
+type ErrorData struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type HealthResponse struct {
+	Status          string `json:"status"`
+	ServerName      string `json:"serverName"`
+	Version         string `json:"version"`
+	PasswordEnabled bool   `json:"passwordEnabled"`
+	OnlinePlayers   int    `json:"onlinePlayers"`
+}
+
+type RoomsResponse struct {
+	Rooms []RoomInfo `json:"rooms"`
+}

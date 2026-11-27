@@ -1,0 +1,26 @@
+# Local test assets (VRM models & VRMA animations - not tracked in git)
+assets/
+
+# Runtime caches & local configs
+cache/
+config.json
+
+# Go build outputs
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+bin/
+dist/
+
+# Frontend / Node
+node_modules/
+.vite/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

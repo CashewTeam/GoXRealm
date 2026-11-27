@@ -1,0 +1,107 @@
+export const PROTOCOL_VERSION = 1;
+export const BINARY_HEADER_SIZE = 12;
+export const TRANSFORM_PAYLOAD_SIZE = 28;
+
+export const MSG_TRANSFORM = 0x01;
+export const MSG_VMC_OSC = 0x02;
+export const MSG_VOICE = 0x03;
+
+export interface Transform {
+  pos: [number, number, number];
+  rot: [number, number, number, number];
+}
+
+export interface PlayerState {
+  playerId: number;
+  name: string;
+  clientType: number;
+  avatarHash: string;
+  transform: Transform;
+}
+
+export interface RoomInfo {
+  roomId: number;
+  name: string;
+  playerCount?: number;
+  maxPlayers?: number;
+}
+
+export interface WelcomeData {
+  playerId: number;
+  room: RoomInfo;
+  players: PlayerState[];
+}
+
+export interface ChatBroadcastData {
+  playerId: number;
+  name: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface BinaryHeader {
+  version: number;
+  msgType: number;
+  flags: number;
+  playerId: number;
+  seqNum: number;
+}
+
+export function encodeTransformFrame(playerId: number, seqNum: number, tf: Transform): ArrayBuffer {
+  const buf = new ArrayBuffer(BINARY_HEADER_SIZE + TRANSFORM_PAYLOAD_SIZE);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MSG_TRANSFORM);
+  view.setUint16(2, 0, false);
+  view.setUint32(4, playerId >>> 0, false);
+  view.setUint32(8, seqNum >>> 0, false);
+
+  view.setFloat32(12, tf.pos[0], false);
+  view.setFloat32(16, tf.pos[1], false);
+  view.setFloat32(20, tf.pos[2], false);
+  view.setFloat32(24, tf.rot[0], false);
+  view.setFloat32(28, tf.rot[1], false);
+  view.setFloat32(32, tf.rot[2], false);
+  view.setFloat32(36, tf.rot[3], false);
+  return buf;
+}
+
+export function decodeBinaryFrame(buf: ArrayBuffer): { header: BinaryHeader; payload: DataView } | null {
+  if (buf.byteLength < BINARY_HEADER_SIZE) {
+    return null;
+  }
+  const view = new DataView(buf);
+  const version = view.getUint8(0);
+  if (version !== PROTOCOL_VERSION) {
+    return null;
+  }
+  return {
+    header: {
+      version,
+      msgType: view.getUint8(1),
+      flags: view.getUint16(2, false),
+      playerId: view.getUint32(4, false),
+      seqNum: view.getUint32(8, false),
+    },
+    payload: new DataView(buf, BINARY_HEADER_SIZE),
+  };
+}
+
+export function decodeTransformPayload(payload: DataView): Transform | null {
+  if (payload.byteLength !== TRANSFORM_PAYLOAD_SIZE) {
+    return null;
+  }
+  return {
+    pos: [
+      payload.getFloat32(0, false),
+      payload.getFloat32(4, false),
+      payload.getFloat32(8, false),
+    ],
+    rot: [
+      payload.getFloat32(12, false),
+      payload.getFloat32(16, false),
+      payload.getFloat32(20, false),
+      payload.getFloat32(24, false),
+    ],
+  };
+}

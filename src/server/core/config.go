@@ -1,0 +1,95 @@
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+const ServerVersion = "0.1.0-phase1"
+
+// Config holds persistent server configuration (saved as config.json).
+type Config struct {
+	ServerName          string `json:"serverName"`
+	ListenAddr          string `json:"listenAddr"`
+	MaxPlayers          int    `json:"maxPlayers"`
+	RoomPassword        string `json:"roomPassword"`
+	AvatarCacheDir      string `json:"avatarCacheDir"`
+	MaxAvatarBytes      int64  `json:"maxAvatarBytes"`
+	MaxCacheBytes       int64  `json:"maxCacheBytes"`
+	HeartbeatTimeoutSec int    `json:"heartbeatTimeoutSec"`
+}
+
+func DefaultConfig() Config {
+	return Config{
+		ServerName:          "VRMLanServer",
+		ListenAddr:          ":8080",
+		MaxPlayers:          32,
+		RoomPassword:        "",
+		AvatarCacheDir:      "./cache/avatars",
+		MaxAvatarBytes:      100 * 1024 * 1024,      // 100 MB
+		MaxCacheBytes:       2 * 1024 * 1024 * 1024, // 2 GB
+		HeartbeatTimeoutSec: 15,
+	}
+}
+
+func (c *Config) Normalize() {
+	def := DefaultConfig()
+	if c.ServerName == "" {
+		c.ServerName = def.ServerName
+	}
+	if c.ListenAddr == "" {
+		c.ListenAddr = def.ListenAddr
+	}
+	if c.MaxPlayers <= 0 {
+		c.MaxPlayers = def.MaxPlayers
+	}
+	if c.AvatarCacheDir == "" {
+		c.AvatarCacheDir = def.AvatarCacheDir
+	}
+	if c.MaxAvatarBytes <= 0 {
+		c.MaxAvatarBytes = def.MaxAvatarBytes
+	}
+	if c.MaxCacheBytes <= 0 {
+		c.MaxCacheBytes = def.MaxCacheBytes
+	}
+	if c.HeartbeatTimeoutSec <= 0 {
+		c.HeartbeatTimeoutSec = def.HeartbeatTimeoutSec
+	}
+}
+
+// LoadOrCreateConfig loads config.json if present, or writes DefaultConfig to path.
+func LoadOrCreateConfig(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			cfg := DefaultConfig()
+			if saveErr := SaveConfig(path, cfg); saveErr != nil {
+				return cfg, saveErr
+			}
+			return cfg, nil
+		}
+		return Config{}, err
+	}
+	cfg := DefaultConfig()
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, err
+	}
+	cfg.Normalize()
+	return cfg, nil
+}
+
+func SaveConfig(path string, cfg Config) error {
+	cfg.Normalize()
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}

@@ -1,0 +1,243 @@
+import {
+  ChatBroadcastData,
+  decodeBinaryFrame,
+  decodeTransformPayload,
+  encodeTransformFrame,
+  MSG_TRANSFORM,
+  PlayerState,
+  Transform,
+  WelcomeData,
+} from "./protocol";
+
+export interface BridgeHandlers {
+  onPlayerJoin: (player: PlayerState) => void;
+  onPlayerLeave: (playerId: number, reason: string) => void;
+  onTransform: (playerId: number, tf: Transform) => void;
+  onChat: (msg: ChatBroadcastData) => void;
+  onPong: (rttMs: number) => void;
+  onDisconnected: (reason: string) => void;
+}
+
+/**
+ * BridgeClient connects the Three.js WebView to the local Go client/core
+ * loopback bridge started by MyGo desktop shell.
+ */
+export class BridgeClient {
+  private bridgeAddr: string | null;
+  private ws: WebSocket | null = null;
+  private directServerAddr: string | null = null;
+  private handlers: BridgeHandlers;
+  private playerId = 0;
+  private seqTransform = 0;
+  private seqText = 0;
+  private pingTimer: number | null = null;
+
+  constructor(handlers: BridgeHandlers) {
+    this.handlers = handlers;
+    const params = new URLSearchParams(window.location.search);
+    this.bridgeAddr = params.get("bridge");
+  }
+
+  public get isLoopbackMode(): boolean {
+    return Boolean(this.bridgeAddr);
+  }
+
+  public async connect(serverAddr: string, name: string): Promise<WelcomeData> {
+    this.disconnect();
+    if (this.bridgeAddr) {
+      return this.connectViaGoBridge(serverAddr, name);
+    }
+    // Fallback when running `vite dev` standalone in a regular browser for UI debugging.
+    return this.connectDirectWS(serverAddr, name);
+  }
+
+  private async connectViaGoBridge(serverAddr: string, name: string): Promise<WelcomeData> {
+    const base = `http://${this.bridgeAddr}`;
+    const res = await fetch(`${base}/bridge/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serverAddr, name }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(body.error || `连接失败 (${res.status})`);
+    }
+    const welcome = body as WelcomeData;
+    this.playerId = welcome.playerId;
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://${this.bridgeAddr}/bridge/ws`);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        this.ws = ws;
+        resolve();
+      };
+      ws.onerror = () => reject(new Error("无法连接到本地 Go Bridge WebSocket"));
+      ws.onmessage = (ev) => this.handleMessage(ev.data);
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+      };
+    });
+
+    return welcome;
+  }
+
+  private async connectDirectWS(serverAddr: string, name: string): Promise<WelcomeData> {
+    this.directServerAddr = serverAddr.trim();
+    const cleaned = this.directServerAddr.replace(/^https?:\/\//, "").replace(/^wss?:\/\//, "");
+    const wsURL = `ws://${cleaned}/ws`;
+
+    return new Promise<WelcomeData>((resolve, reject) => {
+      const ws = new WebSocket(wsURL);
+      ws.binaryType = "arraybuffer";
+      let settled = false;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            seq: ++this.seqText,
+            data: {
+              protocolVersion: 1,
+              name,
+              clientType: 2,
+              roomId: 0,
+              avatarHash: "",
+            },
+          })
+        );
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`无法连接到 ${wsURL}`));
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        if (!settled && typeof ev.data === "string") {
+          const env = JSON.parse(ev.data);
+          if (env.type === "welcome") {
+            settled = true;
+            this.ws = ws;
+            this.playerId = env.data.playerId;
+            this.startDirectPing();
+            resolve(env.data as WelcomeData);
+            return;
+          }
+          if (env.type === "error") {
+            settled = true;
+            ws.close();
+            reject(new Error(env.data?.message || "加入房间被拒绝"));
+            return;
+          }
+        }
+        this.handleMessage(ev.data);
+      };
+
+      ws.onclose = () => {
+        this.stopDirectPing();
+        if (this.ws === ws) {
+          this.ws = null;
+          this.handlers.onDisconnected("connection_closed");
+        }
+      };
+    });
+  }
+
+  private startDirectPing(): void {
+    this.stopDirectPing();
+    this.pingTimer = window.setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: "ping", seq: ++this.seqText, data: { t: Date.now() } }));
+      }
+    }, 5000);
+  }
+
+  private stopDirectPing(): void {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  public async sendChat(text: string): Promise<void> {
+    if (!text.trim()) return;
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "chat", seq: ++this.seqText, data: { text } }));
+    }
+  }
+
+  public sendTransform(tf: Transform): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const frame = encodeTransformFrame(this.playerId, ++this.seqTransform, tf);
+    this.ws.send(frame);
+  }
+
+  public disconnect(): void {
+    this.stopDirectPing();
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      prev.close();
+    }
+    if (this.bridgeAddr) {
+      void fetch(`http://${this.bridgeAddr}/bridge/disconnect`, { method: "POST" }).catch(() => {});
+    }
+    this.playerId = 0;
+  }
+
+  private handleMessage(data: string | ArrayBuffer): void {
+    if (typeof data === "string") {
+      try {
+        const env = JSON.parse(data);
+        switch (env.type) {
+          case "player_join":
+            this.handlers.onPlayerJoin(env.data as PlayerState);
+            break;
+          case "player_leave":
+            this.handlers.onPlayerLeave(env.data.playerId, env.data.reason || "disconnect");
+            break;
+          case "chat":
+            this.handlers.onChat(env.data as ChatBroadcastData);
+            break;
+          case "pong":
+            if (typeof env.data?.rttMs === "number") {
+              this.handlers.onPong(env.data.rttMs);
+            } else if (typeof env.data?.t === "number") {
+              this.handlers.onPong(Math.max(0, Date.now() - env.data.t));
+            }
+            break;
+          case "disconnected":
+            this.handlers.onDisconnected(env.data?.reason || "disconnected");
+            break;
+        }
+      } catch {
+        // Ignore malformed text frames.
+      }
+      return;
+    }
+
+    if (data instanceof ArrayBuffer) {
+      const decoded = decodeBinaryFrame(data);
+      if (!decoded) return;
+      if (decoded.header.msgType === MSG_TRANSFORM) {
+        const tf = decodeTransformPayload(decoded.payload);
+        if (tf) {
+          this.handlers.onTransform(decoded.header.playerId, tf);
+        }
+      }
+    }
+  }
+}

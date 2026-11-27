@@ -1,0 +1,196 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/protocol"
+)
+
+// Server exposes the unified single-port HTTP + WebSocket gateway for core.Server.
+type Server struct {
+	core *core.Server
+
+	mu       sync.Mutex
+	httpSrv  *http.Server
+	listener net.Listener
+	addr     string
+}
+
+func NewServer(coreSrv *core.Server) *Server {
+	return &Server{core: coreSrv}
+}
+
+// Start binds ListenAddr and begins serving HTTP API + WebSocket on a single TCP port.
+func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.httpSrv != nil {
+		return nil
+	}
+
+	cfg := s.core.Config()
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/rooms", s.handleRooms)
+	mux.HandleFunc("/ws", s.handleWS)
+
+	srv := &http.Server{
+		Handler:           withCORS(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	s.listener = ln
+	s.addr = ln.Addr().String()
+	s.httpSrv = srv
+
+	if err := s.core.Start(ctx); err != nil {
+		_ = ln.Close()
+		s.listener = nil
+		s.httpSrv = nil
+		return err
+	}
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// Listener closed unexpectedly.
+		}
+	}()
+
+	return nil
+}
+
+// Addr returns the actual bound address (useful when ListenAddr is ":0").
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addr
+}
+
+// Stop gracefully shuts down HTTP/WS listeners and stops core.Server.
+func (s *Server) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	srv := s.httpSrv
+	s.httpSrv = nil
+	s.listener = nil
+	s.mu.Unlock()
+
+	var stopErr error
+	if srv != nil {
+		stopErr = srv.Shutdown(ctx)
+	}
+	if err := s.core.Stop(); err != nil && stopErr == nil {
+		stopErr = err
+	}
+	return stopErr
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.core.GetHealth())
+}
+
+func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.core.GetRoomsResponse())
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+
+	sess := newWSSession(conn)
+	defer sess.Close("handler_exit")
+
+	// Phase 1 handshake: client must send "hello" text frame within timeout.
+	hsCtx, hsCancel := context.WithTimeout(r.Context(), wsHandshakeTimeout)
+	msgType, raw, err := conn.Read(hsCtx)
+	hsCancel()
+	if err != nil || msgType != websocket.MessageText {
+		_ = conn.Close(websocket.StatusPolicyViolation, "expected hello json")
+		return
+	}
+
+	var env protocol.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil || env.Type != protocol.TypeHello {
+		_ = conn.Close(websocket.StatusPolicyViolation, "expected hello message")
+		return
+	}
+	var hello protocol.HelloData
+	if err := json.Unmarshal(env.Data, &hello); err != nil {
+		_ = conn.Close(websocket.StatusPolicyViolation, "invalid hello payload")
+		return
+	}
+
+	player, welcome, err := s.core.RegisterPlayer(hello, sess)
+	if err != nil {
+		if errPayload, mErr := protocol.MarshalEnvelope(protocol.TypeError, env.Seq, protocol.ErrorData{
+			Code:    "JOIN_FAILED",
+			Message: err.Error(),
+		}); mErr == nil {
+			_ = sess.writeFrame(r.Context(), websocket.MessageText, errPayload)
+		}
+		_ = conn.Close(websocket.StatusPolicyViolation, err.Error())
+		return
+	}
+	defer s.core.UnregisterPlayer(player.ID, "disconnect")
+
+	welcomeBytes, err := protocol.MarshalEnvelope(protocol.TypeWelcome, env.Seq, welcome)
+	if err != nil {
+		return
+	}
+	if err := sess.SendText(welcomeBytes); err != nil {
+		return
+	}
+
+	connCtx, connCancel := context.WithCancel(r.Context())
+	defer connCancel()
+	go sess.writeLoop(connCtx)
+
+	for {
+		mt, data, err := conn.Read(connCtx)
+		if err != nil {
+			return
+		}
+		switch mt {
+		case websocket.MessageText:
+			s.core.HandleTextMessage(player.ID, data)
+		case websocket.MessageBinary:
+			s.core.HandleBinaryFrame(player.ID, data)
+		}
+	}
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

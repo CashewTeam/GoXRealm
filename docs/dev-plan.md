@@ -1,0 +1,113 @@
+# VRM 联机服务端与客户端 — 开发计划与进度记录
+
+> 配合文档：[系统架构设计](architecture.md) | [通信协议规范](protocol.md)
+> 状态图例：`[ ]` 待开始 · `[/]` 进行中 · `[x]` 已完成
+
+---
+
+## 1. 阶段总览
+
+| 阶段 | 名称 | 核心目标 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **Phase 1** | 双端 Go 核心 + 基础联机闭环 | 服务端启动，两个 Desktop 客户端进入公共大厅 `0`，第三人称移动互看 | `[x]` 已完成 |
+| **Phase 2** | VRM 模型缓存与 VMC 姿态同步 | 导入 VRM (0.x/1.0) 缓存分发 + `.vrma` 动画驱动并打包标准 VMC/OSC 同步骨骼与形态键 | `[ ]` 待开始 |
+| **Phase 3** | 文本聊天与 3D 空间语音 | 房间内文本聊天 + 麦克风采集/VAD + 远端 3D `PositionalAudio` 播放 | `[ ]` 待开始 |
+| **Phase 4** | 服务端 MyGo Native UI | 桌面服务端可视化管理界面（启停/重启、配置、房间玩家监控、流量与日志调试） | `[ ]` 待开始 |
+| **Phase 5** | 零证书加密、多房间与跨平台扩展 | X25519 + 房间密码 AES-256-GCM 加密、多房间管理、局域网发现、Headless 机器人与 Android 嵌入预研 | `[ ]` 待开始 |
+
+---
+
+## 2. 详细任务清单
+
+### Phase 1：双端 Go 核心 + 基础联机闭环
+
+**服务端 (`src/server`)**
+- [x] 初始化 Go Module（根 `go.mod`）及共享协议包（`src/shared/protocol/`：JSON 信封、12B 二进制包头编解码、`0x01 TRANSFORM`）
+- [x] 实现 `core/` 核心引擎：`Config`（支持 `config.json` 自动生成与加载）、`Server` 生命周期、`RoomManager`（默认公共大厅 `roomId = 0`）、`Player` 会话与心跳超时清理
+- [x] 实现 `transport/` 单端口 `HTTP + WebSocket`（默认 `:8080`）：`/api/v1/health`、`/api/v1/rooms`、`/ws` 握手（`hello`/`welcome`）、成员进退房广播、双队列慢客户端保护、坐标实时转发
+- [x] 实现 `cmd/headless/` 命令行启动入口，方便无 UI 快速启动与联调
+
+**客户端 (`src/client`)**
+- [x] 初始化 `src/client/core` 纯 Go 客户端核心库：WS 连接、握手、心跳、坐标发送与远端状态事件回调
+- [x] 初始化 `src/client/desktop`（MyGo WebUI 壳 + 本机回环桥接服务 + `frontend/` Vite + TS + Three.js）
+- [x] 实现前端基础场景：登录页（玩家名、服务器 `IP:端口`）、地面网格场景、占位角色（胶囊体/朝向目镜/头顶名牌）、WASD + 鼠标第三人称控制、远端玩家位置插值同步与基础文字聊天
+
+**Phase 1 验收标准**
+- [x] 自动化端到端测试通过（`TestServerJoinRelayAndAntiSpoof`、`TestEndToEndTwoClientsInLobby`），`CGO_ENABLED=0` 成功编译 `bin/vrm-server.exe` 与 `bin/vrm-client-desktop.exe`
+- [ ] 手动双开 `bin/vrm-client-desktop.exe` 联机验证（实机视觉与键鼠操作验收）
+
+---
+
+### Phase 2：VRM 模型缓存与 VMC 姿态同步
+
+**服务端 (`src/server`)**
+- [ ] 实现 `core/avatar_store.go`：SHA-256 校验、本地 `./cache/avatars/` 落盘存储、单文件大小限制与总容量 LRU 淘汰
+- [ ] 实现 `transport/avatar_http.go`：`HEAD / PUT / GET /api/v1/avatars/{hash}`
+- [ ] 完善 `avatar_update` / `avatar_updated` 信令与 `0x02 VMC_OSC` 二进制帧广播
+
+**客户端 (`src/client`)**
+- [ ] `client/core` 实现本地磁盘 VRM 缓存（SHA-256 计算、`HEAD -> PUT` 秒传/上传、`GET` 下载缓存）与本机回环 HTTP 文件直出接口
+- [ ] 前端集成 `@pixiv/three-vrm`（兼容 VRM 0.x 与 1.0）与 `@pixiv/three-vrm-animation`
+- [ ] 支持选择导入本地 `.vrm`（使用 `assets/VRM/` 下的 0.x / 1.0 示例模型验证）与 `.vrma` 动画（使用 `assets/VRMA/` 验证）
+- [ ] 实现前端 **VMC/OSC 打包器**：将动画驱动后的本地 VRM 骨骼与形态键以 20~30Hz 打包为标准 OSC Bundle（`/VMC/Ext/Bone/Pos`、`/VMC/Ext/Blend/Val`）发送
+- [ ] 实现前端 **VMC/OSC 解包与回放器**：将收到的远端 VMC 数据平滑应用到对应远端 VRM 模型上
+
+**Phase 2 验收标准**
+- [ ] 客户端 A 分别导入 VRM 0.x（`AliciaSolid.vrm`）和 VRM 1.0（`Seed-san.vrm`）并播放 `.vrma` 舞蹈/篮球动画，客户端 B 自动拉取模型并流畅还原骨骼动作；重连或重复导入同一模型时触发服务端/本地缓存秒传。
+
+---
+
+### Phase 3：文本聊天与 3D 空间语音
+
+**服务端 (`src/server`)**
+- [ ] 完善 `chat` 文本消息广播（附带服务端时间戳）
+- [ ] 完善 `0x03 VOICE` 语音二进制帧原样转发（预留距离裁剪扩展位）
+
+**客户端 (`src/client`)**
+- [ ] 前端实现聊天输入框、消息记录面板与角色头顶聊天气泡（可选）
+- [ ] 前端实现麦克风采集（Web Audio `AudioWorklet`）、静音检测（VAD）、按键说话/自由麦切换与编码打包（支持 `PCM16` / `Opus`）
+- [ ] 前端实现远端语音解码与 Three.js `PositionalAudio` 绑定到远端角色头部节点
+
+**Phase 3 验收标准**
+- [ ] 双端可正常收发文字消息；开启麦克风说话时另一端能清晰听到，且走近/走远、左转/右转时有明显的 3D 空间方位与衰减效果。
+
+---
+
+### Phase 4：服务端 MyGo Native UI
+
+- [ ] 初始化 `src/server/cmd/desktop`（MyGo Native UI 入口），对接 `core.Server` 生命周期与 `SubscribeEvents()`
+- [ ] 实现 **控制栏**：启动 / 停止 / 重启按钮、状态指示灯、本机局域网 IP + 端口一键复制
+- [ ] 实现 **配置面板**：端口、最大人数、房间密码、VRM 缓存上限修改与 `config.json` 持久化
+- [ ] 实现 **房间与在线玩家面板**：实时展示大厅 `0` 在线玩家（ID、昵称、类型、VRM Hash、延迟）
+- [ ] 实现 **调试信息面板**：实时吞吐统计（包/秒、KB/s）与可滚动过滤的日志流
+
+**Phase 4 验收标准**
+- [ ] 双击服务端桌面程序即可可视化启停、改配置并重启；客户端接入/切换模型/发消息时，服务端 UI 实时刷新状态与调试日志。
+
+---
+
+### Phase 5：零证书加密、多房间与跨平台扩展
+
+- [ ] **零证书应用层加密**：服务端与 `client/core` 实现 X25519 ECDH 握手、房间密码校验与 `AES-256-GCM` 加密（VRM 密文落盘缓存、语音帧 `FLAG_ENCRYPTED`、聊天密文）
+- [ ] **可选 TLS (`HTTPS/WSS`)**：服务端配置支持加载外部证书文件（适配公网域名场景）
+- [ ] **多房间支持**：开放创建房间、房间列表刷新、切换房间与空房间自动回收
+- [ ] **局域网自动发现**：同端口 UDP `:8080` 广播探测与响应
+- [ ] **Headless 机器人示例 (`src/client/headless`)**：基于 `client/core` 编写可模拟多玩家走动与发 VMC 的压测/AI 脚手架
+- [ ] **Android / PICO 嵌入预研**：验证 `src/server/core` 使用 `gomobile bind` 导出 AAR 的可行性与接口封装
+
+---
+
+## 3. 开发环境检查项
+
+- [x] Go：`go1.27.4 windows/amd64`（位于 `C:\Program Files\Go\bin\go.exe`，`CGO_ENABLED=0` 编译通过）
+- [x] Node.js `v24.15.0` / Bun `1.4.5`（前端 `tsc + vite build` 通过）
+- [x] MyGo `v0.10.0`（`github.com/egoist/mygo`，Windows WebView2 单文件编译通过）
+
+---
+
+## 4. 变更与进度日志
+
+| 日期 | 记录 |
+| :--- | :--- |
+| 2026-11-28 | 完成初版 [architecture.md](architecture.md)、[protocol.md](protocol.md) 与 [dev-plan.md](dev-plan.md)；确定单端口 `HTTP + WebSocket`、共享纯 Go `client/core`、MyGo Native UI / WebUI 双端形态及零证书应用层加密方向；配置 `.gitignore` 忽略本地测试素材 `assets/`。 |
+| 2026-11-28 | **Phase 1 开发完成**：实现共享协议包 `src/shared/protocol`、纯 Go 服务端核心 `src/server/core`、单端口 `HTTP + WebSocket` 网关 `src/server/transport`、命令行服务端 `src/server/cmd/headless`、共享 Go 客户端核心 `src/client/core` 与 MyGo WebUI + Three.js 桌面客户端 `src/client/desktop`；单元测试与端到端联机测试全部通过，成功编译 `bin/vrm-server.exe` 与 `bin/vrm-client-desktop.exe`。 |

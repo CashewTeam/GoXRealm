@@ -1,0 +1,66 @@
+package main
+
+import (
+	"embed"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/url"
+	"os"
+
+	"github.com/egoist/mygo"
+)
+
+//go:embed all:frontend/dist
+var frontendDist embed.FS
+
+// DesktopBridge exposes the local loopback bridge address via MyGo IPC as well.
+type DesktopBridge struct {
+	addr string
+}
+
+func (d DesktopBridge) BridgeAddr() string {
+	return d.addr
+}
+
+func main() {
+	devURL := flag.String("dev-url", os.Getenv("VRM_CLIENT_DEV_URL"), "optional Vite dev server URL (e.g. http://localhost:5173)")
+	flag.Parse()
+
+	bridge := newLocalBridge()
+	bridgeAddr, err := bridge.Start()
+	if err != nil {
+		log.Fatalf("start local bridge failed: %v", err)
+	}
+	defer bridge.Stop()
+
+	mygo.Bind(DesktopBridge{addr: bridgeAddr})
+
+	targetURL := fmt.Sprintf("/?bridge=%s", url.QueryEscape(bridgeAddr))
+	if *devURL != "" {
+		targetURL = fmt.Sprintf("%s/?bridge=%s", *devURL, url.QueryEscape(bridgeAddr))
+	} else {
+		sub, err := fs.Sub(frontendDist, "frontend/dist")
+		if err != nil {
+			log.Fatalf("embed frontend dist failed: %v", err)
+		}
+		mygo.SetFrontend(sub)
+	}
+
+	mygo.App.WhenReady(func() {
+		mygo.NewWindow(mygo.WindowOptions{
+			Title:           "VRMLanClient (Desktop Prototype)",
+			Width:           1280,
+			Height:          800,
+			MinWidth:        900,
+			MinHeight:       600,
+			BackgroundColor: "#0e1118",
+			URL:             targetURL,
+		})
+	})
+
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

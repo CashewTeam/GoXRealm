@@ -1,0 +1,61 @@
+package protocol
+
+const (
+	ProtocolVersion uint8  = 1
+	LobbyRoomID     uint32 = 0
+	LobbyRoomName          = "Public Lobby"
+
+	BinaryHeaderSize     = 12
+	TransformPayloadSize = 28
+)
+
+// ClientType identifies the type of connecting client.
+type ClientType uint8
+
+const (
+	ClientTypeHeadless ClientType = 0
+	ClientTypeXR       ClientType = 1
+	ClientTypeDesktop  ClientType = 2
+)
+
+func (c ClientType) String() string {
+	switch c {
+	case ClientTypeHeadless:
+		return "Headless"
+	case ClientTypeXR:
+		return "XR"
+	case ClientTypeDesktop:
+		return "Desktop"
+	default:
+		return "Unknown"
+	}
+}
+
+// Binary message types carried inside the 12-byte binary frame header.
+const (
+	MsgTransform uint8 = 0x01
+	MsgVMCOSC    uint8 = 0x02
+	MsgVoice     uint8 = 0x03
+)
+
+// Flags bitmask for binary frame headers.
+const (
+	FlagNone       uint16 = 0x0000
+	FlagVoiceOpus  uint16 = 0x0001
+	FlagVoicePCM16 uint16 = 0x0002
+	FlagEncrypted  uint16 = 0x0100
+)
+
+// Signaling JSON message type names.
+const (
+	TypeHello         = "hello"
+	TypeWelcome       = "welcome"
+	TypePlayerJoin    = "player_join"
+	TypePlayerLeave   = "player_leave"
+	TypeAvatarUpdate  = "avatar_update"
+	TypeAvatarUpdated = "avatar_updated"
+	TypeChat          = "chat"
+	TypePing          = "ping"
+	TypePong          = "pong"
+	TypeError         = "error"
+)
