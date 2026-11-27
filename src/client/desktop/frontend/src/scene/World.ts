@@ -1,9 +1,12 @@
 import * as THREE from "three";
+import { VRMFirstPerson } from "@pixiv/three-vrm";
 import { VRMAnimation } from "@pixiv/three-vrm-animation";
 import { PlayerState, Transform } from "../bridge/protocol";
 import { VoiceManager } from "../audio/VoiceManager";
 import { decodeVmcPacket } from "../vrm/oscVmc";
 import {
+  ExpressionListInfo,
+  LipSyncDebugState,
   loadVrmaFromBuffer,
   loadVrmFromBuffer,
   loadVrmFromUrl,
@@ -169,6 +172,8 @@ function createPlaceholderBody(colorHex: number): THREE.Group {
   return bodyGroup;
 }
 
+export type CameraMode = "third" | "first";
+
 export class World {
   private container: HTMLElement;
   private scene: THREE.Scene;
@@ -189,13 +194,17 @@ export class World {
   private localQuat = new THREE.Quaternion();
   private remotes = new Map<number, RemoteAvatar>();
 
-  // Third-person camera orbit state
+  // Camera & game-style Pointer Lock look state
+  private cameraMode: CameraMode = "third";
   private camYaw = 0;
-  private camPitch = 0.28;
+  private camPitch = 0.25;
   private camDist = 4.2;
-  private isDragging = false;
+  private isPointerLocked = false;
+  private isRightDragging = false;
   private lastMouseX = 0;
   private lastMouseY = 0;
+  private tempEyePos = new THREE.Vector3();
+  private tempLookAt = new THREE.Vector3();
 
   private keys = new Set<string>();
   private inputEnabled = false;
@@ -203,6 +212,8 @@ export class World {
   private onLocalTransform?: (tf: Transform) => void;
   private onLocalVmc?: (oscBytes: Uint8Array) => void;
   private onCoordsUpdate?: (pos: THREE.Vector3) => void;
+  private onCameraModeChange?: (mode: CameraMode) => void;
+  private onPointerLockChange?: (locked: boolean) => void;
 
   constructor(
     container: HTMLElement,
@@ -211,6 +222,8 @@ export class World {
       onLocalTransform?: (tf: Transform) => void;
       onLocalVmc?: (oscBytes: Uint8Array) => void;
       onCoordsUpdate?: (pos: THREE.Vector3) => void;
+      onCameraModeChange?: (mode: CameraMode) => void;
+      onPointerLockChange?: (locked: boolean) => void;
     }
   ) {
     this.container = container;
@@ -218,17 +231,20 @@ export class World {
     this.onLocalTransform = opts.onLocalTransform;
     this.onLocalVmc = opts.onLocalVmc;
     this.onCoordsUpdate = opts.onCoordsUpdate;
+    this.onCameraModeChange = opts.onCameraModeChange;
+    this.onPointerLockChange = opts.onPointerLockChange;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x111722);
     this.scene.fog = new THREE.Fog(0x111722, 24, 75);
 
     this.camera = new THREE.PerspectiveCamera(
-      60,
+      62,
       container.clientWidth / Math.max(1, container.clientHeight),
-      0.1,
+      0.06,
       200
     );
+    this.applyCameraLayers();
     if (this.voiceManager) {
       this.camera.add(this.voiceManager.listener);
     }
@@ -294,6 +310,10 @@ export class World {
 
   public setSessionActive(active: boolean, localName?: string, localPlayerId?: number): void {
     this.inputEnabled = active;
+    if (!active) {
+      this.exitPointerLock();
+      this.setCameraMode("third");
+    }
     this.clearLocalAvatar();
     this.clearRemotePlayers();
 
@@ -311,6 +331,68 @@ export class World {
       this.localQuat.identity();
       this.localRoot.position.copy(this.localPos);
       this.scene.add(this.localRoot);
+      this.applyCameraLayers();
+    }
+  }
+
+  public get currentCameraMode(): CameraMode {
+    return this.cameraMode;
+  }
+
+  public toggleCameraMode(): CameraMode {
+    const next: CameraMode = this.cameraMode === "third" ? "first" : "third";
+    this.setCameraMode(next);
+    return next;
+  }
+
+  public setCameraMode(mode: CameraMode): void {
+    this.cameraMode = mode;
+    if (mode === "third") {
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch, -0.25, 1.25);
+    } else {
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch, -1.35, 1.35);
+    }
+    this.applyCameraLayers();
+    this.onCameraModeChange?.(mode);
+  }
+
+  public exitPointerLock(): void {
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock();
+    }
+  }
+
+  private applyCameraLayers(): void {
+    const isFirst = this.cameraMode === "first";
+    // Layer 0: world + remote players + shared local body
+    this.camera.layers.enable(0);
+    if (isFirst) {
+      this.camera.layers.enable(VRMFirstPerson.DEFAULT_FIRSTPERSON_ONLY_LAYER);
+      this.camera.layers.disable(VRMFirstPerson.DEFAULT_THIRDPERSON_ONLY_LAYER);
+    } else {
+      this.camera.layers.disable(VRMFirstPerson.DEFAULT_FIRSTPERSON_ONLY_LAYER);
+      this.camera.layers.enable(VRMFirstPerson.DEFAULT_THIRDPERSON_ONLY_LAYER);
+    }
+
+    // Hide local name tag / chat bubble / placeholder head in first-person so nothing obstructs view.
+    if (this.localNameTag) {
+      this.localNameTag.sprite.visible = !isFirst;
+    }
+    if (this.localChatBubble) {
+      this.localChatBubble.sprite.visible = !isFirst;
+    }
+    if (this.localPlaceholder) {
+      if (this.localVrm) {
+        this.localPlaceholder.visible = false;
+      } else {
+        this.localPlaceholder.visible = true;
+        // Hide placeholder head (child 1) & visor (child 2) in first-person; keep torso visible.
+        if (this.localPlaceholder.children[1]) this.localPlaceholder.children[1].visible = !isFirst;
+        if (this.localPlaceholder.children[2]) this.localPlaceholder.children[2].visible = !isFirst;
+      }
+    }
+    if (this.localVrm && !this.localVrm.supportsFirstPersonLayers) {
+      this.localVrm.vrm.scene.visible = !isFirst;
     }
   }
 
@@ -353,11 +435,13 @@ export class World {
     }
 
     const ctrl = new VrmAvatarController(vrm);
+    ctrl.setupLocalFirstPerson();
     this.localRoot.add(vrm.scene);
     this.localVrm = ctrl;
     if (this.localNameTag) {
       this.localNameTag.sprite.position.y = ctrl.headHeight;
     }
+    this.applyCameraLayers();
 
     if (this.pendingVrma) {
       ctrl.playVrma(this.pendingVrma.anim, this.pendingVrma.name);
@@ -383,6 +467,42 @@ export class World {
 
   public get hasLocalVrm(): boolean {
     return this.localVrm !== null;
+  }
+
+  public getLocalExpressions(): ExpressionListInfo {
+    return this.localVrm ? this.localVrm.getExpressionList() : { presets: [], custom: [] };
+  }
+
+  public getLocalExpressionValue(name: string): number {
+    return this.localVrm ? this.localVrm.getExpressionValue(name) : 0;
+  }
+
+  public getLocalExpressionBindCount(name: string): number {
+    return this.localVrm ? this.localVrm.getExpressionBindCount(name) : 0;
+  }
+
+  public setLocalManualExpression(name: string, value: number): void {
+    this.localVrm?.setManualExpression(name, value);
+  }
+
+  public resetLocalManualExpressions(): void {
+    this.localVrm?.resetManualExpressions();
+  }
+
+  public setLocalLipSyncEnabled(enabled: boolean): void {
+    this.localVrm?.setLipSyncEnabled(enabled);
+  }
+
+  public setLocalLipGain(gain: number): void {
+    this.localVrm?.setLipGain(gain);
+  }
+
+  public setLocalAutoBlinkEnabled(enabled: boolean): void {
+    this.localVrm?.setAutoBlinkEnabled(enabled);
+  }
+
+  public getLocalLipSyncDebug(): LipSyncDebugState | null {
+    return this.localVrm ? this.localVrm.getLipSyncDebugState() : null;
   }
 
   public setLocalSpeaking(rms: number, speaking: boolean): void {
@@ -417,6 +537,7 @@ export class World {
       const sprite = createChatBubbleSprite(text);
       const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
       sprite.position.set(0, baseY + 0.52, 0);
+      sprite.visible = this.cameraMode !== "first";
       this.localRoot.add(sprite);
       this.localChatBubble = { sprite, expiresAt };
       return;
@@ -564,39 +685,86 @@ export class World {
     });
 
     window.addEventListener("keydown", (e) => {
+      if (e.code === "F5") {
+        // Prevent WebView2 default page reload and switch camera mode when in-world.
+        e.preventDefault();
+        if (this.inputEnabled && !e.repeat) {
+          this.toggleCameraMode();
+        }
+        return;
+      }
+      if (e.code === "Escape") {
+        this.exitPointerLock();
+        return;
+      }
       if (this.isTypingInInput()) return;
       this.keys.add(e.code);
     });
     window.addEventListener("keyup", (e) => {
       this.keys.delete(e.code);
     });
-    window.addEventListener("blur", () => this.keys.clear());
+    window.addEventListener("blur", () => {
+      this.keys.clear();
+      this.isRightDragging = false;
+    });
 
     const dom = this.renderer.domElement;
     dom.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // Game-style mouse look: clicking the 3D viewport locks the cursor; ESC releases it.
     dom.addEventListener("mousedown", (e) => {
       if (!this.inputEnabled) return;
       void this.voiceManager?.resumeAudioContext();
-      this.isDragging = true;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
+      if (e.button === 0 && document.pointerLockElement !== dom) {
+        dom.requestPointerLock?.();
+      } else if (e.button === 2) {
+        this.isRightDragging = true;
+        this.lastMouseX = e.clientX;
+        this.lastMouseY = e.clientY;
+      }
     });
+
+    document.addEventListener("pointerlockchange", () => {
+      this.isPointerLocked = document.pointerLockElement === dom;
+      if (!this.isPointerLocked) {
+        this.keys.clear();
+      }
+      this.onPointerLockChange?.(this.isPointerLocked);
+    });
+
     window.addEventListener("mouseup", () => {
-      this.isDragging = false;
+      this.isRightDragging = false;
     });
+
     window.addEventListener("mousemove", (e) => {
-      if (!this.isDragging) return;
-      const dx = e.clientX - this.lastMouseX;
-      const dy = e.clientY - this.lastMouseY;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
-      this.camYaw -= dx * 0.006;
-      this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.005, -0.25, 1.25);
+      if (!this.inputEnabled) return;
+      let dx = 0;
+      let dy = 0;
+      if (this.isPointerLocked) {
+        dx = e.movementX;
+        dy = e.movementY;
+        // Filter occasional Chromium/WebView2 pointer-lock jump spikes
+        if (Math.abs(dx) > 300 || Math.abs(dy) > 300) return;
+      } else if (this.isRightDragging) {
+        dx = e.clientX - this.lastMouseX;
+        dy = e.clientY - this.lastMouseY;
+        this.lastMouseX = e.clientX;
+        this.lastMouseY = e.clientY;
+      } else {
+        return;
+      }
+
+      const sensitivity = 0.0026;
+      this.camYaw -= dx * sensitivity;
+      const pitchMin = this.cameraMode === "first" ? -1.35 : -0.25;
+      const pitchMax = this.cameraMode === "first" ? 1.35 : 1.25;
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * sensitivity, pitchMin, pitchMax);
     });
+
     dom.addEventListener(
       "wheel",
       (e) => {
-        if (!this.inputEnabled) return;
+        if (!this.inputEnabled || this.cameraMode === "first") return;
         this.camDist = THREE.MathUtils.clamp(this.camDist + e.deltaY * 0.004, 1.6, 12.0);
       },
       { passive: true }
@@ -615,6 +783,7 @@ export class World {
 
     if (this.inputEnabled && this.localRoot) {
       const moveSpeed = this.updateLocalPlayer(dt);
+      this.localVrm?.setLookPitch(this.cameraMode === "first" ? this.camPitch : 0);
       this.localVrm?.updateLocal(dt, moveSpeed);
       this.updateCamera();
 
@@ -688,9 +857,18 @@ export class World {
 
       this.localPos.addScaledVector(dir, speed * dt);
 
-      const targetYaw = Math.atan2(dir.x, dir.z);
-      const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetYaw);
-      this.localQuat.slerp(targetQuat, 1 - Math.exp(-14 * dt));
+      if (this.cameraMode === "third") {
+        const targetYaw = Math.atan2(dir.x, dir.z);
+        const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetYaw);
+        this.localQuat.slerp(targetQuat, 1 - Math.exp(-14 * dt));
+      }
+    }
+
+    // In first-person, body always aligns smoothly with the camera facing direction.
+    if (this.cameraMode === "first") {
+      const faceYaw = this.camYaw + Math.PI;
+      const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), faceYaw);
+      this.localQuat.slerp(targetQuat, 1 - Math.exp(-20 * dt));
     }
 
     if (this.keys.has("Space") && this.localPos.y <= 0.001) {
@@ -710,6 +888,30 @@ export class World {
   }
 
   private updateCamera(): void {
+    if (this.cameraMode === "first") {
+      const eyeHeight = this.localVrm ? this.localVrm.restEyeHeight : 1.52;
+      this.tempEyePos.set(this.localPos.x, this.localPos.y + eyeHeight, this.localPos.z);
+
+      const cosPitch = Math.cos(this.camPitch);
+      const lookX = -Math.sin(this.camYaw) * cosPitch;
+      const lookY = -Math.sin(this.camPitch);
+      const lookZ = -Math.cos(this.camYaw) * cosPitch;
+
+      // Slight forward nudge (0.04m) keeps near-plane cleanly in front of neck/collar
+      this.camera.position.set(
+        this.tempEyePos.x + -Math.sin(this.camYaw) * 0.04,
+        this.tempEyePos.y,
+        this.tempEyePos.z + -Math.cos(this.camYaw) * 0.04
+      );
+      this.tempLookAt.set(
+        this.camera.position.x + lookX,
+        this.camera.position.y + lookY,
+        this.camera.position.z + lookZ
+      );
+      this.camera.lookAt(this.tempLookAt);
+      return;
+    }
+
     const target = new THREE.Vector3(this.localPos.x, this.localPos.y + 1.35, this.localPos.z);
     const horiz = Math.cos(this.camPitch) * this.camDist;
     const vert = Math.sin(this.camPitch) * this.camDist;

@@ -130,6 +130,14 @@ export class VoiceManager {
     this.vadThreshold = Math.max(0.002, Math.min(0.2, threshold));
   }
 
+  public get currentVadThreshold(): number {
+    return this.vadThreshold;
+  }
+
+  public get vadHangoverRemaining(): number {
+    return this.vadHangoverFrames;
+  }
+
   public setLoopbackTest(enabled: boolean): void {
     this.loopbackTest = enabled;
     this.loopbackNextTime = 0;

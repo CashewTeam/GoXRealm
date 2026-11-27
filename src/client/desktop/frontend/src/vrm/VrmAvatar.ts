@@ -1,6 +1,14 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { VRM, VRMHumanBoneName, VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
+import { GLTF, GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import {
+  VRM,
+  VRMExpression,
+  VRMExpressionMorphTargetBind,
+  VRMFirstPerson,
+  VRMHumanBoneName,
+  VRMLoaderPlugin,
+  VRMUtils,
+} from "@pixiv/three-vrm";
 import {
   createVRMAnimationClip,
   VRMAnimation,
@@ -34,6 +42,7 @@ export async function loadVrmFromBuffer(buffer: ArrayBuffer): Promise<VRM> {
   if (!vrm) {
     throw new Error("所选文件不是有效的 VRM 模型");
   }
+  await repairVrmExpressionBinds(gltf, vrm);
   prepareVrm(vrm);
   return vrm;
 }
@@ -45,6 +54,7 @@ export async function loadVrmFromUrl(url: string): Promise<VRM> {
   if (!vrm) {
     throw new Error("下载的模型不是有效的 VRM 文件");
   }
+  await repairVrmExpressionBinds(gltf, vrm);
   prepareVrm(vrm);
   return vrm;
 }
@@ -57,6 +67,257 @@ export async function loadVrmaFromBuffer(buffer: ArrayBuffer): Promise<VRMAnimat
     throw new Error("所选文件不包含有效的 VRMA 骨骼动画");
   }
   return anims[0];
+}
+
+export interface LipSyncDebugState {
+  enabled: boolean;
+  autoBlink: boolean;
+  gain: number;
+  lastRms: number;
+  targetLevel: number;
+  currentLevel: number;
+}
+
+export interface ExpressionListInfo {
+  presets: string[];
+  custom: string[];
+}
+
+const V0_TO_V1_PRESET_MAP: Record<string, string> = {
+  a: "aa",
+  i: "ih",
+  u: "ou",
+  e: "ee",
+  o: "oh",
+  blink: "blink",
+  joy: "happy",
+  angry: "angry",
+  sorrow: "sad",
+  fun: "relaxed",
+  lookup: "lookUp",
+  lookdown: "lookDown",
+  lookleft: "lookLeft",
+  lookright: "lookRight",
+  blink_l: "blinkLeft",
+  blink_r: "blinkRight",
+  neutral: "neutral",
+};
+
+const EXPRESSION_MORPH_ALIASES: Record<string, string[]> = {
+  aa: ["aa", "a", "あ", "moutha", "mtha", "vrcvaa", "jawopen"],
+  ih: ["ih", "i", "い", "mouthi", "mthi", "vrcvih"],
+  ou: ["ou", "u", "う", "mouthu", "mthu", "vrcvou"],
+  ee: ["ee", "e", "え", "mouthe", "mthe", "vrcvee"],
+  oh: ["oh", "o", "お", "moutho", "mtho", "vrcvoh"],
+  blink: ["blink", "eyeclose", "close", "まばたき"],
+  blinkLeft: ["blinkleft", "blinkl", "eyeblinkleft", "winkl"],
+  blinkRight: ["blinkright", "blinkr", "eyeblinkright", "winkr"],
+  happy: ["happy", "joy", "smile", "笑い"],
+  angry: ["angry", "anger", "eyebrowangry", "怒り"],
+  sad: ["sad", "sorrow", "eyebrowsad", "悲しみ"],
+  relaxed: ["relaxed", "fun", "nagomi", "smile2", "楽し"],
+  surprised: ["surprised", "surprise", "shocked", "驚き"],
+};
+
+function normalizeMorphKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/^face_blendshape\./i, "")
+    .replace(/^fcl_(all|mth|eye|brw)_/i, "")
+    .replace(/[\s_\-.]+/g, "");
+}
+
+function hasMorphBind(expr: VRMExpression, mesh: THREE.Mesh, index: number): boolean {
+  return expr.binds.some(
+    (b) => b instanceof VRMExpressionMorphTargetBind && b.index === index && b.primitives.includes(mesh)
+  );
+}
+
+function collectValidMorphPrimitives(node: THREE.Object3D, morphIndex: number): THREE.Mesh[] {
+  const result: THREE.Mesh[] = [];
+  node.traverse((obj) => {
+    if (
+      obj instanceof THREE.Mesh &&
+      Array.isArray(obj.morphTargetInfluences) &&
+      morphIndex >= 0 &&
+      morphIndex < obj.morphTargetInfluences.length
+    ) {
+      result.push(obj);
+    }
+  });
+  return result;
+}
+
+/**
+ * Repairs missing VRM morph target binds that @pixiv/three-vrm silently drops:
+ * 1) VRM 0.x & 1.0 multi-primitive meshes where only some sub-meshes carry morph targets
+ *    (e.g. AliciaSolid.vrm face mesh has 3 primitives with [49, 0, 0] targets, which fails
+ *    three-vrm's strict `primitives.every(...)` check and also races due to unawaited `forEach`).
+ * 2) Models exported with empty `blendShapeGroups[].binds` whose face meshes still carry
+ *    named morph targets (e.g. a/i/u/e/o/blink/smile/custom names in `morphTargetDictionary`).
+ */
+export async function repairVrmExpressionBinds(gltf: GLTF, vrm: VRM): Promise<void> {
+  const exprMgr = vrm.expressionManager;
+  if (!exprMgr) return;
+
+  const json = gltf.parser?.json as
+    | {
+        nodes?: Array<{ mesh?: number }>;
+        extensions?: {
+          VRM?: {
+            blendShapeMaster?: {
+              blendShapeGroups?: Array<{
+                name?: string;
+                presetName?: string;
+                binds?: Array<{ mesh?: number; index?: number; weight?: number }>;
+              }>;
+            };
+          };
+          VRMC_vrm?: {
+            expressions?: {
+              preset?: Record<string, { morphTargetBinds?: Array<{ node?: number; index?: number; weight?: number }> }>;
+              custom?: Record<string, { morphTargetBinds?: Array<{ node?: number; index?: number; weight?: number }> }>;
+            };
+          };
+        };
+      }
+    | undefined;
+
+  // 1a. Repair VRM 0.x multi-primitive morph target binds
+  const v0Groups = json?.extensions?.VRM?.blendShapeMaster?.blendShapeGroups;
+  if (Array.isArray(v0Groups)) {
+    for (const group of v0Groups) {
+      const presetKey = group.presetName?.toLowerCase() ?? "";
+      const exprName = V0_TO_V1_PRESET_MAP[presetKey] ?? group.name;
+      if (!exprName || !Array.isArray(group.binds) || group.binds.length === 0) continue;
+
+      let expr = exprMgr.getExpression(exprName);
+      if (!expr) {
+        expr = new VRMExpression(exprName);
+        vrm.scene.add(expr);
+        exprMgr.registerExpression(expr);
+      }
+
+      for (const bind of group.binds) {
+        if (bind.mesh === undefined || bind.index === undefined) continue;
+        const nodeIndices: number[] = [];
+        json?.nodes?.forEach((n, idx) => {
+          if (n.mesh === bind.mesh) nodeIndices.push(idx);
+        });
+        for (const nodeIdx of nodeIndices) {
+          const node = (await gltf.parser.getDependency("node", nodeIdx)) as THREE.Object3D | undefined;
+          if (!node) continue;
+          const missing = collectValidMorphPrimitives(node, bind.index).filter(
+            (m) => !hasMorphBind(expr!, m, bind.index!)
+          );
+          if (missing.length > 0) {
+            expr.addBind(
+              new VRMExpressionMorphTargetBind({
+                primitives: missing,
+                index: bind.index,
+                weight: 0.01 * (bind.weight ?? 100),
+              })
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // 1b. Repair VRM 1.0 partial-primitive morph target binds if any were dropped
+  const v1Exprs = json?.extensions?.VRMC_vrm?.expressions;
+  if (v1Exprs) {
+    const entries = [
+      ...Object.entries(v1Exprs.preset ?? {}),
+      ...Object.entries(v1Exprs.custom ?? {}),
+    ];
+    for (const [exprName, schema] of entries) {
+      if (!Array.isArray(schema?.morphTargetBinds) || schema.morphTargetBinds.length === 0) continue;
+      const expr = exprMgr.getExpression(exprName);
+      if (!expr) continue;
+      for (const bind of schema.morphTargetBinds) {
+        if (bind.node === undefined || bind.index === undefined) continue;
+        const node = (await gltf.parser.getDependency("node", bind.node)) as THREE.Object3D | undefined;
+        if (!node) continue;
+        const missing = collectValidMorphPrimitives(node, bind.index).filter(
+          (m) => !hasMorphBind(expr, m, bind.index!)
+        );
+        if (missing.length > 0) {
+          expr.addBind(
+            new VRMExpressionMorphTargetBind({
+              primitives: missing,
+              index: bind.index,
+              weight: bind.weight ?? 1.0,
+            })
+          );
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: for models whose VRM blendShapeGroups have empty binds[], bind by morphTargetDictionary name
+  const morphLookup = new Map<string, Array<{ mesh: THREE.Mesh; index: number }>>();
+  vrm.scene.traverse((obj) => {
+    if (
+      obj instanceof THREE.Mesh &&
+      obj.morphTargetDictionary &&
+      Array.isArray(obj.morphTargetInfluences) &&
+      obj.morphTargetInfluences.length > 0
+    ) {
+      for (const [rawName, index] of Object.entries(obj.morphTargetDictionary)) {
+        const norm = normalizeMorphKey(rawName);
+        if (!norm) continue;
+        let list = morphLookup.get(norm);
+        if (!list) {
+          list = [];
+          morphLookup.set(norm, list);
+        }
+        list.push({ mesh: obj, index });
+      }
+    }
+  });
+
+  if (morphLookup.size === 0) return;
+
+  for (const expr of exprMgr.expressions) {
+    if (expr.binds.length > 0) continue;
+    if (expr.expressionName === "neutral") continue;
+
+    const candidates: string[] = [];
+    const exactNorm = normalizeMorphKey(expr.expressionName);
+    if (exactNorm) candidates.push(exactNorm);
+    const aliases = EXPRESSION_MORPH_ALIASES[expr.expressionName];
+    if (aliases) {
+      for (const alias of aliases) {
+        if (!candidates.includes(alias)) candidates.push(alias);
+      }
+    }
+
+    for (const candidate of candidates) {
+      const matched = morphLookup.get(candidate);
+      if (!matched || matched.length === 0) continue;
+
+      const byIndex = new Map<number, THREE.Mesh[]>();
+      for (const { mesh, index } of matched) {
+        let meshes = byIndex.get(index);
+        if (!meshes) {
+          meshes = [];
+          byIndex.set(index, meshes);
+        }
+        if (!meshes.includes(mesh)) meshes.push(mesh);
+      }
+      for (const [index, primitives] of byIndex.entries()) {
+        expr.addBind(
+          new VRMExpressionMorphTargetBind({
+            primitives,
+            index,
+            weight: 1.0,
+          })
+        );
+      }
+      break;
+    }
+  }
 }
 
 function prepareVrm(vrm: VRM): void {
@@ -96,9 +357,19 @@ export class VrmAvatarController {
   private procTime = 0;
   private blinkTimer = 2.0;
 
-  // Voice lip-sync state (smoothed [0, 1])
+  // Voice lip-sync & expression debug state
+  private lipSyncEnabled = true;
+  private autoBlinkEnabled = true;
+  private lipGain = 5.5;
+  private lastSpeechRms = 0;
   private targetLipLevel = 0;
   private currentLipLevel = 0;
+  private manualExpressions = new Map<string, number>();
+  private lastSentBlends = new Map<string, number>();
+  private firstPersonSetupDone = false;
+  private hasFirstPersonAnnotations = false;
+  private lookPitch = 0;
+  private cachedEyeHeight = 1.52;
 
   constructor(vrm: VRM) {
     this.vrm = vrm;
@@ -110,6 +381,77 @@ export class VrmAvatarController {
     }
     this.vrm.update(0);
     this.vrm.scene.updateMatrixWorld(true);
+    this.cachedEyeHeight = this.measureRestEyeHeight();
+  }
+
+  private measureRestEyeHeight(): number {
+    const rootPos = new THREE.Vector3();
+    this.vrm.scene.getWorldPosition(rootPos);
+    const head =
+      this.vrm.humanoid.getRawBoneNode(VRMHumanBoneName.Head) ??
+      this.vrm.humanoid.getNormalizedBoneNode(VRMHumanBoneName.Head);
+    if (head) {
+      const headPos = new THREE.Vector3();
+      head.getWorldPosition(headPos);
+      const h = headPos.y - rootPos.y + 0.08;
+      if (h > 0.5 && h < 3.0) {
+        return h;
+      }
+    }
+    return 1.52;
+  }
+
+  /**
+   * Returns static rest-pose eye height relative to model root so first-person
+   * camera stays rock-steady without bobbing from breathing or VRMA animations.
+   */
+  public get restEyeHeight(): number {
+    return this.cachedEyeHeight;
+  }
+
+  /**
+   * Initializes VRMFirstPerson camera layers ONLY for the local player's VRM so
+   * first-person hides the local avatar's head without affecting remote players.
+   */
+  public setupLocalFirstPerson(): void {
+    if (this.firstPersonSetupDone) return;
+    this.firstPersonSetupDone = true;
+    if (this.vrm.firstPerson) {
+      this.hasFirstPersonAnnotations = (this.vrm.firstPerson.meshAnnotations?.length ?? 0) > 0;
+      this.vrm.firstPerson.setup({
+        firstPersonOnlyLayer: VRMFirstPerson.DEFAULT_FIRSTPERSON_ONLY_LAYER,
+        thirdPersonOnlyLayer: VRMFirstPerson.DEFAULT_THIRDPERSON_ONLY_LAYER,
+      });
+    }
+  }
+
+  public get supportsFirstPersonLayers(): boolean {
+    return this.hasFirstPersonAnnotations;
+  }
+
+  public setLookPitch(pitchRad: number): void {
+    this.lookPitch = pitchRad;
+  }
+
+  /**
+   * Returns world-space eye position for first-person camera placement.
+   */
+  public getEyeWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    const rawHead = this.vrm.humanoid.getRawBoneNode(VRMHumanBoneName.Head);
+    if (rawHead) {
+      rawHead.getWorldPosition(out);
+      out.y += 0.08;
+      return out;
+    }
+    const normHead = this.vrm.humanoid.getNormalizedBoneNode(VRMHumanBoneName.Head);
+    if (normHead) {
+      normHead.getWorldPosition(out);
+      out.y += 0.08;
+      return out;
+    }
+    this.vrm.scene.getWorldPosition(out);
+    out.y += 1.5;
+    return out;
   }
 
   public get headHeight(): number {
@@ -174,7 +516,80 @@ export class VrmAvatarController {
    * Feeds voice RMS amplitude [0..1] to drive subtle mouth lip-sync ("aa" expression).
    */
   public setSpeechLevel(rms: number): void {
-    this.targetLipLevel = Math.min(1, Math.max(0, rms * 5.5));
+    this.lastSpeechRms = rms;
+    if (!this.lipSyncEnabled) {
+      this.targetLipLevel = 0;
+      return;
+    }
+    this.targetLipLevel = Math.min(1, Math.max(0, rms * this.lipGain));
+  }
+
+  public setLipSyncEnabled(enabled: boolean): void {
+    this.lipSyncEnabled = enabled;
+    if (!enabled) {
+      this.targetLipLevel = 0;
+      this.currentLipLevel = 0;
+      if (!this.manualExpressions.has("aa")) {
+        this.vrm.expressionManager?.setValue("aa", 0);
+      }
+    }
+  }
+
+  public setLipGain(gain: number): void {
+    this.lipGain = THREE.MathUtils.clamp(gain, 1.0, 15.0);
+  }
+
+  public setAutoBlinkEnabled(enabled: boolean): void {
+    this.autoBlinkEnabled = enabled;
+    if (!enabled && !this.manualExpressions.has("blink")) {
+      this.vrm.expressionManager?.setValue("blink", 0);
+    }
+  }
+
+  public getLipSyncDebugState(): LipSyncDebugState {
+    return {
+      enabled: this.lipSyncEnabled,
+      autoBlink: this.autoBlinkEnabled,
+      gain: this.lipGain,
+      lastRms: this.lastSpeechRms,
+      targetLevel: this.targetLipLevel,
+      currentLevel: this.currentLipLevel,
+    };
+  }
+
+  public getExpressionList(): ExpressionListInfo {
+    const expr = this.vrm.expressionManager;
+    if (!expr) return { presets: [], custom: [] };
+    return {
+      presets: Object.keys(expr.presetExpressionMap),
+      custom: Object.keys(expr.customExpressionMap),
+    };
+  }
+
+  public getExpressionValue(name: string): number {
+    return this.vrm.expressionManager?.getValue(name) ?? 0;
+  }
+
+  public getExpressionBindCount(name: string): number {
+    return this.vrm.expressionManager?.getExpression(name)?.binds.length ?? 0;
+  }
+
+  public setManualExpression(name: string, value: number): void {
+    const clamped = THREE.MathUtils.clamp(value, 0, 1);
+    if (clamped <= 0.001) {
+      this.manualExpressions.delete(name);
+      this.vrm.expressionManager?.setValue(name, 0);
+    } else {
+      this.manualExpressions.set(name, clamped);
+      this.vrm.expressionManager?.setValue(name, clamped);
+    }
+  }
+
+  public resetManualExpressions(): void {
+    for (const name of this.manualExpressions.keys()) {
+      this.vrm.expressionManager?.setValue(name, 0);
+    }
+    this.manualExpressions.clear();
   }
 
   /**
@@ -188,6 +603,13 @@ export class VrmAvatarController {
       this.updateProceduralPose(dt, moveSpeed);
     }
     this.applyLipSync(dt);
+    // Apply manual debug slider overrides on top so user can inspect & stream any expression live
+    const expr = this.vrm.expressionManager;
+    if (expr) {
+      for (const [name, val] of this.manualExpressions.entries()) {
+        expr.setValue(name, val);
+      }
+    }
     this.vrm.update(dt);
   }
 
@@ -195,6 +617,10 @@ export class VrmAvatarController {
     const smooth = 1 - Math.exp(-22 * dt);
     this.currentLipLevel += (this.targetLipLevel - this.currentLipLevel) * smooth;
     this.targetLipLevel = Math.max(0, this.targetLipLevel - dt * 4.5);
+    this.lastSpeechRms = Math.max(0, this.lastSpeechRms - dt * 1.5);
+    if (this.manualExpressions.has("aa")) {
+      return;
+    }
     if (this.currentLipLevel > 0.01) {
       this.vrm.expressionManager?.setValue("aa", this.currentLipLevel);
     } else if (this.currentLipLevel > 0) {
@@ -231,7 +657,13 @@ export class VrmAvatarController {
 
     setEuler(VRMHumanBoneName.Spine, breath * 0.6, 0, 0);
     setEuler(VRMHumanBoneName.Chest, breath * 0.8, 0, 0);
-    setEuler(VRMHumanBoneName.Head, Math.sin(this.procTime * 1.1) * 0.03, Math.sin(this.procTime * 0.7) * 0.04, 0);
+    const headPitch = THREE.MathUtils.clamp(this.lookPitch * 0.55, -0.6, 0.6);
+    setEuler(
+      VRMHumanBoneName.Head,
+      headPitch + Math.sin(this.procTime * 1.1) * 0.02,
+      Math.sin(this.procTime * 0.7) * 0.03,
+      0
+    );
 
     // Relaxed natural arms down instead of T-pose:
     // In VRM 1.0 (+X = left arm, +Z = forward), negative Z lowers left arm and positive Z lowers right arm.
@@ -250,17 +682,19 @@ export class VrmAvatarController {
     setEuler(VRMHumanBoneName.LeftFoot, 0, 0, 0);
     setEuler(VRMHumanBoneName.RightFoot, 0, 0, 0);
 
-    // Auto blink
-    this.blinkTimer -= dt;
-    let blinkVal = 0;
-    if (this.blinkTimer <= 0) {
-      if (this.blinkTimer > -0.14) {
-        blinkVal = Math.sin(((0 - this.blinkTimer) / 0.14) * Math.PI);
-      } else {
-        this.blinkTimer = 2.4 + Math.random() * 2.8;
+    // Auto blink (skipped if disabled or manually overridden)
+    if (this.autoBlinkEnabled && !this.manualExpressions.has("blink")) {
+      this.blinkTimer -= dt;
+      let blinkVal = 0;
+      if (this.blinkTimer <= 0) {
+        if (this.blinkTimer > -0.14) {
+          blinkVal = Math.sin(((0 - this.blinkTimer) / 0.14) * Math.PI);
+        } else {
+          this.blinkTimer = 2.4 + Math.random() * 2.8;
+        }
       }
+      this.vrm.expressionManager?.setValue("blink", blinkVal);
     }
-    this.vrm.expressionManager?.setValue("blink", blinkVal);
   }
 
   /**
@@ -293,10 +727,21 @@ export class VrmAvatarController {
     const blends: Record<string, number> = {};
     const expr = this.vrm.expressionManager;
     if (expr) {
-      for (const preset of SYNC_EXPRESSION_PRESETS) {
-        const val = expr.getValue(preset);
-        if (typeof val === "number" && (val > 0.005 || preset === "blink")) {
-          blends[preset] = val;
+      const names = new Set<string>(SYNC_EXPRESSION_PRESETS);
+      for (const e of expr.expressions) {
+        names.add(e.expressionName);
+      }
+      for (const name of names) {
+        const val = expr.getValue(name);
+        if (typeof val !== "number") continue;
+        const prev = this.lastSentBlends.get(name) ?? 0;
+        if (val > 0.005 || prev > 0.005 || name === "blink") {
+          blends[name] = val;
+          if (val > 0.005) {
+            this.lastSentBlends.set(name, val);
+          } else {
+            this.lastSentBlends.delete(name);
+          }
         }
       }
     }

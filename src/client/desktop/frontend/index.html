@@ -84,6 +84,9 @@
 
     <!-- In-World HUD -->
     <div id="hud" class="hud hidden">
+      <div id="crosshair" class="crosshair hidden"></div>
+      <div id="pointer-hint" class="pointer-hint">点击画面锁定鼠标自由转视角 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称</div>
+
       <div class="hud-top-left">
         <div class="pill">
           <span class="dot"></span>
@@ -109,7 +112,8 @@
       <div class="hud-top-right">
         <div class="controls-card">
           <div><kbd>WASD</kbd> 移动 · <kbd>Shift</kbd> 疾跑 · <kbd>Space</kbd> 跳跃 · <kbd>V</kbd> 按键说话</div>
-          <div><kbd>鼠标拖拽</kbd> 旋转视角 · <kbd>滚轮</kbd> 缩放镜头</div>
+          <div><kbd>点击画面</kbd> 锁定视角 · <kbd>ESC</kbd> 释放鼠标 · <kbd>F5</kbd> 切换视角</div>
+          <div id="hud-camera-mode" class="cam-mode">视角：第三人称 (按 F5 切换)</div>
           <div id="hud-coords" class="coords">Pos: 0.00, 0.00, 0.00</div>
         </div>
 
@@ -124,6 +128,7 @@
             <button id="btn-vrma-pause" type="button" class="btn-tool subtle">暂停动画</button>
             <button id="btn-vrma-stop" type="button" class="btn-tool subtle">停止动画</button>
           </div>
+          <button id="btn-expr-debug-toggle" type="button" class="btn-tool subtle">表情组 / 口型调试</button>
           <div id="avatar-status" class="avatar-status">当前模型：默认占位体</div>
           <div id="vmc-status" class="vmc-status">VMC：等待导入 VRM</div>
         </div>
@@ -156,6 +161,52 @@
             <div id="mic-meter-fill" class="meter-fill"></div>
           </div>
           <div id="voice-status" class="voice-status">语音：未开启（3D 空间接收已就绪）</div>
+        </div>
+      </div>
+
+      <!-- Expression & Lip-Sync Debug Panel (hidden by default) -->
+      <div id="expr-debug-panel" class="expr-debug-panel hidden">
+        <div class="expr-header">
+          <strong>表情组 &amp; 口型调试</strong>
+          <div class="expr-header-actions">
+            <button id="btn-expr-reset" type="button" class="btn-mini">全部重置</button>
+            <button id="btn-expr-close" type="button" class="btn-icon" title="关闭调试面板">×</button>
+          </div>
+        </div>
+
+        <div class="expr-section">
+          <div class="expr-section-title">音频驱动口型调试</div>
+          <div class="lip-grid">
+            <div><span>采集状态</span><strong id="dbg-mic-state">未开麦</strong></div>
+            <div><span>原始 RMS</span><strong id="dbg-raw-rms">0.0000</strong></div>
+            <div><span>VAD 尾音帧</span><strong id="dbg-vad-hangover">0</strong></div>
+            <div><span>目标口型</span><strong id="dbg-lip-target">0.00</strong></div>
+            <div><span>当前 aa 输出</span><strong id="dbg-lip-current">0.00</strong></div>
+          </div>
+          <div class="meter-track">
+            <div id="dbg-lip-bar" class="meter-fill lip-bar"></div>
+          </div>
+          <div class="lip-toggles">
+            <label class="voice-check"><input id="chk-lipsync-enable" type="checkbox" checked /><span>音频驱动口型</span></label>
+            <label class="voice-check"><input id="chk-autoblink-enable" type="checkbox" checked /><span>自动眨眼</span></label>
+          </div>
+          <div class="expr-slider-row">
+            <span class="expr-name">VAD 阈值</span>
+            <input id="slider-vad-threshold" type="range" min="0.002" max="0.100" step="0.002" value="0.018" />
+            <span id="val-vad-threshold" class="expr-val">0.018</span>
+          </div>
+          <div class="expr-slider-row">
+            <span class="expr-name">口型增益</span>
+            <input id="slider-lip-gain" type="range" min="1.0" max="15.0" step="0.5" value="5.5" />
+            <span id="val-lip-gain" class="expr-val">5.5x</span>
+          </div>
+        </div>
+
+        <div class="expr-section expr-list-wrap">
+          <div class="expr-section-title">当前角色表情组（拖动实时同步 VMC）</div>
+          <div id="expr-sliders-container" class="expr-sliders-container">
+            <div class="expr-empty">请先导入 VRM 模型以显示表情组</div>
+          </div>
         </div>
       </div>
 

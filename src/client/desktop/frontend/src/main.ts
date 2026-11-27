@@ -36,7 +36,10 @@ const hudEnc = document.getElementById("hud-enc")!;
 const hudMe = document.getElementById("hud-me")!;
 const hudCount = document.getElementById("hud-count")!;
 const hudRtt = document.getElementById("hud-rtt")!;
+const hudCameraMode = document.getElementById("hud-camera-mode")!;
 const hudCoords = document.getElementById("hud-coords")!;
+const crosshair = document.getElementById("crosshair")!;
+const pointerHint = document.getElementById("pointer-hint")!;
 const selectRoom = document.getElementById("select-room") as HTMLSelectElement;
 const btnRoomRefresh = document.getElementById("btn-room-refresh") as HTMLButtonElement;
 const btnRoomCreate = document.getElementById("btn-room-create") as HTMLButtonElement;
@@ -49,6 +52,23 @@ const fileVrma = document.getElementById("file-vrma") as HTMLInputElement;
 const vrmaControls = document.getElementById("vrma-controls")!;
 const btnVrmaPause = document.getElementById("btn-vrma-pause") as HTMLButtonElement;
 const btnVrmaStop = document.getElementById("btn-vrma-stop") as HTMLButtonElement;
+const btnExprDebugToggle = document.getElementById("btn-expr-debug-toggle") as HTMLButtonElement;
+const exprDebugPanel = document.getElementById("expr-debug-panel")!;
+const btnExprReset = document.getElementById("btn-expr-reset") as HTMLButtonElement;
+const btnExprClose = document.getElementById("btn-expr-close") as HTMLButtonElement;
+const dbgMicState = document.getElementById("dbg-mic-state")!;
+const dbgRawRms = document.getElementById("dbg-raw-rms")!;
+const dbgVadHangover = document.getElementById("dbg-vad-hangover")!;
+const dbgLipTarget = document.getElementById("dbg-lip-target")!;
+const dbgLipCurrent = document.getElementById("dbg-lip-current")!;
+const dbgLipBar = document.getElementById("dbg-lip-bar")!;
+const chkLipSyncEnable = document.getElementById("chk-lipsync-enable") as HTMLInputElement;
+const chkAutoBlinkEnable = document.getElementById("chk-autoblink-enable") as HTMLInputElement;
+const sliderVadThreshold = document.getElementById("slider-vad-threshold") as HTMLInputElement;
+const valVadThreshold = document.getElementById("val-vad-threshold")!;
+const sliderLipGain = document.getElementById("slider-lip-gain") as HTMLInputElement;
+const valLipGain = document.getElementById("val-lip-gain")!;
+const exprSlidersContainer = document.getElementById("expr-sliders-container")!;
 const avatarStatus = document.getElementById("avatar-status")!;
 const vmcStatus = document.getElementById("vmc-status")!;
 
@@ -72,6 +92,9 @@ let profileStore: ClientProfileStore | null = null;
 let mySavedProfile: ClientProfile | null = null;
 let autoSaveTimer: number | null = null;
 let lastVmcUiUpdate = 0;
+let lastLiveMicRms = 0;
+let lastLiveMicTx = false;
+const exprSliderEls = new Map<string, { input: HTMLInputElement; valSpan: HTMLSpanElement; dragging: boolean }>();
 
 function flashSavedBadge(msg = "已自动保存"): void {
   profileSaveBadge.textContent = msg;
@@ -182,11 +205,140 @@ function resetAvatarHud(): void {
   vmcStatus.textContent = "VMC：等待导入 VRM";
   vrmaControls.classList.add("hidden");
   btnVrmaPause.textContent = "暂停动画";
+  exprDebugPanel.classList.add("hidden");
+  btnExprDebugToggle.classList.remove("active");
+  rebuildExpressionDebugSliders();
 }
+
+function rebuildExpressionDebugSliders(): void {
+  exprSlidersContainer.innerHTML = "";
+  exprSliderEls.clear();
+
+  if (!world.hasLocalVrm) {
+    const empty = document.createElement("div");
+    empty.className = "expr-empty";
+    empty.textContent = "请先导入 VRM 模型以显示表情组";
+    exprSlidersContainer.appendChild(empty);
+    return;
+  }
+
+  const { presets, custom } = world.getLocalExpressions();
+  if (presets.length === 0 && custom.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "expr-empty";
+    empty.textContent = "当前 VRM 模型未定义任何表情组";
+    exprSlidersContainer.appendChild(empty);
+    return;
+  }
+
+  const addGroup = (title: string, names: string[]) => {
+    if (names.length === 0) return;
+    const label = document.createElement("div");
+    label.className = "expr-group-label";
+    label.textContent = title;
+    exprSlidersContainer.appendChild(label);
+
+    for (const name of names) {
+      const bindCount = world.getLocalExpressionBindCount(name);
+      const row = document.createElement("div");
+      row.className = bindCount > 0 ? "expr-slider-row" : "expr-slider-row unbound";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "expr-name";
+      nameSpan.textContent = name;
+      nameSpan.title = bindCount > 0 ? `${name} (${bindCount} 个绑定)` : `${name} (模型未绑定形态键)`;
+
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = "0";
+      input.max = "1";
+      input.step = "0.01";
+      const curVal = world.getLocalExpressionValue(name);
+      input.value = curVal.toFixed(2);
+
+      const valSpan = document.createElement("span");
+      valSpan.className = "expr-val";
+      valSpan.textContent = curVal.toFixed(2);
+
+      const entry = { input, valSpan, dragging: false };
+      exprSliderEls.set(name, entry);
+
+      input.addEventListener("pointerdown", () => {
+        entry.dragging = true;
+      });
+      input.addEventListener("input", () => {
+        const v = Number(input.value);
+        valSpan.textContent = v.toFixed(2);
+        world.setLocalManualExpression(name, v);
+      });
+
+      row.appendChild(nameSpan);
+      row.appendChild(input);
+      row.appendChild(valSpan);
+      exprSlidersContainer.appendChild(row);
+    }
+  };
+
+  addGroup(`预设表情 (${presets.length})`, presets);
+  addGroup(`自定义表情 (${custom.length})`, custom);
+
+  // Sync current debug settings to the newly loaded VRM
+  world.setLocalLipSyncEnabled(chkLipSyncEnable.checked);
+  world.setLocalAutoBlinkEnabled(chkAutoBlinkEnable.checked);
+  world.setLocalLipGain(Number(sliderLipGain.value));
+}
+
+function updateExpressionDebugTelemetry(): void {
+  if (exprDebugPanel.classList.contains("hidden")) return;
+
+  if (!voice.isMicActive) {
+    dbgMicState.textContent = "未开麦";
+  } else if (voice.isMuted) {
+    dbgMicState.textContent = "已静音";
+  } else if (lastLiveMicTx) {
+    dbgMicState.textContent = "说话触发中";
+  } else {
+    dbgMicState.textContent = voice.voiceMode === "ptt" ? "等待按 V" : "VAD 待机";
+  }
+
+  dbgRawRms.textContent = lastLiveMicRms.toFixed(4);
+  dbgVadHangover.textContent = String(voice.vadHangoverRemaining);
+
+  const lip = world.getLocalLipSyncDebug();
+  if (lip) {
+    dbgLipTarget.textContent = lip.targetLevel.toFixed(2);
+    dbgLipCurrent.textContent = lip.currentLevel.toFixed(2);
+    dbgLipBar.style.width = `${Math.min(100, Math.round(lip.currentLevel * 100))}%`;
+  } else {
+    dbgLipTarget.textContent = "0.00";
+    dbgLipCurrent.textContent = "0.00";
+    dbgLipBar.style.width = "0%";
+  }
+
+  // Reflect live animated expression weights (e.g. blink / aa lip-sync / VRMA) on sliders not being dragged
+  for (const [name, entry] of exprSliderEls.entries()) {
+    if (entry.dragging) continue;
+    const v = world.getLocalExpressionValue(name);
+    entry.input.value = v.toFixed(2);
+    entry.valSpan.textContent = v.toFixed(2);
+  }
+}
+
+const clearExprSliderDragging = () => {
+  for (const entry of exprSliderEls.values()) {
+    entry.dragging = false;
+  }
+};
+window.addEventListener("pointerup", clearExprSliderDragging);
+window.addEventListener("pointercancel", clearExprSliderDragging);
+
+window.setInterval(updateExpressionDebugTelemetry, 60);
 
 function resetVoiceHud(): void {
   voice.stopMic();
   voice.setMuted(false);
+  lastLiveMicRms = 0;
+  lastLiveMicTx = false;
   btnMicToggle.textContent = "开启麦克风";
   btnMicToggle.classList.remove("active");
   btnMicMute.disabled = true;
@@ -280,6 +432,8 @@ const voice = new VoiceManager({
     bridge.sendVoice(codecFlag, payload);
   },
   onLocalActivity(rms, transmitting) {
+    lastLiveMicRms = rms;
+    lastLiveMicTx = transmitting;
     const pct = Math.min(100, Math.round(rms * 550));
     micMeterFill.style.width = `${pct}%`;
     world.setLocalSpeaking(rms, transmitting);
@@ -316,6 +470,16 @@ const world = new World(canvasRoot, {
   },
   onCoordsUpdate(pos) {
     hudCoords.textContent = `Pos: ${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}`;
+  },
+  onCameraModeChange(mode) {
+    hudCameraMode.textContent =
+      mode === "first" ? "视角：第一人称 (按 F5 切换)" : "视角：第三人称 (按 F5 切换)";
+  },
+  onPointerLockChange(locked) {
+    crosshair.classList.toggle("hidden", !locked);
+    pointerHint.textContent = locked
+      ? "视角已锁定 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称"
+      : "点击画面锁定鼠标自由转视角 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称";
   },
 });
 
@@ -523,6 +687,7 @@ async function autoRestoreSavedAvatar(): Promise<void> {
     if (!resp.ok) return;
     const buf = await resp.arrayBuffer();
     await world.setLocalVrm(buf);
+    rebuildExpressionDebugSliders();
     const res = await bridge.restoreSavedAvatar();
     if (res) {
       const cacheTag = res.uploaded ? "已同步" : "缓存秒传";
@@ -568,6 +733,7 @@ fileVrm.addEventListener("change", async () => {
   try {
     const buffer = await file.arrayBuffer();
     await world.setLocalVrm(buffer.slice(0));
+    rebuildExpressionDebugSliders();
     avatarStatus.textContent = `同步缓存中：${file.name}...`;
 
     const res = await bridge.uploadAvatar(buffer, file.name);
@@ -623,6 +789,46 @@ btnVrmaStop.addEventListener("click", () => {
   vrmaControls.classList.add("hidden");
   btnVrmaPause.textContent = "暂停动画";
   appendSystemMessage("已停止 VRMA 动画，切回默认待机/行走动作");
+});
+
+btnExprDebugToggle.addEventListener("click", () => {
+  const willShow = exprDebugPanel.classList.contains("hidden");
+  exprDebugPanel.classList.toggle("hidden", !willShow);
+  btnExprDebugToggle.classList.toggle("active", willShow);
+  if (willShow) {
+    rebuildExpressionDebugSliders();
+    updateExpressionDebugTelemetry();
+  }
+});
+
+btnExprClose.addEventListener("click", () => {
+  exprDebugPanel.classList.add("hidden");
+  btnExprDebugToggle.classList.remove("active");
+});
+
+btnExprReset.addEventListener("click", () => {
+  world.resetLocalManualExpressions();
+  updateExpressionDebugTelemetry();
+});
+
+chkLipSyncEnable.addEventListener("change", () => {
+  world.setLocalLipSyncEnabled(chkLipSyncEnable.checked);
+});
+
+chkAutoBlinkEnable.addEventListener("change", () => {
+  world.setLocalAutoBlinkEnabled(chkAutoBlinkEnable.checked);
+});
+
+sliderVadThreshold.addEventListener("input", () => {
+  const v = Number(sliderVadThreshold.value);
+  valVadThreshold.textContent = v.toFixed(3);
+  voice.setVadThreshold(v);
+});
+
+sliderLipGain.addEventListener("input", () => {
+  const v = Number(sliderLipGain.value);
+  valLipGain.textContent = `${v.toFixed(1)}x`;
+  world.setLocalLipGain(v);
 });
 
 async function refreshMicDevices(requestPermission = false): Promise<void> {
