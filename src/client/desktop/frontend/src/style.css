@@ -421,6 +421,90 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
+.input-row {
+  display: flex;
+  gap: 6px;
+}
+
+.btn-scan {
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(79, 140, 255, 0.45);
+  background: rgba(79, 140, 255, 0.22);
+  color: #dbe9ff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-scan:hover {
+  background: rgba(79, 140, 255, 0.36);
+}
+
+.discovered-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -4px 0 12px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.discovered-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(8, 12, 20, 0.85);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.discovered-item:hover {
+  border-color: var(--accent);
+}
+
+.enc-badge {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(63, 185, 80, 0.2);
+  border: 1px solid rgba(63, 185, 80, 0.5);
+  color: #7ee787;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.room-switcher {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+}
+
+.room-switcher select {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.room-switcher select option {
+  background: #121824;
+  color: var(--text);
+}
+
 .controls-card kbd {
   padding: 1px 5px;
   border-radius: 4px;

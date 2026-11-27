@@ -2,10 +2,13 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,17 +16,18 @@ import (
 
 	"github.com/coder/websocket"
 
+	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
 )
 
 // ConnectOptions configures how Client connects to a VRMLanServer.
 type ConnectOptions struct {
-	ServerAddr string              // e.g. "127.0.0.1:8080", "http://192.168.1.5:8080", or "ws://..."
+	ServerAddr string              // e.g. "127.0.0.1:8080", "http://192.168.1.5:8080", or "wss://..."
 	Name       string              // Display name
 	ClientType protocol.ClientType // Desktop / Headless / XR
 	RoomID     uint32              // Defaults to 0 (Public Lobby)
 	AvatarHash string              // Optional initial VRM SHA-256
-	Password   string              // Optional room password (Phase 5)
+	Password   string              // Optional room password for auth + session key binding
 }
 
 // Callbacks receives asynchronous events from Client. All handlers are optional.
@@ -33,6 +37,7 @@ type Callbacks struct {
 	OnPlayerJoin   func(p protocol.PlayerState)
 	OnPlayerLeave  func(ev protocol.PlayerLeaveData)
 	OnAvatarUpdate func(ev protocol.AvatarUpdatedData)
+	OnRoomSwitched func(ev protocol.RoomSwitchedData)
 	OnChat         func(msg protocol.ChatBroadcastData)
 	OnBinaryFrame  func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
 	OnPong         func(rttMs int64)
@@ -40,6 +45,7 @@ type Callbacks struct {
 }
 
 // Client is the shared pure-Go networking client used by Desktop (MyGo) and Headless apps.
+// It transparently handles X25519 key exchange and AES-256-GCM encryption for VRM, voice, and chat.
 type Client struct {
 	mu          sync.RWMutex
 	conn        *websocket.Conn
@@ -49,8 +55,11 @@ type Client struct {
 	playerID    uint32
 	room        protocol.RoomInfo
 	players     map[uint32]protocol.PlayerState
+	sessionKey  []byte
+	roomKey     []byte
 	callbacks   Callbacks
 	avatarCache *AvatarCache
+	httpClient  *http.Client
 	rttMs       atomic.Int64
 	seqText     atomic.Uint32
 	seqTrans    atomic.Uint32
@@ -65,6 +74,7 @@ func NewClient(cb Callbacks) *Client {
 		players:     make(map[uint32]protocol.PlayerState),
 		callbacks:   cb,
 		avatarCache: cache,
+		httpClient:  &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
@@ -77,48 +87,6 @@ func (c *Client) SetAvatarCacheDir(dir string) error {
 	c.avatarCache = cache
 	c.mu.Unlock()
 	return nil
-}
-
-// UploadAndAnnounceAvatar caches the VRM locally, uploads to server if missing (HEAD->PUT),
-// and broadcasts avatar_update to the room.
-func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileName string) (hash string, uploaded bool, err error) {
-	c.mu.RLock()
-	cache := c.avatarCache
-	httpBase := c.serverBase
-	connected := c.connected
-	c.mu.RUnlock()
-	if !connected || httpBase == "" {
-		return "", false, errors.New("not connected")
-	}
-	if cache == nil {
-		return "", false, errors.New("avatar cache not initialized")
-	}
-	hash, uploaded, err = cache.EnsureUploaded(ctx, httpBase, data)
-	if err != nil {
-		return "", false, err
-	}
-	if err := c.SendAvatarUpdate(hash, fileName, int64(len(data))); err != nil {
-		return "", uploaded, err
-	}
-	return hash, uploaded, nil
-}
-
-// GetAvatarFilePath returns the local disk path for a VRM hash, downloading from the server on cache miss.
-func (c *Client) GetAvatarFilePath(ctx context.Context, hash string) (path string, cacheHit bool, err error) {
-	c.mu.RLock()
-	cache := c.avatarCache
-	httpBase := c.serverBase
-	c.mu.RUnlock()
-	if cache == nil {
-		return "", false, errors.New("avatar cache not initialized")
-	}
-	if cache.HasLocal(hash) {
-		return cache.Path(hash), true, nil
-	}
-	if httpBase == "" {
-		return "", false, errors.New("not connected")
-	}
-	return cache.EnsureDownloaded(ctx, httpBase, hash)
 }
 
 // NormalizeServerURLs parses user input ("127.0.0.1:8080", "localhost:8080", "ws://...", "https://...")
@@ -146,7 +114,8 @@ func NormalizeServerURLs(raw string) (httpBase string, wsURL string, err error) 
 	return httpBase, wsURL, nil
 }
 
-// Connect establishes the WebSocket session, completes the hello/welcome handshake,
+// Connect establishes the WebSocket session, completes the hello/welcome handshake
+// (including zero-cert X25519 key exchange & optional room password auth),
 // and starts background read & heartbeat goroutines.
 func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.WelcomeData, error) {
 	httpBase, wsURL, err := NormalizeServerURLs(opts.ServerAddr)
@@ -155,6 +124,11 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	}
 
 	c.Disconnect()
+
+	clientPriv, clientPubB64, err := vrmcrypto.GenerateKeyPair()
+	if err != nil {
+		return protocol.WelcomeData{}, fmt.Errorf("generate X25519 key: %w", err)
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer dialCancel()
@@ -168,13 +142,15 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	if name == "" {
 		name = "Player"
 	}
+	roomAuth := vrmcrypto.ComputeRoomAuth(opts.Password, clientPubB64)
 	helloBytes, err := protocol.MarshalEnvelope(protocol.TypeHello, c.seqText.Add(1), protocol.HelloData{
 		ProtocolVersion: protocol.ProtocolVersion,
 		Name:            name,
 		ClientType:      opts.ClientType,
 		RoomID:          opts.RoomID,
 		AvatarHash:      opts.AvatarHash,
-		RoomAuth:        opts.Password,
+		ClientPubKey:    clientPubB64,
+		RoomAuth:        roomAuth,
 	})
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "marshal hello")
@@ -215,6 +191,20 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 		return protocol.WelcomeData{}, err
 	}
 
+	var sessionKey, roomKey []byte
+	if welcome.ServerPubKey != "" && welcome.RoomKeyEnc != "" {
+		sessionKey, err = vrmcrypto.DeriveSessionKey(clientPriv, welcome.ServerPubKey, opts.Password)
+		if err != nil {
+			_ = conn.Close(websocket.StatusInternalError, "derive session key")
+			return protocol.WelcomeData{}, fmt.Errorf("derive session key: %w", err)
+		}
+		roomKey, err = vrmcrypto.OpenBox(sessionKey, welcome.RoomKeyEnc)
+		if err != nil {
+			_ = conn.Close(websocket.StatusPolicyViolation, "decrypt room key")
+			return protocol.WelcomeData{}, fmt.Errorf("decrypt room key failed (wrong password?): %w", err)
+		}
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 
 	c.mu.Lock()
@@ -224,6 +214,8 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	c.serverBase = httpBase
 	c.playerID = welcome.PlayerID
 	c.room = welcome.Room
+	c.sessionKey = sessionKey
+	c.roomKey = roomKey
 	c.players = make(map[uint32]protocol.PlayerState, len(welcome.Players))
 	for _, p := range welcome.Players {
 		c.players[p.PlayerID] = p
@@ -249,6 +241,8 @@ func (c *Client) Disconnect() {
 	c.conn = nil
 	c.cancel = nil
 	c.connected = false
+	c.sessionKey = nil
+	c.roomKey = nil
 	c.players = make(map[uint32]protocol.PlayerState)
 	c.mu.Unlock()
 
@@ -266,10 +260,22 @@ func (c *Client) IsConnected() bool {
 	return c.connected
 }
 
+func (c *Client) IsEncrypted() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.roomKey) == vrmcrypto.KeySize
+}
+
 func (c *Client) PlayerID() uint32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.playerID
+}
+
+func (c *Client) Room() protocol.RoomInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.room
 }
 
 func (c *Client) ServerHTTPBase() string {
@@ -290,6 +296,160 @@ func (c *Client) Players() []protocol.PlayerState {
 		list = append(list, p)
 	}
 	return list
+}
+
+// FetchRooms queries GET /api/v1/rooms on the connected server.
+func (c *Client) FetchRooms(ctx context.Context) ([]protocol.RoomInfo, error) {
+	httpBase := c.ServerHTTPBase()
+	if httpBase == "" {
+		return nil, errors.New("not connected")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase+"/api/v1/rooms", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET /api/v1/rooms returned %d", resp.StatusCode)
+	}
+	var out protocol.RoomsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Rooms, nil
+}
+
+// CreateRoom requests the server to create a new room and switch this player into it.
+func (c *Client) CreateRoom(name string, maxPlayers int) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomCreate, c.seqText.Add(1), protocol.RoomCreateRequest{
+		Name:       name,
+		MaxPlayers: maxPlayers,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// SwitchRoom requests the server to move this player into roomID.
+func (c *Client) SwitchRoom(roomID uint32) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitch, c.seqText.Add(1), protocol.RoomSwitchRequest{
+		RoomID: roomID,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// UploadAndAnnounceAvatar encrypts the VRM with the room AES-256-GCM key (when active),
+// uploads the opaque ciphertext to the server cache (HEAD->PUT), and broadcasts avatar_update.
+func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileName string) (hash string, uploaded bool, err error) {
+	c.mu.RLock()
+	cache := c.avatarCache
+	httpBase := c.serverBase
+	connected := c.connected
+	roomKey := append([]byte(nil), c.roomKey...)
+	c.mu.RUnlock()
+	if !connected || httpBase == "" {
+		return "", false, errors.New("not connected")
+	}
+	if cache == nil {
+		return "", false, errors.New("avatar cache not initialized")
+	}
+
+	payload := data
+	encrypted := false
+	ivB64 := ""
+	if len(roomKey) == vrmcrypto.KeySize {
+		nonce, nErr := vrmcrypto.GenerateNonce()
+		if nErr != nil {
+			return "", false, nErr
+		}
+		ct, eErr := vrmcrypto.EncryptWithNonce(roomKey, nonce, data)
+		if eErr != nil {
+			return "", false, eErr
+		}
+		payload = ct
+		encrypted = true
+		ivB64 = base64.StdEncoding.EncodeToString(nonce)
+	}
+
+	hash, uploaded, err = cache.EnsureUploaded(ctx, httpBase, payload)
+	if err != nil {
+		return "", false, err
+	}
+	if err := c.sendAvatarUpdate(hash, fileName, int64(len(payload)), encrypted, ivB64); err != nil {
+		return "", uploaded, err
+	}
+	return hash, uploaded, nil
+}
+
+// GetAvatarFilePath returns the local disk path for a raw (possibly encrypted) cached VRM hash.
+func (c *Client) GetAvatarFilePath(ctx context.Context, hash string) (path string, cacheHit bool, err error) {
+	c.mu.RLock()
+	cache := c.avatarCache
+	httpBase := c.serverBase
+	c.mu.RUnlock()
+	if cache == nil {
+		return "", false, errors.New("avatar cache not initialized")
+	}
+	if cache.HasLocal(hash) {
+		return cache.Path(hash), true, nil
+	}
+	if httpBase == "" {
+		return "", false, errors.New("not connected")
+	}
+	return cache.EnsureDownloaded(ctx, httpBase, hash)
+}
+
+// GetAvatarBytes downloads/reads the cached VRM by hash and automatically decrypts it
+// if encrypted==true (looking up IV from arguments or tracked remote player state).
+func (c *Client) GetAvatarBytes(ctx context.Context, hash string, encrypted bool, ivB64 string) ([]byte, bool, error) {
+	path, cacheHit, err := c.GetAvatarFilePath(ctx, hash)
+	if err != nil {
+		return nil, false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, cacheHit, err
+	}
+
+	// If caller did not pass encrypted/iv explicitly, look up metadata from room players.
+	if !encrypted && ivB64 == "" {
+		c.mu.RLock()
+		for _, p := range c.players {
+			if strings.EqualFold(p.AvatarHash, hash) && p.AvatarEncrypted && p.AvatarIV != "" {
+				encrypted = true
+				ivB64 = p.AvatarIV
+				break
+			}
+		}
+		c.mu.RUnlock()
+	}
+
+	if !encrypted {
+		return raw, cacheHit, nil
+	}
+	c.mu.RLock()
+	roomKey := append([]byte(nil), c.roomKey...)
+	c.mu.RUnlock()
+	if len(roomKey) != vrmcrypto.KeySize {
+		return nil, cacheHit, errors.New("room key unavailable to decrypt avatar")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(ivB64)
+	if err != nil {
+		return nil, cacheHit, fmt.Errorf("invalid avatar iv: %w", err)
+	}
+	plain, err := vrmcrypto.DecryptWithNonce(roomKey, nonce, raw)
+	if err != nil {
+		return nil, cacheHit, fmt.Errorf("decrypt avatar failed: %w", err)
+	}
+	return plain, cacheHit, nil
 }
 
 func (c *Client) SendTransform(t protocol.Transform) error {
@@ -320,26 +480,62 @@ func (c *Client) SendVoice(flags uint16, audioPayload []byte) error {
 	return c.SendRawBinary(frame)
 }
 
-// SendRawBinary forwards an already-framed 12-byte-header binary packet to the server.
+// SendRawBinary forwards a 12-byte-header binary packet to the server, transparently
+// encrypting Voice frames with AES-256-GCM when a room key is active.
 func (c *Client) SendRawBinary(frame []byte) error {
 	c.mu.RLock()
 	conn := c.conn
 	connected := c.connected
+	pid := c.playerID
+	roomKey := c.roomKey
 	c.mu.RUnlock()
 	if !connected || conn == nil {
 		return errors.New("not connected")
 	}
+
+	out := frame
+	if len(roomKey) == vrmcrypto.KeySize {
+		if hdr, payload, err := protocol.DecodeBinaryFrame(frame); err == nil {
+			if hdr.MsgType == protocol.MsgVoice && (hdr.Flags&protocol.FlagEncrypted == 0) {
+				hdr.PlayerID = pid
+				hdr.Flags |= protocol.FlagEncrypted
+				nonce := vrmcrypto.BinaryFrameNonce(hdr)
+				if ct, err := vrmcrypto.EncryptWithNonce(roomKey, nonce[:], payload); err == nil {
+					out = protocol.EncodeBinaryFrame(hdr, ct)
+				}
+			}
+		}
+	}
+
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return conn.Write(ctx, websocket.MessageBinary, frame)
+	return conn.Write(ctx, websocket.MessageBinary, out)
 }
 
 func (c *Client) SendChat(text string) error {
-	raw, err := protocol.MarshalEnvelope(protocol.TypeChat, c.seqText.Add(1), protocol.ChatRequestData{
-		Text: text,
-	})
+	req := protocol.ChatRequestData{Text: text}
+
+	c.mu.RLock()
+	roomKey := append([]byte(nil), c.roomKey...)
+	c.mu.RUnlock()
+
+	if len(roomKey) == vrmcrypto.KeySize {
+		nonce, err := vrmcrypto.GenerateNonce()
+		if err != nil {
+			return err
+		}
+		ct, err := vrmcrypto.EncryptWithNonce(roomKey, nonce, []byte(text))
+		if err != nil {
+			return err
+		}
+		req.Text = base64.StdEncoding.EncodeToString(ct)
+		req.Encrypted = true
+		req.IV = base64.StdEncoding.EncodeToString(nonce)
+	}
+
+	raw, err := protocol.MarshalEnvelope(protocol.TypeChat, c.seqText.Add(1), req)
 	if err != nil {
 		return err
 	}
@@ -347,10 +543,16 @@ func (c *Client) SendChat(text string) error {
 }
 
 func (c *Client) SendAvatarUpdate(hash, fileName string, fileSize int64) error {
+	return c.sendAvatarUpdate(hash, fileName, fileSize, false, "")
+}
+
+func (c *Client) sendAvatarUpdate(hash, fileName string, fileSize int64, encrypted bool, iv string) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeAvatarUpdate, c.seqText.Add(1), protocol.AvatarUpdateData{
 		AvatarHash: hash,
 		FileName:   fileName,
 		FileSize:   fileSize,
+		Encrypted:  encrypted,
+		IV:         iv,
 	})
 	if err != nil {
 		return err
@@ -422,7 +624,26 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 			if err != nil {
 				continue
 			}
-			if hdr.MsgType == protocol.MsgTransform {
+
+			outFrame := data
+			outPayload := payload
+
+			if hdr.MsgType == protocol.MsgVoice && (hdr.Flags&protocol.FlagEncrypted != 0) {
+				c.mu.RLock()
+				roomKey := c.roomKey
+				c.mu.RUnlock()
+				if len(roomKey) != vrmcrypto.KeySize {
+					continue
+				}
+				nonce := vrmcrypto.BinaryFrameNonce(hdr)
+				plain, err := vrmcrypto.DecryptWithNonce(roomKey, nonce[:], payload)
+				if err != nil {
+					continue
+				}
+				hdr.Flags &^= protocol.FlagEncrypted
+				outFrame = protocol.EncodeBinaryFrame(hdr, plain)
+				outPayload = plain
+			} else if hdr.MsgType == protocol.MsgTransform {
 				if tf, err := protocol.DecodeTransformPayload(payload); err == nil {
 					c.mu.Lock()
 					if p, ok := c.players[hdr.PlayerID]; ok {
@@ -432,11 +653,12 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 					c.mu.Unlock()
 				}
 			}
+
 			c.mu.RLock()
 			cb := c.callbacks
 			c.mu.RUnlock()
 			if cb.OnBinaryFrame != nil {
-				cb.OnBinaryFrame(hdr, data, payload)
+				cb.OnBinaryFrame(hdr, outFrame, outPayload)
 			}
 		}
 	}
@@ -449,6 +671,8 @@ func (c *Client) handleText(raw []byte) {
 	}
 	c.mu.RLock()
 	cb := c.callbacks
+	roomKey := append([]byte(nil), c.roomKey...)
+	sessionKey := append([]byte(nil), c.sessionKey...)
 	c.mu.RUnlock()
 
 	switch env.Type {
@@ -478,6 +702,8 @@ func (c *Client) handleText(raw []byte) {
 			c.mu.Lock()
 			if p, ok := c.players[ev.PlayerID]; ok {
 				p.AvatarHash = ev.AvatarHash
+				p.AvatarEncrypted = ev.Encrypted
+				p.AvatarIV = ev.IV
 				c.players[ev.PlayerID] = p
 			}
 			c.mu.Unlock()
@@ -485,10 +711,46 @@ func (c *Client) handleText(raw []byte) {
 				cb.OnAvatarUpdate(ev)
 			}
 		}
+	case protocol.TypeRoomSwitched:
+		var ev protocol.RoomSwitchedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			var nextKey []byte
+			if ev.RoomKeyEnc != "" && len(sessionKey) == vrmcrypto.KeySize {
+				if unwrapped, err := vrmcrypto.OpenBox(sessionKey, ev.RoomKeyEnc); err == nil {
+					nextKey = unwrapped
+				}
+			}
+			c.mu.Lock()
+			c.room = ev.Room
+			if len(nextKey) == vrmcrypto.KeySize {
+				c.roomKey = nextKey
+			}
+			c.players = make(map[uint32]protocol.PlayerState, len(ev.Players))
+			for _, p := range ev.Players {
+				c.players[p.PlayerID] = p
+			}
+			c.mu.Unlock()
+			if cb.OnRoomSwitched != nil {
+				cb.OnRoomSwitched(ev)
+			}
+		}
 	case protocol.TypeChat:
 		var msg protocol.ChatBroadcastData
-		if json.Unmarshal(env.Data, &msg) == nil && cb.OnChat != nil {
-			cb.OnChat(msg)
+		if json.Unmarshal(env.Data, &msg) == nil {
+			if msg.Encrypted && len(roomKey) == vrmcrypto.KeySize {
+				ct, err1 := base64.StdEncoding.DecodeString(msg.Text)
+				iv, err2 := base64.StdEncoding.DecodeString(msg.IV)
+				if err1 == nil && err2 == nil {
+					if pt, err := vrmcrypto.DecryptWithNonce(roomKey, iv, ct); err == nil {
+						msg.Text = string(pt)
+						msg.Encrypted = false
+						msg.IV = ""
+					}
+				}
+			}
+			if cb.OnChat != nil {
+				cb.OnChat(msg)
+			}
 		}
 	case protocol.TypePong:
 		var pong protocol.PongData

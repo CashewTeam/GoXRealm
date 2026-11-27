@@ -3,6 +3,7 @@ import {
   ChatBroadcastData,
   decodeBinaryFrame,
   decodeTransformPayload,
+  DiscoveryServer,
   encodeTransformFrame,
   encodeVmcFrame,
   encodeVoiceFrame,
@@ -10,6 +11,8 @@ import {
   MSG_VMC_OSC,
   MSG_VOICE,
   PlayerState,
+  RoomInfo,
+  RoomSwitchedData,
   Transform,
   UploadAvatarResult,
   WelcomeData,
@@ -19,6 +22,7 @@ export interface BridgeHandlers {
   onPlayerJoin: (player: PlayerState) => void;
   onPlayerLeave: (playerId: number, reason: string) => void;
   onAvatarUpdated: (ev: AvatarUpdatedData) => void;
+  onRoomSwitched: (ev: RoomSwitchedData) => void;
   onTransform: (playerId: number, tf: Transform) => void;
   onVmc: (playerId: number, oscBytes: Uint8Array) => void;
   onVoice: (playerId: number, flags: number, audioBytes: Uint8Array) => void;
@@ -53,21 +57,20 @@ export class BridgeClient {
     return Boolean(this.bridgeAddr);
   }
 
-  public async connect(serverAddr: string, name: string): Promise<WelcomeData> {
+  public async connect(serverAddr: string, name: string, password = ""): Promise<WelcomeData> {
     this.disconnect();
     if (this.bridgeAddr) {
-      return this.connectViaGoBridge(serverAddr, name);
+      return this.connectViaGoBridge(serverAddr, name, password);
     }
-    // Fallback when running `vite dev` standalone in a regular browser for UI debugging.
     return this.connectDirectWS(serverAddr, name);
   }
 
-  private async connectViaGoBridge(serverAddr: string, name: string): Promise<WelcomeData> {
+  private async connectViaGoBridge(serverAddr: string, name: string, password: string): Promise<WelcomeData> {
     const base = `http://${this.bridgeAddr}`;
     const res = await fetch(`${base}/bridge/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ serverAddr, name }),
+      body: JSON.stringify({ serverAddr, name, password }),
     });
     const body = await res.json();
     if (!res.ok) {
@@ -208,9 +211,51 @@ export class BridgeClient {
     this.ws.send(frame);
   }
 
-  public getAvatarUrl(hash: string): string {
+  public async discoverLanServers(port = 8080): Promise<DiscoveryServer[]> {
+    if (!this.bridgeAddr) return [];
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/discover?port=${port}`);
+    if (!res.ok) return [];
+    const body = await res.json();
+    return (body.servers || []) as DiscoveryServer[];
+  }
+
+  public async fetchRooms(): Promise<RoomInfo[]> {
     if (this.bridgeAddr) {
-      return `http://${this.bridgeAddr}/bridge/avatar/${encodeURIComponent(hash)}`;
+      const res = await fetch(`http://${this.bridgeAddr}/bridge/rooms`);
+      if (!res.ok) return [];
+      const body = await res.json();
+      return (body.rooms || []) as RoomInfo[];
+    }
+    return [];
+  }
+
+  public async createRoom(name: string): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/rooms/create`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+    }
+  }
+
+  public async switchRoom(roomId: number): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/rooms/switch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roomId }),
+      });
+    }
+  }
+
+  public getAvatarUrl(hash: string, encrypted = false, iv = ""): string {
+    if (this.bridgeAddr) {
+      const qs = new URLSearchParams();
+      if (encrypted) qs.set("encrypted", "1");
+      if (iv) qs.set("iv", iv);
+      const q = qs.toString();
+      return `http://${this.bridgeAddr}/bridge/avatar/${encodeURIComponent(hash)}${q ? `?${q}` : ""}`;
     }
     const cleaned = (this.directServerAddr ?? "").replace(/^https?:\/\//, "").replace(/^wss?:\/\//, "");
     return `http://${cleaned}/api/v1/avatars/${encodeURIComponent(hash)}`;
@@ -290,6 +335,9 @@ export class BridgeClient {
             break;
           case "avatar_updated":
             this.handlers.onAvatarUpdated(env.data as AvatarUpdatedData);
+            break;
+          case "room_switched":
+            this.handlers.onRoomSwitched(env.data as RoomSwitchedData);
             break;
           case "chat":
             this.handlers.onChat(env.data as ChatBroadcastData);

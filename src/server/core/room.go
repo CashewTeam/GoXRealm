@@ -5,29 +5,34 @@ import (
 	"sort"
 	"sync"
 
+	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
 )
 
 var (
-	ErrRoomFull     = errors.New("room is full")
-	ErrRoomNotFound = errors.New("room not found")
+	ErrRoomFull        = errors.New("room is full")
+	ErrRoomNotFound    = errors.New("room not found")
+	ErrInvalidPassword = errors.New("invalid room password")
 )
 
-// Room manages a set of players sharing state, VMC poses, chat, and voice.
+// Room manages a set of players sharing state, VMC poses, chat, voice, and an E2E room key.
 type Room struct {
 	ID         uint32
 	Name       string
 	MaxPlayers int
+	Key        []byte
 
 	mu      sync.RWMutex
 	players map[uint32]*Player
 }
 
 func newRoom(id uint32, name string, maxPlayers int) *Room {
+	key, _ := vrmcrypto.GenerateRandomKey()
 	return &Room{
 		ID:         id,
 		Name:       name,
 		MaxPlayers: maxPlayers,
+		Key:        key,
 		players:    make(map[uint32]*Player),
 	}
 }

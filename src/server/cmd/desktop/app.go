@@ -46,6 +46,9 @@ type ServerApp struct {
 	cfgMaxCacheMB      string
 	cfgVoiceMaxDist    string
 	cfgHeartbeatSec    string
+	cfgEnableDiscovery bool
+	cfgTLSCertFile     string
+	cfgTLSKeyFile      string
 	configFeedback     string
 	configFeedbackErr  bool
 	copyFeedbackUntil  time.Time
@@ -80,6 +83,9 @@ func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	a.cfgMaxCacheMB = strconv.FormatInt(cfg.MaxCacheBytes/(1024*1024), 10)
 	a.cfgVoiceMaxDist = strconv.FormatFloat(float64(cfg.VoiceMaxDistance), 'f', -1, 32)
 	a.cfgHeartbeatSec = strconv.Itoa(cfg.HeartbeatTimeoutSec)
+	a.cfgEnableDiscovery = cfg.EnableLANDiscovery
+	a.cfgTLSCertFile = cfg.TLSCertFile
+	a.cfgTLSKeyFile = cfg.TLSKeyFile
 }
 
 func (a *ServerApp) parseFormConfig() (core.Config, error) {
@@ -117,6 +123,9 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		MaxCacheBytes:       maxCacheMB * 1024 * 1024,
 		HeartbeatTimeoutSec: hbSec,
 		VoiceMaxDistance:    float32(voiceDist),
+		EnableLANDiscovery:  a.cfgEnableDiscovery,
+		TLSCertFile:         strings.TrimSpace(a.cfgTLSCertFile),
+		TLSKeyFile:          strings.TrimSpace(a.cfgTLSKeyFile),
 	}
 	cfg.Normalize()
 	return cfg, nil
@@ -325,9 +334,16 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Field(c, "最大在线玩家数", func() {
 						ui.TextInput(c, &a.cfgMaxPlayers).FillWidth().Placeholder("32")
 					})
-					ui.Field(c, "房间密码（可选，Phase 5 加密校验预留）", func() {
-						ui.TextInput(c, &a.cfgRoomPassword).FillWidth().Placeholder("留空表示无密码")
+					ui.Field(c, "房间密码（可选，启用后校验密码并混入会话加密）", func() {
+						ui.TextInput(c, &a.cfgRoomPassword).FillWidth().Placeholder("留空表示无密码（仍自动 ECDH 加密）")
 					})
+					ui.Field(c, "可选 TLS 证书路径 (cert.pem，留空走零证书模式)", func() {
+						ui.TextInput(c, &a.cfgTLSCertFile).FillWidth().Placeholder("留空即可")
+					})
+					ui.Field(c, "可选 TLS 私钥路径 (key.pem)", func() {
+						ui.TextInput(c, &a.cfgTLSKeyFile).FillWidth().Placeholder("留空即可")
+					})
+					ui.Checkbox(c, &a.cfgEnableDiscovery, "开启同端口局域网 UDP 自动发现")
 				})
 
 				ui.Column(c).Grow(1).Gap(10).Children(func() {

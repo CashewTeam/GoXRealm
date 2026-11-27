@@ -58,4 +58,10 @@ const (
 	TypePing          = "ping"
 	TypePong          = "pong"
 	TypeError         = "error"
+	TypeRoomList      = "room_list"
+	TypeRoomCreate    = "room_create"
+	TypeRoomSwitch    = "room_switch"
+	TypeRoomSwitched  = "room_switched"
 )
+
+const DiscoveryProbeMagic = "VRM_LAN_DISCOVER_V1"

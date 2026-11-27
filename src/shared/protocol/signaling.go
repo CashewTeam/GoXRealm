@@ -44,11 +44,13 @@ type RoomInfo struct {
 }
 
 type PlayerState struct {
-	PlayerID   uint32     `json:"playerId"`
-	Name       string     `json:"name"`
-	ClientType ClientType `json:"clientType"`
-	AvatarHash string     `json:"avatarHash"`
-	Transform  Transform  `json:"transform"`
+	PlayerID        uint32     `json:"playerId"`
+	Name            string     `json:"name"`
+	ClientType      ClientType `json:"clientType"`
+	AvatarHash      string     `json:"avatarHash"`
+	AvatarEncrypted bool       `json:"avatarEncrypted,omitempty"`
+	AvatarIV        string     `json:"avatarIv,omitempty"`
+	Transform       Transform  `json:"transform"`
 }
 
 type WelcomeData struct {
@@ -119,4 +121,30 @@ type HealthResponse struct {
 
 type RoomsResponse struct {
 	Rooms []RoomInfo `json:"rooms"`
+}
+
+type RoomCreateRequest struct {
+	Name       string `json:"name"`
+	MaxPlayers int    `json:"maxPlayers,omitempty"`
+}
+
+type RoomSwitchRequest struct {
+	RoomID uint32 `json:"roomId"`
+}
+
+type RoomSwitchedData struct {
+	Room       RoomInfo      `json:"room"`
+	Players    []PlayerState `json:"players"`
+	RoomKeyEnc string        `json:"roomKeyEnc,omitempty"`
+}
+
+type DiscoveryInfo struct {
+	Name            string `json:"name"`
+	Version         string `json:"version"`
+	Host            string `json:"host,omitempty"`
+	Port            int    `json:"port"`
+	TLS             bool   `json:"tls"`
+	PasswordEnabled bool   `json:"passwordEnabled"`
+	Players         int    `json:"players"`
+	MaxPlayers      int    `json:"maxPlayers"`
 }

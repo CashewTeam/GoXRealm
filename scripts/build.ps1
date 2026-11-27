@@ -23,6 +23,9 @@ go build -ldflags="-H=windowsgui" -o (Join-Path $binDir "vrm-server-ui.exe") ./s
 
 Write-Host "==> Building vrm-client-desktop.exe (MyGo WebUI, no console window)..." -ForegroundColor Cyan
 go build -ldflags="-H=windowsgui" -o (Join-Path $binDir "vrm-client-desktop.exe") ./src/client/desktop
+
+Write-Host "==> Building vrm-bot.exe (Headless AI/Load-test client)..." -ForegroundColor Cyan
+go build -o (Join-Path $binDir "vrm-bot.exe") ./src/client/headless
 Pop-Location
 
 Write-Host "==> Build complete:" -ForegroundColor Green

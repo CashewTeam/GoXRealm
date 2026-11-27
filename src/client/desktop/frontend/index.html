@@ -15,7 +15,7 @@
           <div class="brand-badge">VRM</div>
           <div>
             <h1>VRMLanClient</h1>
-            <p>Phase 3 · VRM/VMC 姿态 + 聊天与 3D 空间语音</p>
+            <p>VRM/VMC 姿态 · 3D 语音 · 零证书加密联机</p>
           </div>
         </div>
 
@@ -26,14 +26,22 @@
           </label>
           <label class="field">
             <span>服务器地址 (IP:端口)</span>
-            <input id="input-server" type="text" value="127.0.0.1:8080" placeholder="127.0.0.1:8080" required />
+            <div class="input-row">
+              <input id="input-server" type="text" value="127.0.0.1:8080" placeholder="127.0.0.1:8080" required />
+              <button id="btn-discover" type="button" class="btn-scan" title="扫描局域网服务器">扫描</button>
+            </div>
+          </label>
+          <div id="discovered-list" class="discovered-list hidden"></div>
+          <label class="field">
+            <span>房间密码（可选）</span>
+            <input id="input-password" type="password" placeholder="无密码请留空" maxlength="64" />
           </label>
           <div id="login-error" class="error-msg hidden"></div>
           <button id="btn-connect" type="submit" class="btn-primary">连接并进入大厅 0</button>
         </form>
 
         <div class="login-hint">
-          提示：进入大厅后可导入 .vrm / .vrma 并开启麦克风体验 3D 空间语音。
+          提示：连接后自动启用 X25519 + AES-256-GCM 零证书加密保护模型、聊天与语音。
         </div>
       </div>
     </div>
@@ -44,12 +52,20 @@
         <div class="pill">
           <span class="dot"></span>
           <strong id="hud-room">Public Lobby #0</strong>
+          <span id="hud-enc" class="enc-badge hidden">🔒 E2E</span>
           <span class="sep">|</span>
           <span id="hud-me">ID -</span>
           <span class="sep">|</span>
           <span id="hud-count">在线 1</span>
           <span class="sep">|</span>
           <span id="hud-rtt">-- ms</span>
+        </div>
+        <div class="room-switcher">
+          <select id="select-room" title="切换房间">
+            <option value="0">#0 Public Lobby</option>
+          </select>
+          <button id="btn-room-refresh" type="button" class="btn-icon" title="刷新房间列表">↻</button>
+          <button id="btn-room-create" type="button" class="btn-icon" title="新建房间">+</button>
         </div>
         <button id="btn-disconnect" class="btn-danger">断开连接</button>
       </div>

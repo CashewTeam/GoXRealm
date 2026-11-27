@@ -8,15 +8,22 @@ const loginOverlay = document.getElementById("login-overlay")!;
 const loginForm = document.getElementById("login-form") as HTMLFormElement;
 const inputName = document.getElementById("input-name") as HTMLInputElement;
 const inputServer = document.getElementById("input-server") as HTMLInputElement;
+const inputPassword = document.getElementById("input-password") as HTMLInputElement;
+const btnDiscover = document.getElementById("btn-discover") as HTMLButtonElement;
+const discoveredList = document.getElementById("discovered-list")!;
 const loginError = document.getElementById("login-error")!;
 const btnConnect = document.getElementById("btn-connect") as HTMLButtonElement;
 
 const hud = document.getElementById("hud")!;
 const hudRoom = document.getElementById("hud-room")!;
+const hudEnc = document.getElementById("hud-enc")!;
 const hudMe = document.getElementById("hud-me")!;
 const hudCount = document.getElementById("hud-count")!;
 const hudRtt = document.getElementById("hud-rtt")!;
 const hudCoords = document.getElementById("hud-coords")!;
+const selectRoom = document.getElementById("select-room") as HTMLSelectElement;
+const btnRoomRefresh = document.getElementById("btn-room-refresh") as HTMLButtonElement;
+const btnRoomCreate = document.getElementById("btn-room-create") as HTMLButtonElement;
 const btnDisconnect = document.getElementById("btn-disconnect")!;
 
 const btnImportVrm = document.getElementById("btn-import-vrm") as HTMLButtonElement;
@@ -116,21 +123,38 @@ function showLogin(errText?: string): void {
 
 const bridge = new BridgeClient({
   onPlayerJoin(p) {
-    const url = p.avatarHash ? bridge.getAvatarUrl(p.avatarHash) : undefined;
+    const url = p.avatarHash
+      ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
+      : undefined;
     world.upsertRemotePlayer(p, url);
     updateOnlineCount();
-    appendSystemMessage(`${p.name} (#${p.playerId}) 加入了大厅`);
+    appendSystemMessage(`${p.name} (#${p.playerId}) 加入了房间`);
   },
   onPlayerLeave(playerId, reason) {
     world.removeRemotePlayer(playerId);
     updateOnlineCount();
-    appendSystemMessage(`玩家 #${playerId} 离开了大厅 (${reason})`);
+    appendSystemMessage(`玩家 #${playerId} 离开了房间 (${reason})`);
   },
   onAvatarUpdated(ev) {
     if (ev.playerId === myPlayerId || !ev.avatarHash) return;
-    const url = bridge.getAvatarUrl(ev.avatarHash);
+    const url = bridge.getAvatarUrl(ev.avatarHash, ev.encrypted, ev.iv);
     void world.loadRemoteAvatar(ev.playerId, ev.avatarHash, url);
-    appendSystemMessage(`玩家 #${ev.playerId} 切换了 VRM 模型 (${ev.avatarHash.slice(0, 8)})`);
+    appendSystemMessage(
+      `玩家 #${ev.playerId} 切换了 VRM 模型 (${ev.avatarHash.slice(0, 8)}${ev.encrypted ? " 🔒" : ""})`
+    );
+  },
+  onRoomSwitched(ev) {
+    world.clearRemotePlayers();
+    for (const p of ev.players) {
+      const url = p.avatarHash
+        ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
+        : undefined;
+      world.upsertRemotePlayer(p, url);
+    }
+    hudRoom.textContent = `${ev.room.name} #${ev.room.roomId}`;
+    updateOnlineCount();
+    void refreshRoomsList(ev.room.roomId);
+    appendSystemMessage(`已切换至房间 #${ev.room.roomId} · ${ev.room.name}`);
   },
   onTransform(playerId, tf) {
     world.applyRemoteTransform(playerId, tf);
@@ -214,17 +238,64 @@ window.addEventListener("keyup", (e) => {
 });
 window.addEventListener("blur", () => voice.setPttPressed(false));
 
+async function refreshRoomsList(activeRoomId?: number): Promise<void> {
+  const rooms = await bridge.fetchRooms();
+  if (rooms.length === 0) return;
+  const currentVal = activeRoomId !== undefined ? String(activeRoomId) : selectRoom.value;
+  selectRoom.innerHTML = "";
+  for (const r of rooms) {
+    const opt = document.createElement("option");
+    opt.value = String(r.roomId);
+    opt.textContent = `#${r.roomId} ${r.name} (${r.playerCount ?? 0})`;
+    selectRoom.appendChild(opt);
+  }
+  selectRoom.value = currentVal;
+}
+
+btnDiscover.addEventListener("click", async () => {
+  btnDiscover.disabled = true;
+  btnDiscover.textContent = "扫描中...";
+  discoveredList.innerHTML = "";
+  try {
+    const servers = await bridge.discoverLanServers(8080);
+    discoveredList.classList.remove("hidden");
+    if (servers.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "discovered-item";
+      empty.textContent = "未发现局域网服务端（默认扫描 UDP 8080）";
+      discoveredList.appendChild(empty);
+    } else {
+      for (const s of servers) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "discovered-item";
+        const addr = `${s.host}:${s.port}`;
+        const lock = s.passwordEnabled ? " 🔒" : "";
+        btn.innerHTML = `<span>${s.name}${lock}</span><span>${addr} (${s.players}/${s.maxPlayers})</span>`;
+        btn.addEventListener("click", () => {
+          inputServer.value = addr;
+        });
+        discoveredList.appendChild(btn);
+      }
+    }
+  } finally {
+    btnDiscover.disabled = false;
+    btnDiscover.textContent = "扫描";
+  }
+});
+
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = inputName.value.trim();
   const serverAddr = inputServer.value.trim();
+  const password = inputPassword.value;
   if (!name || !serverAddr) return;
 
   btnConnect.disabled = true;
   loginError.classList.add("hidden");
   try {
     await voice.resumeAudioContext();
-    const welcome = await bridge.connect(serverAddr, name);
+    const welcome = await bridge.connect(serverAddr, name, password);
     myPlayerId = welcome.playerId;
     chatLog.innerHTML = "";
     resetAvatarHud();
@@ -232,26 +303,48 @@ loginForm.addEventListener("submit", async (e) => {
     world.setSessionActive(true, name, welcome.playerId);
 
     for (const p of welcome.players) {
-      const url = p.avatarHash ? bridge.getAvatarUrl(p.avatarHash) : undefined;
+      const url = p.avatarHash
+        ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
+        : undefined;
       world.upsertRemotePlayer(p, url);
     }
 
     hudRoom.textContent = `${welcome.room.name} #${welcome.room.roomId}`;
+    hudEnc.classList.toggle("hidden", !welcome.encrypted);
     hudMe.textContent = `${name} (#${welcome.playerId})`;
     hudRtt.textContent = "-- ms";
     updateOnlineCount();
     appendSystemMessage(
-      `已进入 ${welcome.room.name} (${bridge.isLoopbackMode ? "MyGo Go Core" : "Direct WS"})`
+      `已进入 ${welcome.room.name} (${welcome.encrypted ? "X25519 + AES-256-GCM 加密中" : "明文模式"})`
     );
 
     loginOverlay.classList.add("hidden");
     hud.classList.remove("hidden");
+    void refreshRoomsList(welcome.room.roomId);
     void refreshMicDevices(true);
   } catch (err) {
     loginError.textContent = err instanceof Error ? err.message : String(err);
     loginError.classList.remove("hidden");
   } finally {
     btnConnect.disabled = false;
+  }
+});
+
+selectRoom.addEventListener("change", () => {
+  const id = Number(selectRoom.value);
+  if (!Number.isNaN(id)) {
+    void bridge.switchRoom(id);
+  }
+});
+
+btnRoomRefresh.addEventListener("click", () => {
+  void refreshRoomsList();
+});
+
+btnRoomCreate.addEventListener("click", () => {
+  const roomName = window.prompt("输入新房间名称：", `${inputName.value.trim()}的房间`);
+  if (roomName && roomName.trim()) {
+    void bridge.createRoom(roomName.trim());
   }
 });
 

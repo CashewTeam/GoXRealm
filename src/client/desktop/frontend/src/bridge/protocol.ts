@@ -19,6 +19,8 @@ export interface PlayerState {
   name: string;
   clientType: number;
   avatarHash: string;
+  avatarEncrypted?: boolean;
+  avatarIv?: string;
   transform: Transform;
 }
 
@@ -33,6 +35,23 @@ export interface WelcomeData {
   playerId: number;
   room: RoomInfo;
   players: PlayerState[];
+  encrypted?: boolean;
+}
+
+export interface RoomSwitchedData {
+  room: RoomInfo;
+  players: PlayerState[];
+}
+
+export interface DiscoveryServer {
+  name: string;
+  version: string;
+  host: string;
+  port: number;
+  tls: boolean;
+  passwordEnabled: boolean;
+  players: number;
+  maxPlayers: number;
 }
 
 export interface ChatBroadcastData {
@@ -45,6 +64,8 @@ export interface ChatBroadcastData {
 export interface AvatarUpdatedData {
   playerId: number;
   avatarHash: string;
+  encrypted?: boolean;
+  iv?: string;
 }
 
 export interface UploadAvatarResult {

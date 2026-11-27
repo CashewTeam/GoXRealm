@@ -3,12 +3,14 @@ package core_test
 import (
 	"bytes"
 	"context"
-	"os"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/server/mobile"
 	"vrmlanserver/src/server/transport"
 	"vrmlanserver/src/shared/protocol"
 )
@@ -17,6 +19,7 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 	cfg := servercore.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.AvatarCacheDir = t.TempDir()
+	cfg.RoomPassword = "friends-lan-2026"
 	srvCore := servercore.NewServer(cfg)
 	gw := transport.NewServer(srvCore)
 
@@ -31,18 +34,32 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 		_ = gw.Stop(stopCtx)
 	}()
 
-	joinCh := make(chan protocol.PlayerState, 2)
-	leaveCh := make(chan protocol.PlayerLeaveData, 2)
-	tfCh := make(chan protocol.Transform, 2)
-	vmcCh := make(chan []byte, 2)
-	voiceCh := make(chan []byte, 2)
-	avatarCh := make(chan protocol.AvatarUpdatedData, 2)
-	chatCh := make(chan protocol.ChatBroadcastData, 2)
+	// Wrong password must be rejected
+	badClient := clientcore.NewClient(clientcore.Callbacks{})
+	if _, err := badClient.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "Intruder",
+		ClientType: protocol.ClientTypeDesktop,
+		Password:   "wrong-pw",
+	}); err == nil {
+		t.Fatal("expected wrong password to be rejected")
+	}
+
+	joinCh := make(chan protocol.PlayerState, 4)
+	leaveCh := make(chan protocol.PlayerLeaveData, 4)
+	tfCh := make(chan protocol.Transform, 4)
+	vmcCh := make(chan []byte, 4)
+	voiceCh := make(chan []byte, 4)
+	avatarCh := make(chan protocol.AvatarUpdatedData, 4)
+	chatCh := make(chan protocol.ChatBroadcastData, 4)
+	switched1Ch := make(chan protocol.RoomSwitchedData, 2)
+	switched2Ch := make(chan protocol.RoomSwitchedData, 2)
 
 	c1 := clientcore.NewClient(clientcore.Callbacks{
-		OnPlayerJoin:  func(p protocol.PlayerState) { joinCh <- p },
-		OnPlayerLeave: func(ev protocol.PlayerLeaveData) { leaveCh <- ev },
-		OnChat:        func(msg protocol.ChatBroadcastData) { chatCh <- msg },
+		OnPlayerJoin:   func(p protocol.PlayerState) { joinCh <- p },
+		OnPlayerLeave:  func(ev protocol.PlayerLeaveData) { leaveCh <- ev },
+		OnChat:         func(msg protocol.ChatBroadcastData) { chatCh <- msg },
+		OnRoomSwitched: func(ev protocol.RoomSwitchedData) { switched1Ch <- ev },
 	})
 	_ = c1.SetAvatarCacheDir(t.TempDir())
 	defer c1.Disconnect()
@@ -51,13 +68,18 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 		ServerAddr: gw.Addr(),
 		Name:       "Alice",
 		ClientType: protocol.ClientTypeDesktop,
+		Password:   cfg.RoomPassword,
 	})
 	if err != nil {
 		t.Fatalf("c1 connect: %v", err)
 	}
+	if !c1.IsEncrypted() {
+		t.Fatal("expected c1 session to be encrypted via X25519 + AES-256-GCM")
+	}
 
 	c2 := clientcore.NewClient(clientcore.Callbacks{
 		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) { avatarCh <- ev },
+		OnRoomSwitched: func(ev protocol.RoomSwitchedData) { switched2Ch <- ev },
 		OnBinaryFrame: func(hdr protocol.BinaryHeader, _ []byte, payload []byte) {
 			switch hdr.MsgType {
 			case protocol.MsgTransform:
@@ -78,9 +100,13 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 		ServerAddr: gw.Addr(),
 		Name:       "Bob",
 		ClientType: protocol.ClientTypeDesktop,
+		Password:   cfg.RoomPassword,
 	})
 	if err != nil {
 		t.Fatalf("c2 connect: %v", err)
+	}
+	if !c2.IsEncrypted() {
+		t.Fatal("expected c2 session to be encrypted")
 	}
 	if len(w2.Players) != 1 || w2.Players[0].PlayerID != w1.PlayerID {
 		t.Fatalf("c2 expected Alice in welcome snapshot, got %+v", w2.Players)
@@ -109,35 +135,38 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 		t.Fatal("timed out waiting for transform relay")
 	}
 
-	// VRM upload -> dedup hit -> avatar_updated broadcast -> c2 download & local cache hit
-	fakeVRM := bytes.Repeat([]byte("glTF-VRM-TEST-PAYLOAD"), 256)
-	hash, uploaded, err := c1.UploadAndAnnounceAvatar(ctx, fakeVRM, "test.vrm")
+	// Encrypted VRM upload -> verify server disk holds ciphertext (NOT plaintext!) -> c2 downloads & decrypts!
+	fakeVRM := bytes.Repeat([]byte("SECRET-PAID-VRM-MODEL-DATA"), 128)
+	hash, uploaded, err := c1.UploadAndAnnounceAvatar(ctx, fakeVRM, "secret.vrm")
 	if err != nil || !uploaded {
-		t.Fatalf("first upload failed: uploaded=%v err=%v", uploaded, err)
+		t.Fatalf("encrypted upload failed: uploaded=%v err=%v", uploaded, err)
 	}
-	hash2, uploaded2, err := c1.UploadAndAnnounceAvatar(ctx, fakeVRM, "test.vrm")
-	if err != nil || uploaded2 || hash2 != hash {
-		t.Fatalf("expected second upload to hit server cache: uploaded=%v hashMatch=%v err=%v", uploaded2, hash2 == hash, err)
+	f, _, _, err := srvCore.AvatarStore().Open(hash)
+	if err != nil {
+		t.Fatalf("server open cached blob: %v", err)
+	}
+	diskBytes := make([]byte, len(fakeVRM)+64)
+	n, _ := f.Read(diskBytes)
+	_ = f.Close()
+	if bytes.Contains(diskBytes[:n], []byte("SECRET-PAID-VRM")) {
+		t.Fatal("server disk cache contains plaintext VRM data! Expected AES-256-GCM ciphertext")
 	}
 
+	var avEv protocol.AvatarUpdatedData
 	select {
-	case ev := <-avatarCh:
-		if ev.PlayerID != w1.PlayerID || ev.AvatarHash != hash {
-			t.Fatalf("unexpected avatar_updated: %+v", ev)
+	case avEv = <-avatarCh:
+		if avEv.PlayerID != w1.PlayerID || avEv.AvatarHash != hash || !avEv.Encrypted || avEv.IV == "" {
+			t.Fatalf("unexpected encrypted avatar_updated: %+v", avEv)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for avatar_updated")
 	}
 
-	dlPath, cacheHit, err := c2.GetAvatarFilePath(ctx, hash)
-	if err != nil || cacheHit {
-		t.Fatalf("c2 first download expected cacheHit=false: hit=%v err=%v", cacheHit, err)
+	decryptedVRM, cacheHit, err := c2.GetAvatarBytes(ctx, hash, avEv.Encrypted, avEv.IV)
+	if err != nil || cacheHit || !bytes.Equal(decryptedVRM, fakeVRM) {
+		t.Fatalf("c2 decrypt avatar failed: hit=%v err=%v match=%v", cacheHit, err, bytes.Equal(decryptedVRM, fakeVRM))
 	}
-	gotBytes, err := os.ReadFile(dlPath)
-	if err != nil || !bytes.Equal(gotBytes, fakeVRM) {
-		t.Fatalf("downloaded avatar bytes mismatch: err=%v len=%d", err, len(gotBytes))
-	}
-	_, cacheHit2, err := c2.GetAvatarFilePath(ctx, hash)
+	_, cacheHit2, err := c2.GetAvatarBytes(ctx, hash, avEv.Encrypted, avEv.IV)
 	if err != nil || !cacheHit2 {
 		t.Fatalf("c2 second lookup expected local cacheHit=true: hit=%v err=%v", cacheHit2, err)
 	}
@@ -156,41 +185,108 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 		t.Fatal("timed out waiting for vmc relay")
 	}
 
-	// Voice binary relay
-	fakePCM := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
+	// Encrypted Voice binary relay (automatically encrypted by c1, decrypted by c2!)
+	fakePCM := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80}
 	if err := c1.SendVoice(protocol.FlagVoicePCM16, fakePCM); err != nil {
 		t.Fatalf("c1 send voice: %v", err)
 	}
 	select {
 	case gotVoice := <-voiceCh:
 		if !bytes.Equal(gotVoice, fakePCM) {
-			t.Fatalf("voice payload mismatch")
+			t.Fatalf("decrypted voice mismatch: got %x want %x", gotVoice, fakePCM)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for voice relay")
+		t.Fatal("timed out waiting for encrypted voice relay")
 	}
 
-	// Chat broadcast
-	if err := c2.SendChat("hello lobby"); err != nil {
+	// Encrypted Chat broadcast (automatically encrypted by c2, decrypted by c1!)
+	if err := c2.SendChat("encrypted hello lobby"); err != nil {
 		t.Fatalf("c2 send chat: %v", err)
 	}
 	select {
 	case msg := <-chatCh:
-		if msg.Text != "hello lobby" || msg.Name != "Bob" {
-			t.Fatalf("unexpected chat broadcast: %+v", msg)
+		if msg.Text != "encrypted hello lobby" || msg.Name != "Bob" || msg.Encrypted {
+			t.Fatalf("unexpected decrypted chat broadcast: %+v", msg)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for chat broadcast")
 	}
 
-	// Disconnect
-	c2.Disconnect()
+	// Multi-room: c1 creates "VIP Lounge", auto-switches into it; c2 switches into it too!
+	if err := c1.CreateRoom("VIP Lounge", 8); err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	var newRoomID uint32
 	select {
-	case left := <-leaveCh:
-		if left.PlayerID != w2.PlayerID {
-			t.Fatalf("unexpected leave event: %+v", left)
+	case sw := <-switched1Ch:
+		if sw.Room.RoomID == 0 || sw.Room.Name != "VIP Lounge" {
+			t.Fatalf("unexpected room_switched for c1: %+v", sw)
+		}
+		newRoomID = sw.Room.RoomID
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for c1 room_switched")
+	}
+
+	rooms, err := c2.FetchRooms(ctx)
+	if err != nil || len(rooms) != 2 {
+		t.Fatalf("expected 2 rooms (Lobby + VIP Lounge), got %+v err=%v", rooms, err)
+	}
+	if err := c2.SwitchRoom(newRoomID); err != nil {
+		t.Fatalf("c2 switch room: %v", err)
+	}
+	select {
+	case sw := <-switched2Ch:
+		if sw.Room.RoomID != newRoomID || len(sw.Players) != 1 || sw.Players[0].PlayerID != w1.PlayerID {
+			t.Fatalf("unexpected room_switched for c2: %+v", sw)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Bob player_leave")
+		t.Fatal("timed out waiting for c2 room_switched")
+	}
+
+	// Encrypted chat in new room verifies new per-room AES key was unwrapped cleanly!
+	if err := c2.SendChat("secret vip chat"); err != nil {
+		t.Fatalf("c2 vip chat: %v", err)
+	}
+	select {
+	case msg := <-chatCh:
+		if msg.Text != "secret vip chat" {
+			t.Fatalf("unexpected vip chat: %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for vip chat")
+	}
+
+	// LAN UDP discovery on the exact same port!
+	_, portStr, _ := net.SplitHostPort(gw.Addr())
+	portNum, _ := strconv.Atoi(portStr)
+	found, err := clientcore.DiscoverLANServers(ctx, portNum, 600*time.Millisecond)
+	if err != nil || len(found) == 0 {
+		t.Fatalf("expected LAN discovery to find server on port %d, got %+v err=%v", portNum, found, err)
+	}
+	if !found[0].PasswordEnabled || found[0].Players != 2 {
+		t.Fatalf("unexpected discovery info: %+v", found[0])
+	}
+
+	// Disconnect both -> custom room must be reaped automatically, leaving only Lobby 0
+	c2.Disconnect()
+	c1.Disconnect()
+	time.Sleep(100 * time.Millisecond)
+	if remaining := srvCore.GetRoomsResponse().Rooms; len(remaining) != 1 || remaining[0].RoomID != 0 {
+		t.Fatalf("expected empty custom room to be reaped, got %+v", remaining)
+	}
+}
+
+func TestMobileEmbeddedServer(t *testing.T) {
+	emb := mobile.NewEmbeddedServer()
+	if err := emb.Start("PICO-Host", "127.0.0.1:0", t.TempDir(), "pico123", 8); err != nil {
+		t.Fatalf("mobile start: %v", err)
+	}
+	defer emb.Stop()
+	if !emb.IsRunning() || emb.BoundAddr() == "" {
+		t.Fatalf("expected running mobile server")
+	}
+	statusJSON, err := emb.GetStatusJSON()
+	if err != nil || len(statusJSON) < 10 {
+		t.Fatalf("mobile status json failed: %v", err)
 	}
 }

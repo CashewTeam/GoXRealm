@@ -13,7 +13,7 @@
 | **Phase 2** | VRM 模型缓存与 VMC 姿态同步 | 导入 VRM (0.x/1.0) 缓存分发 + `.vrma` 动画驱动并打包标准 VMC/OSC 同步骨骼与形态键 | `[x]` 已完成 |
 | **Phase 3** | 文本聊天与 3D 空间语音 | 房间内文本聊天 + 麦克风采集/VAD + 远端 3D `PositionalAudio` 播放 | `[x]` 已完成 |
 | **Phase 4** | 服务端 MyGo Native UI | 桌面服务端可视化管理界面（启停/重启、配置、房间玩家监控、流量与日志调试） | `[x]` 已完成 |
-| **Phase 5** | 零证书加密、多房间与跨平台扩展 | X25519 + 房间密码 AES-256-GCM 加密、多房间管理、局域网发现、Headless 机器人与 Android 嵌入预研 | `[ ]` 待开始 |
+| **Phase 5** | 零证书加密、多房间与跨平台扩展 | X25519 + 房间密码 AES-256-GCM 加密、多房间管理、局域网发现、Headless 机器人与 Android 嵌入预研 | `[x]` 已完成 |
 
 ---
 
@@ -92,12 +92,12 @@
 
 ### Phase 5：零证书加密、多房间与跨平台扩展
 
-- [ ] **零证书应用层加密**：服务端与 `client/core` 实现 X25519 ECDH 握手、房间密码校验与 `AES-256-GCM` 加密（VRM 密文落盘缓存、语音帧 `FLAG_ENCRYPTED`、聊天密文）
-- [ ] **可选 TLS (`HTTPS/WSS`)**：服务端配置支持加载外部证书文件（适配公网域名场景）
-- [ ] **多房间支持**：开放创建房间、房间列表刷新、切换房间与空房间自动回收
-- [ ] **局域网自动发现**：同端口 UDP `:8080` 广播探测与响应
-- [ ] **Headless 机器人示例 (`src/client/headless`)**：基于 `client/core` 编写可模拟多玩家走动与发 VMC 的压测/AI 脚手架
-- [ ] **Android / PICO 嵌入预研**：验证 `src/server/core` 使用 `gomobile bind` 导出 AAR 的可行性与接口封装
+- [x] **零证书应用层加密**：新增纯 Go `src/shared/crypto`（X25519 ECDH + HMAC-SHA256 房间密码校验与密钥派生 + AES-256-GCM），服务端与 `client/core` 自动加密 VRM 模型（服务端硬盘仅存密文，客户端内存解密直出）、聊天消息与语音二进制帧（`FLAG_ENCRYPTED` 确定性 12B Nonce），客户端 HUD 显示 `🔒 E2E` 状态徽章
+- [x] **可选 TLS (`HTTPS/WSS`)**：服务端配置（`config.json` 及 MyGo Native UI 配置面板）支持可选加载外部 `tlsCertFile` / `tlsKeyFile`
+- [x] **多房间支持**：实现 `room_create` / `room_switch` / `room_switched` / `POST /api/v1/rooms`，每房间独立 AES-256 密钥，空自定义房间自动回收；Desktop 客户端顶部栏支持刷新、切换与新建房间
+- [x] **局域网自动发现**：同端口 UDP `:8080` 广播响应（`src/server/transport/discovery.go`）与客户端扫描（`src/client/core/discovery.go`），登录页新增「扫描」一键发现并填入局域网服务端
+- [x] **Headless 机器人示例 (`src/client/headless`)**：复用 `client/core` 实现可模拟多玩家走位、穿戴 VRM、自动回复聊天的 CLI 机器人（`bin/vrm-bot.exe`）
+- [x] **Android / PICO 嵌入封装 (`src/server/mobile`)**：提供完全符合 `gomobile bind` 类型约束的 `EmbeddedServer` 外观包（已通过 `TestMobileEmbeddedServer` 验证）
 
 ---
 
@@ -118,3 +118,4 @@
 | 2026-11-28 | **Phase 2 开发完成**：实现服务端 `AvatarStore`（SHA-256 去重落盘 + LRU 淘汰）与 HTTP 缓存接口、`client/core` 本地磁盘 VRM 缓存与回环直出接口、前端 `@pixiv/three-vrm` + `@pixiv/three-vrm-animation` 集成及标准 OSC 1.0 VMC 打包/解包回放器；Go 测试与 Bun 单元测试全部通过，重新编译生成最新可执行文件。 |
 | 2026-11-28 | **Phase 3 开发完成**：实现服务端语音距离裁剪配置（`VoiceMaxDistance`）、MyGo 麦克风权限授权与后台不降频设置、前端 `AudioWorklet` 16kHz PCM16 麦克风采集（音频输入设备选择热切换 / VAD / 按住 `V` 键说话 / 耳返自测）、HRTF 3D `PositionalAudio` 空间语音、VRM 说话口型（`aa`）与角色头顶 3D 聊天气泡；全部测试通过并重新编译双端二进制。 |
 | 2026-11-28 | **Phase 4 开发完成**：基于 `github.com/egoist/mygo/ui` 实现纯 Go GPU 原生渲染服务端管理台 `src/server/cmd/desktop`（`ServerController` 生命周期与实时吞吐采样、启停/重启与一键复制局域网地址、房间/玩家监控、可视化 `config.json` 配置编辑、分级可筛选调试日志流），通过 `ui.NewTester` 无头渲染测试并编译产出 `bin/vrm-server-ui.exe`。 |
+| 2026-11-28 | **Phase 5 开发完成**：全量落地零证书应用层加密（X25519 + 房间密码 + AES-256-GCM 保护 VRM 密文落盘/聊天/语音）、可选 TLS、多房间创建/切换/自动回收、同端口局域网 UDP 自动发现、Headless 机器人（`bin/vrm-bot.exe`）与 Android/PICO `gomobile` 嵌入包（`src/server/mobile`）；全部前后端测试通过并产出全部 4 个零 CGO 二进制。 |

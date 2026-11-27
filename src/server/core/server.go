@@ -2,19 +2,25 @@ package core
 
 import (
 	"context"
+	"crypto/ecdh"
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
 )
 
-// Server is the pure-Go core engine managing rooms, player sessions, and realtime relay.
+// Server is the pure-Go core engine managing rooms, player sessions, crypto key distribution, and realtime relay.
 type Server struct {
 	cfg Config
+
+	serverPrivKey *ecdh.PrivateKey
+	serverPubKey  string
 
 	mu        sync.RWMutex
 	running   bool
@@ -24,6 +30,7 @@ type Server struct {
 	players   map[uint32]*Player
 
 	nextPlayerID  atomic.Uint32
+	nextRoomID    atomic.Uint32
 	rxPackets     atomic.Uint64
 	txPackets     atomic.Uint64
 	rxBytes       atomic.Uint64
@@ -36,11 +43,15 @@ type Server struct {
 
 func NewServer(cfg Config) *Server {
 	cfg.Normalize()
+	priv, pub, _ := vrmcrypto.GenerateKeyPair()
+
 	s := &Server{
-		cfg:     cfg,
-		rooms:   make(map[uint32]*Room),
-		players: make(map[uint32]*Player),
-		events:  newEventBus(),
+		cfg:           cfg,
+		serverPrivKey: priv,
+		serverPubKey:  pub,
+		rooms:         make(map[uint32]*Room),
+		players:       make(map[uint32]*Player),
+		events:        newEventBus(),
 	}
 	// Always initialize built-in Public Lobby (Room 0).
 	s.rooms[protocol.LobbyRoomID] = newRoom(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers)
@@ -97,7 +108,8 @@ func (s *Server) Start(ctx context.Context) error {
 	s.startedAt = time.Now()
 	s.mu.Unlock()
 
-	s.events.Publish(LevelInfo, "server", fmt.Sprintf("core engine started (%s, lobby max=%d)", s.cfg.ServerName, s.cfg.MaxPlayers))
+	s.events.Publish(LevelInfo, "server", fmt.Sprintf("core engine started (%s, lobby max=%d, password=%v)",
+		s.cfg.ServerName, s.cfg.MaxPlayers, s.cfg.RoomPassword != ""))
 	go s.heartbeatLoop(runCtx)
 	return nil
 }
@@ -118,10 +130,13 @@ func (s *Server) Stop() error {
 		players = append(players, p)
 	}
 	s.players = make(map[uint32]*Player)
-	for _, r := range s.rooms {
+	for id, r := range s.rooms {
 		r.mu.Lock()
 		r.players = make(map[uint32]*Player)
 		r.mu.Unlock()
+		if id != protocol.LobbyRoomID {
+			delete(s.rooms, id)
+		}
 	}
 	s.mu.Unlock()
 
@@ -194,24 +209,69 @@ func (s *Server) ListRooms() []RoomSnapshot {
 	return list
 }
 
-// RegisterPlayer validates a hello message, joins the player into Lobby 0, and
-// broadcasts player_join to existing room members.
+// CreateRoom creates a new custom room (roomId >= 1) with its own random AES-256 room key.
+func (s *Server) CreateRoom(name string, maxPlayers int) (protocol.RoomInfo, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = fmt.Sprintf("Room #%d", s.nextRoomID.Load()+1)
+	}
+	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
+		maxPlayers = s.cfg.MaxPlayers
+	}
+	id := s.nextRoomID.Add(1)
+	room := newRoom(id, trimmed, maxPlayers)
+
+	s.mu.Lock()
+	s.rooms[id] = room
+	s.mu.Unlock()
+
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d)", id, trimmed, maxPlayers))
+	return room.Info(), nil
+}
+
+// RegisterPlayer validates protocol version, password auth, performs X25519 key derivation
+// if clientPubKey is supplied, joins the requested room (default Lobby 0), and broadcasts join.
 func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Player, protocol.WelcomeData, error) {
 	if hello.ProtocolVersion != 0 && hello.ProtocolVersion != protocol.ProtocolVersion {
 		return nil, protocol.WelcomeData{}, fmt.Errorf("unsupported protocol version: %d", hello.ProtocolVersion)
 	}
-	// MVP: force default Public Lobby 0.
-	roomID := protocol.LobbyRoomID
+
+	if s.cfg.RoomPassword != "" {
+		if !vrmcrypto.VerifyRoomAuth(s.cfg.RoomPassword, hello.ClientPubKey, hello.RoomAuth) {
+			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected player %q: invalid room password", hello.Name))
+			return nil, protocol.WelcomeData{}, ErrInvalidPassword
+		}
+	}
 
 	s.mu.RLock()
-	room, ok := s.rooms[roomID]
-	s.mu.RUnlock()
+	room, ok := s.rooms[hello.RoomID]
 	if !ok {
+		room = s.rooms[protocol.LobbyRoomID]
+	}
+	s.mu.RUnlock()
+	if room == nil {
 		return nil, protocol.WelcomeData{}, ErrRoomNotFound
 	}
 
+	var sessionKey []byte
+	var roomKeyEnc string
+	var serverPub string
+	if hello.ClientPubKey != "" && s.serverPrivKey != nil {
+		derived, err := vrmcrypto.DeriveSessionKey(s.serverPrivKey, hello.ClientPubKey, s.cfg.RoomPassword)
+		if err != nil {
+			return nil, protocol.WelcomeData{}, fmt.Errorf("key exchange failed: %w", err)
+		}
+		wrapped, err := vrmcrypto.SealBox(derived, room.Key)
+		if err != nil {
+			return nil, protocol.WelcomeData{}, fmt.Errorf("seal room key: %w", err)
+		}
+		sessionKey = derived
+		roomKeyEnc = wrapped
+		serverPub = s.serverPubKey
+	}
+
 	pid := s.nextPlayerID.Add(1)
-	player := newPlayer(pid, hello, roomID, sender)
+	player := newPlayer(pid, hello, room.ID, sessionKey, sender)
 
 	existing, err := room.Add(player)
 	if err != nil {
@@ -223,18 +283,104 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	s.mu.Unlock()
 
 	welcome := protocol.WelcomeData{
-		PlayerID: pid,
-		Room:     room.Info(),
-		Players:  existing,
+		PlayerID:     pid,
+		ServerPubKey: serverPub,
+		RoomKeyEnc:   roomKeyEnc,
+		Room:         room.Info(),
+		Players:      existing,
 	}
 
-	// Notify other players in the room.
 	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
 		s.broadcastText(room, joinBytes, pid)
 	}
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: id=%d name=%q type=%s room=%d", pid, player.Name, player.ClientType, roomID))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: id=%d name=%q type=%s room=%d encrypted=%v",
+		pid, player.Name, player.ClientType, room.ID, sessionKey != nil))
 	return player, welcome, nil
+}
+
+// SwitchRoom moves a player from their current room to targetRoomID, reaping empty custom rooms.
+func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSwitchedData, error) {
+	s.mu.RLock()
+	player, ok := s.players[playerID]
+	if !ok {
+		s.mu.RUnlock()
+		return protocol.RoomSwitchedData{}, fmt.Errorf("player not found")
+	}
+	oldRoomID := player.RoomID()
+	oldRoom := s.rooms[oldRoomID]
+	targetRoom, targetExists := s.rooms[targetRoomID]
+	s.mu.RUnlock()
+
+	if !targetExists {
+		return protocol.RoomSwitchedData{}, ErrRoomNotFound
+	}
+	if oldRoomID == targetRoomID {
+		var keyEnc string
+		if sk := player.SessionKey(); len(sk) > 0 {
+			keyEnc, _ = vrmcrypto.SealBox(sk, targetRoom.Key)
+		}
+		// Return current room members excluding self
+		others := make([]protocol.PlayerState, 0)
+		for _, p := range targetRoom.Targets(playerID) {
+			others = append(others, p.State())
+		}
+		return protocol.RoomSwitchedData{
+			Room:       targetRoom.Info(),
+			Players:    others,
+			RoomKeyEnc: keyEnc,
+		}, nil
+	}
+
+	existing, err := targetRoom.Add(player)
+	if err != nil {
+		return protocol.RoomSwitchedData{}, err
+	}
+	player.SetRoomID(targetRoomID)
+
+	if oldRoom != nil {
+		oldRoom.Remove(playerID)
+		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
+			PlayerID: playerID,
+			Reason:   "room_switch",
+		}); err == nil {
+			s.broadcastText(oldRoom, leaveBytes, playerID)
+		}
+		s.reapEmptyRoomIfCustom(oldRoomID)
+	}
+
+	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
+		s.broadcastText(targetRoom, joinBytes, playerID)
+	}
+
+	var keyEnc string
+	if sk := player.SessionKey(); len(sk) > 0 {
+		keyEnc, _ = vrmcrypto.SealBox(sk, targetRoom.Key)
+	}
+
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) switched room %d -> %d",
+		player.ID, player.Name, oldRoomID, targetRoomID))
+
+	return protocol.RoomSwitchedData{
+		Room:       targetRoom.Info(),
+		Players:    existing,
+		RoomKeyEnc: keyEnc,
+	}, nil
+}
+
+func (s *Server) reapEmptyRoomIfCustom(roomID uint32) {
+	if roomID == protocol.LobbyRoomID {
+		return
+	}
+	s.mu.Lock()
+	r, ok := s.rooms[roomID]
+	if ok && r.Count() == 0 {
+		delete(s.rooms, roomID)
+		s.mu.Unlock()
+		s.events.Publish(LevelInfo, "room", fmt.Sprintf("reaped empty room #%d (%s)", roomID, r.Name))
+		return
+	}
+	s.mu.Unlock()
 }
 
 // UnregisterPlayer removes a player from their room and notifies remaining members.
@@ -245,8 +391,10 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		delete(s.players, playerID)
 	}
 	var room *Room
+	var roomID uint32
 	if ok {
-		room = s.rooms[player.RoomID]
+		roomID = player.RoomID()
+		room = s.rooms[roomID]
 	}
 	s.mu.Unlock()
 
@@ -261,6 +409,7 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		}); err == nil {
 			s.broadcastText(room, leaveBytes, playerID)
 		}
+		s.reapEmptyRoomIfCustom(roomID)
 	}
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player left: id=%d name=%q reason=%s", player.ID, player.Name, reason))
 }
@@ -274,7 +423,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 	player, ok := s.players[playerID]
 	var room *Room
 	if ok {
-		room = s.rooms[player.RoomID]
+		room = s.rooms[player.RoomID()]
 	}
 	s.mu.RUnlock()
 	if !ok {
@@ -310,7 +459,6 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			Timestamp: time.Now().UnixMilli(),
 		}
 		if out, err := protocol.MarshalEnvelope(protocol.TypeChat, 0, bcast); err == nil && room != nil {
-			// Broadcast to everyone in the room including sender so timestamps & order match.
 			s.broadcastText(room, out, 0)
 		}
 
@@ -319,7 +467,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		if err := json.Unmarshal(env.Data, &req); err != nil {
 			return
 		}
-		player.SetAvatarHash(req.AvatarHash)
+		player.SetAvatar(req.AvatarHash, req.Encrypted, req.IV)
 		if out, err := protocol.MarshalEnvelope(protocol.TypeAvatarUpdated, 0, protocol.AvatarUpdatedData{
 			PlayerID:   player.ID,
 			AvatarHash: req.AvatarHash,
@@ -328,7 +476,48 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}); err == nil && room != nil {
 			s.broadcastText(room, out, 0)
 		}
-		s.events.Publish(LevelInfo, "avatar", fmt.Sprintf("player %d updated avatar hash=%s", player.ID, req.AvatarHash))
+		s.events.Publish(LevelInfo, "avatar", fmt.Sprintf("player %d updated avatar hash=%s encrypted=%v",
+			player.ID, shortHash(req.AvatarHash), req.Encrypted))
+
+	case protocol.TypeRoomList:
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomList, env.Seq, s.GetRoomsResponse()); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypeRoomCreate:
+		var req protocol.RoomCreateRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_ROOM", "invalid room_create payload")
+			return
+		}
+		info, err := s.CreateRoom(req.Name, req.MaxPlayers)
+		if err != nil {
+			s.sendError(player, "ROOM_CREATE_FAILED", err.Error())
+			return
+		}
+		switched, err := s.SwitchRoom(player.ID, info.RoomID)
+		if err != nil {
+			s.sendError(player, "ROOM_SWITCH_FAILED", err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitched, env.Seq, switched); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypeRoomSwitch:
+		var req protocol.RoomSwitchRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_ROOM", "invalid room_switch payload")
+			return
+		}
+		switched, err := s.SwitchRoom(player.ID, req.RoomID)
+		if err != nil {
+			s.sendError(player, "ROOM_SWITCH_FAILED", err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitched, env.Seq, switched); err == nil {
+			s.sendText(player, out)
+		}
 
 	default:
 		s.events.Publish(LevelWarn, "signal", fmt.Sprintf("unknown message type %q from player %d", env.Type, player.ID))
@@ -350,7 +539,7 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 	player, ok := s.players[playerID]
 	var room *Room
 	if ok {
-		room = s.rooms[player.RoomID]
+		room = s.rooms[player.RoomID()]
 	}
 	s.mu.RUnlock()
 	if !ok || room == nil {
@@ -367,7 +556,6 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 		player.Touch()
 	}
 
-	// Copy frame before mutating PlayerID and handing off to fan-out queues.
 	relay := make([]byte, len(raw))
 	copy(relay, raw)
 	protocol.OverwritePlayerID(relay, playerID)
@@ -456,4 +644,11 @@ func (s *Server) heartbeatLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
 }

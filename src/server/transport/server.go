@@ -19,17 +19,19 @@ import (
 type Server struct {
 	core *core.Server
 
-	mu       sync.Mutex
-	httpSrv  *http.Server
-	listener net.Listener
-	addr     string
+	mu        sync.Mutex
+	httpSrv   *http.Server
+	listener  net.Listener
+	discovery *discoveryResponder
+	addr      string
 }
 
 func NewServer(coreSrv *core.Server) *Server {
 	return &Server{core: coreSrv}
 }
 
-// Start binds ListenAddr and begins serving HTTP API + WebSocket on a single TCP port.
+// Start binds ListenAddr and begins serving HTTP API + WebSocket on a single TCP port
+// (optionally with TLS and same-port UDP LAN discovery).
 func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -46,6 +48,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/rooms", s.handleRooms)
+	mux.HandleFunc("POST /api/v1/rooms", s.handleRoomCreate)
 	mux.HandleFunc("HEAD /api/v1/avatars/{hash}", s.handleAvatarHead)
 	mux.HandleFunc("PUT /api/v1/avatars/{hash}", s.handleAvatarPut)
 	mux.HandleFunc("GET /api/v1/avatars/{hash}", s.handleAvatarGet)
@@ -67,8 +70,21 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
+	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
+	if cfg.EnableLANDiscovery {
+		if disc, err := startDiscoveryResponder(s.core, s.addr, tlsEnabled); err == nil {
+			s.discovery = disc
+		}
+	}
+
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var serveErr error
+		if tlsEnabled {
+			serveErr = srv.ServeTLS(ln, cfg.TLSCertFile, cfg.TLSKeyFile)
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			// Listener closed unexpectedly.
 		}
 	}()
@@ -83,14 +99,19 @@ func (s *Server) Addr() string {
 	return s.addr
 }
 
-// Stop gracefully shuts down HTTP/WS listeners and stops core.Server.
+// Stop gracefully shuts down HTTP/WS listeners, LAN discovery, and core.Server.
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.httpSrv
+	disc := s.discovery
 	s.httpSrv = nil
 	s.listener = nil
+	s.discovery = nil
 	s.mu.Unlock()
 
+	if disc != nil {
+		_ = disc.Close()
+	}
 	var stopErr error
 	if srv != nil {
 		stopErr = srv.Shutdown(ctx)
@@ -107,6 +128,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.core.GetRoomsResponse())
+}
+
+func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RoomCreateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	info, err := s.core.CreateRoom(req.Name, req.MaxPlayers)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, info)
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {

@@ -7,19 +7,22 @@ import (
 	"path/filepath"
 )
 
-const ServerVersion = "0.1.0-phase1"
+const ServerVersion = "0.2.0-phase5"
 
 // Config holds persistent server configuration (saved as config.json).
 type Config struct {
-	ServerName          string `json:"serverName"`
-	ListenAddr          string `json:"listenAddr"`
-	MaxPlayers          int    `json:"maxPlayers"`
-	RoomPassword        string `json:"roomPassword"`
-	AvatarCacheDir      string `json:"avatarCacheDir"`
+	ServerName          string  `json:"serverName"`
+	ListenAddr          string  `json:"listenAddr"`
+	MaxPlayers          int     `json:"maxPlayers"`
+	RoomPassword        string  `json:"roomPassword"`
+	AvatarCacheDir      string  `json:"avatarCacheDir"`
 	MaxAvatarBytes      int64   `json:"maxAvatarBytes"`
 	MaxCacheBytes       int64   `json:"maxCacheBytes"`
 	HeartbeatTimeoutSec int     `json:"heartbeatTimeoutSec"`
 	VoiceMaxDistance    float32 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
+	EnableLANDiscovery  bool    `json:"enableLanDiscovery"`
+	TLSCertFile         string  `json:"tlsCertFile,omitempty"`
+	TLSKeyFile          string  `json:"tlsKeyFile,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -33,6 +36,7 @@ func DefaultConfig() Config {
 		MaxCacheBytes:       2 * 1024 * 1024 * 1024, // 2 GB
 		HeartbeatTimeoutSec: 15,
 		VoiceMaxDistance:    0,
+		EnableLANDiscovery:  true,
 	}
 }
 

@@ -20,18 +20,21 @@ type Player struct {
 	ID         uint32
 	Name       string
 	ClientType protocol.ClientType
-	RoomID     uint32
 	JoinedAt   time.Time
 
-	mu           sync.RWMutex
-	avatarHash   string
-	transform    protocol.Transform
-	lastActiveAt time.Time
+	mu              sync.RWMutex
+	roomID          uint32
+	avatarHash      string
+	avatarEncrypted bool
+	avatarIV        string
+	transform       protocol.Transform
+	lastActiveAt    time.Time
+	sessionKey      []byte
 
 	sender Sender
 }
 
-func newPlayer(id uint32, hello protocol.HelloData, roomID uint32, sender Sender) *Player {
+func newPlayer(id uint32, hello protocol.HelloData, roomID uint32, sessionKey []byte, sender Sender) *Player {
 	now := time.Now()
 	name := hello.Name
 	if name == "" {
@@ -41,13 +44,33 @@ func newPlayer(id uint32, hello protocol.HelloData, roomID uint32, sender Sender
 		ID:           id,
 		Name:         name,
 		ClientType:   hello.ClientType,
-		RoomID:       roomID,
 		JoinedAt:     now,
+		roomID:       roomID,
 		avatarHash:   hello.AvatarHash,
 		transform:    protocol.DefaultTransform(),
 		lastActiveAt: now,
+		sessionKey:   sessionKey,
 		sender:       sender,
 	}
+}
+
+func (p *Player) RoomID() uint32 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.roomID
+}
+
+func (p *Player) SetRoomID(id uint32) {
+	p.mu.Lock()
+	p.roomID = id
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Player) SessionKey() []byte {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.sessionKey
 }
 
 func (p *Player) Touch() {
@@ -69,9 +92,11 @@ func (p *Player) SetTransform(t protocol.Transform) {
 	p.mu.Unlock()
 }
 
-func (p *Player) SetAvatarHash(hash string) {
+func (p *Player) SetAvatar(hash string, encrypted bool, iv string) {
 	p.mu.Lock()
 	p.avatarHash = hash
+	p.avatarEncrypted = encrypted
+	p.avatarIV = iv
 	p.lastActiveAt = time.Now()
 	p.mu.Unlock()
 }
@@ -80,11 +105,13 @@ func (p *Player) State() protocol.PlayerState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return protocol.PlayerState{
-		PlayerID:   p.ID,
-		Name:       p.Name,
-		ClientType: p.ClientType,
-		AvatarHash: p.avatarHash,
-		Transform:  p.transform,
+		PlayerID:        p.ID,
+		Name:            p.Name,
+		ClientType:      p.ClientType,
+		AvatarHash:      p.avatarHash,
+		AvatarEncrypted: p.avatarEncrypted,
+		AvatarIV:        p.avatarIV,
+		Transform:       p.transform,
 	}
 }
 

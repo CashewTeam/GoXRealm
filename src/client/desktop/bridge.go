@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -115,6 +116,9 @@ func newLocalBridge() *localBridge {
 		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
 			b.emitEvent("avatar_updated", ev)
 		},
+		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
+			b.emitEvent("room_switched", ev)
+		},
 		OnChat: func(msg protocol.ChatBroadcastData) {
 			b.emitEvent("chat", msg)
 		},
@@ -149,6 +153,10 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/disconnect", b.handleDisconnect)
 	mux.HandleFunc("POST /bridge/chat", b.handleChat)
 	mux.HandleFunc("GET /bridge/status", b.handleStatus)
+	mux.HandleFunc("GET /bridge/discover", b.handleDiscover)
+	mux.HandleFunc("GET /bridge/rooms", b.handleRooms)
+	mux.HandleFunc("POST /bridge/rooms/create", b.handleRoomCreate)
+	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
 	mux.HandleFunc("GET /bridge/avatar/{hash}", b.handleAvatarGet)
 	mux.HandleFunc("/bridge/ws", b.handleWS)
@@ -229,7 +237,65 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	writeBridgeJSON(w, http.StatusOK, welcome)
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"playerId":  welcome.PlayerID,
+		"room":      welcome.Room,
+		"players":   welcome.Players,
+		"encrypted": b.client.IsEncrypted(),
+	})
+}
+
+func (b *localBridge) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	port := 8080
+	if pStr := r.URL.Query().Get("port"); pStr != "" {
+		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
+			port = p
+		}
+	}
+	servers, err := clientcore.DiscoverLANServers(r.Context(), port, 1000*time.Millisecond)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if servers == nil {
+		servers = []protocol.DiscoveryInfo{}
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"servers": servers})
+}
+
+func (b *localBridge) handleRooms(w http.ResponseWriter, r *http.Request) {
+	rooms, err := b.client.FetchRooms(r.Context())
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
+}
+
+func (b *localBridge) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RoomCreateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.CreateRoom(req.Name, req.MaxPlayers); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleRoomSwitch(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RoomSwitchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.SwitchRoom(req.RoomID); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (b *localBridge) handleDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -291,13 +357,16 @@ func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request)
 
 func (b *localBridge) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 	hash := strings.ToLower(r.PathValue("hash"))
-	filePath, _, err := b.client.GetAvatarFilePath(r.Context(), hash)
+	encrypted := r.URL.Query().Get("encrypted") == "1" || r.URL.Query().Get("encrypted") == "true"
+	iv := r.URL.Query().Get("iv")
+	data, _, err := b.client.GetAvatarBytes(r.Context(), hash, encrypted, iv)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeFile(w, r, filePath)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
