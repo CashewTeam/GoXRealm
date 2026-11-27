@@ -42,10 +42,12 @@ type ServerController struct {
 	gw           *transport.Server
 	runCancel    context.CancelFunc
 	subID        uint64
-	running      bool
-	boundAddr    string
-	lanAddresses []string
-	lastError    string
+	running           bool
+	boundAddr         string
+	lanAddresses      []string
+	cachedAvatarCount int
+	cachedAvatarBytes int64
+	lastError         string
 
 	logs []core.DebugEvent
 
@@ -76,8 +78,64 @@ func NewServerController(configPath string) (*ServerController, error) {
 		logs:         make([]core.DebugEvent, 0, maxLogEntries),
 		tickerStop:   make(chan struct{}),
 	}
+	ctrl.refreshOfflineCacheStats()
 	go ctrl.metricsLoop()
 	return ctrl, nil
+}
+
+func (c *ServerController) refreshOfflineCacheStats() {
+	c.mu.Lock()
+	dir := c.cfg.AvatarCacheDir
+	maxFile := c.cfg.MaxAvatarBytes
+	maxCache := c.cfg.MaxCacheBytes
+	c.mu.Unlock()
+
+	if store, err := core.NewAvatarStore(dir, maxFile, maxCache, nil, nil); err == nil {
+		cnt, bytes := store.Stats()
+		c.mu.Lock()
+		c.cachedAvatarCount = cnt
+		c.cachedAvatarBytes = bytes
+		c.mu.Unlock()
+	}
+}
+
+// PurgeUnusedAvatarCache deletes cached VRM blobs not currently used by any online player.
+func (c *ServerController) PurgeUnusedAvatarCache() (int, int64, error) {
+	c.mu.Lock()
+	coreSrv := c.coreSrv
+	cfg := c.cfg
+	c.mu.Unlock()
+
+	var removed int
+	var freed int64
+	if coreSrv != nil && coreSrv.AvatarStore() != nil {
+		removed, freed = coreSrv.AvatarStore().PurgeUnused()
+		cnt, bytes := coreSrv.AvatarStore().Stats()
+		c.mu.Lock()
+		c.cachedAvatarCount = cnt
+		c.cachedAvatarBytes = bytes
+		c.mu.Unlock()
+	} else {
+		store, err := core.NewAvatarStore(cfg.AvatarCacheDir, cfg.MaxAvatarBytes, cfg.MaxCacheBytes, nil, nil)
+		if err != nil {
+			return 0, 0, err
+		}
+		removed, freed = store.PurgeUnused()
+		cnt, bytes := store.Stats()
+		c.mu.Lock()
+		c.cachedAvatarCount = cnt
+		c.cachedAvatarBytes = bytes
+		c.mu.Unlock()
+	}
+
+	c.appendLog(core.DebugEvent{
+		Timestamp: time.Now(),
+		Level:     core.LevelInfo,
+		Category:  "avatar",
+		Message:   fmt.Sprintf("manual cache purge removed %d unused models (freed %.2f MB)", removed, float64(freed)/(1024*1024)),
+	})
+	c.notify()
+	return removed, freed, nil
 }
 
 func (c *ServerController) SetOnChange(fn func()) {
@@ -199,6 +257,7 @@ func (c *ServerController) Stop() error {
 	if coreSrv != nil {
 		coreSrv.UnsubscribeEvents(subID)
 	}
+	c.refreshOfflineCacheStats()
 
 	c.appendLog(core.DebugEvent{
 		Timestamp: time.Now(),
@@ -296,6 +355,11 @@ func (c *ServerController) Snapshot() DashboardSnapshot {
 		if store := coreSrv.AvatarStore(); store != nil {
 			snap.AvatarCount, snap.AvatarBytes = store.Stats()
 		}
+	} else {
+		c.mu.Lock()
+		snap.AvatarCount = c.cachedAvatarCount
+		snap.AvatarBytes = c.cachedAvatarBytes
+		c.mu.Unlock()
 	}
 	return snap
 }

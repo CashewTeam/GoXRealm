@@ -79,3 +79,42 @@ func TestECDHKeyExchangeAndBoxEncryption(t *testing.T) {
 		t.Fatalf("decrypt voice failed: err=%v", err)
 	}
 }
+
+func TestConvergentAvatarEncryptionDeterministicAcrossRoomKeys(t *testing.T) {
+	roomKeyA, _ := GenerateRandomKey()
+	roomKeyB, _ := GenerateRandomKey()
+	vrmPlain := bytes.Repeat([]byte("VRM-MODEL-PAYLOAD-"), 512)
+
+	ctA, plainHashA, metaA, err := EncryptAvatarConvergent(vrmPlain, roomKeyA)
+	if err != nil {
+		t.Fatalf("encrypt A: %v", err)
+	}
+	ctB, plainHashB, metaB, err := EncryptAvatarConvergent(vrmPlain, roomKeyB)
+	if err != nil {
+		t.Fatalf("encrypt B: %v", err)
+	}
+	if !bytes.Equal(ctA, ctB) {
+		t.Fatal("expected identical convergent ciphertext across distinct room keys")
+	}
+	if plainHashA != plainHashB {
+		t.Fatalf("plain hash mismatch: %s vs %s", plainHashA, plainHashB)
+	}
+	if bytes.Equal(ctA, vrmPlain) {
+		t.Fatal("ciphertext must not equal plaintext")
+	}
+
+	// Unseal with wrong room key must fail
+	if _, _, _, err := UnsealConvergentAvatarPlainHash(roomKeyB, metaA); err == nil {
+		t.Fatal("expected unseal with wrong room key to fail")
+	}
+
+	// Unseal with matching room key and decrypt
+	plainSum, gotHash, ok, err := UnsealConvergentAvatarPlainHash(roomKeyB, metaB)
+	if err != nil || !ok || gotHash != plainHashB {
+		t.Fatalf("unseal B failed: ok=%v hash=%s err=%v", ok, gotHash, err)
+	}
+	decrypted, err := DecryptAvatarConvergent(plainSum, ctA)
+	if err != nil || !bytes.Equal(decrypted, vrmPlain) {
+		t.Fatalf("decrypt convergent failed: err=%v", err)
+	}
+}

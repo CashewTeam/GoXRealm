@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -333,5 +334,119 @@ func TestClientConfigPersistence(t *testing.T) {
 	// Deleting last profile auto-creates a fresh usable default profile
 	if !reloaded.DeleteProfile(p1.UUID) || len(reloaded.Profiles) != 1 || reloaded.Profiles[0].UUID == p1.UUID {
 		t.Fatalf("delete last profile should create fresh default: %+v", reloaded.Profiles)
+	}
+}
+
+func TestConvergentAvatarDedupAcrossServerRestartAndZeroClientDup(t *testing.T) {
+	srvCacheDir := t.TempDir()
+	cli1CacheDir := t.TempDir()
+	cli2CacheDir := t.TempDir()
+	vrmBytes := bytes.Repeat([]byte("GLB-VRM-DEDUP-TEST-DATA-"), 2048)
+
+	startServer := func() (*servercore.Server, *transport.Server, context.CancelFunc) {
+		cfg := servercore.DefaultConfig()
+		cfg.ListenAddr = "127.0.0.1:0"
+		cfg.AvatarCacheDir = srvCacheDir
+		cfg.EnableLANDiscovery = false
+		srv := servercore.NewServer(cfg)
+		gw := transport.NewServer(srv)
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := gw.Start(ctx); err != nil {
+			cancel()
+			t.Fatalf("start server: %v", err)
+		}
+		return srv, gw, cancel
+	}
+
+	// Run 1: Upload VRM on first server instance
+	srv1, gw1, cancel1 := startServer()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c1 := clientcore.NewClient(clientcore.Callbacks{})
+	_ = c1.SetAvatarCacheDir(cli1CacheDir)
+	if _, err := c1.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw1.Addr(),
+		Name:       "Alice",
+		ClientType: protocol.ClientTypeDesktop,
+	}); err != nil {
+		t.Fatalf("c1 connect run1: %v", err)
+	}
+	hash1, uploaded1, err := c1.UploadAndAnnounceAvatar(ctx, vrmBytes, "TestModel.vrm")
+	if err != nil || !uploaded1 {
+		t.Fatalf("first upload expected uploaded=true, got uploaded=%v err=%v", uploaded1, err)
+	}
+	// Re-upload same model in same session -> MUST hit HEAD cache (uploaded=false) with same hash!
+	hash1b, uploaded1b, err := c1.UploadAndAnnounceAvatar(ctx, vrmBytes, "TestModel.vrm")
+	if err != nil || uploaded1b || hash1b != hash1 {
+		t.Fatalf("same-session reupload should dedup: hash=%s/%s uploaded=%v err=%v", hash1, hash1b, uploaded1b, err)
+	}
+	c1.Disconnect()
+	_ = gw1.Stop(ctx)
+	cancel1()
+
+	if cnt, _ := srv1.AvatarStore().Stats(); cnt != 1 {
+		t.Fatalf("expected exactly 1 cached file on server after run1, got %d", cnt)
+	}
+
+	// Run 2: Brand-new server instance (fresh ephemeral roomKey) reusing the SAME srvCacheDir!
+	srv2, gw2, cancel2 := startServer()
+	defer func() {
+		_ = gw2.Stop(context.Background())
+		cancel2()
+	}()
+
+	c1b := clientcore.NewClient(clientcore.Callbacks{})
+	_ = c1b.SetAvatarCacheDir(cli1CacheDir)
+	defer c1b.Disconnect()
+	if _, err := c1b.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw2.Addr(),
+		Name:       "Alice",
+		ClientType: protocol.ClientTypeDesktop,
+	}); err != nil {
+		t.Fatalf("c1b connect run2: %v", err)
+	}
+	hash2, uploaded2, err := c1b.UploadAndAnnounceAvatar(ctx, vrmBytes, "TestModel.vrm")
+	if err != nil || uploaded2 || hash2 != hash1 {
+		t.Fatalf("post-restart upload MUST hit existing server cache: hash1=%s hash2=%s uploaded=%v err=%v", hash1, hash2, uploaded2, err)
+	}
+
+	// Verify server STILL has exactly 1 file (no duplicate ciphertexts!)
+	if cnt, _ := srv2.AvatarStore().Stats(); cnt != 1 {
+		t.Fatalf("expected exactly 1 cached file on server after restart, got %d", cnt)
+	}
+
+	// Verify Bob joins and downloads + decrypts cleanly, storing ONLY 1 plaintext file in cli2CacheDir
+	c2 := clientcore.NewClient(clientcore.Callbacks{})
+	_ = c2.SetAvatarCacheDir(cli2CacheDir)
+	defer c2.Disconnect()
+	welcome2, err := c2.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw2.Addr(),
+		Name:       "Bob",
+		ClientType: protocol.ClientTypeDesktop,
+	})
+	if err != nil || len(welcome2.Players) != 1 {
+		t.Fatalf("c2 connect failed: players=%d err=%v", len(welcome2.Players), err)
+	}
+	aliceState := welcome2.Players[0]
+	gotBytes, hit1, err := c2.GetAvatarBytes(ctx, aliceState.AvatarHash, aliceState.AvatarEncrypted, aliceState.AvatarIV)
+	if err != nil || hit1 || !bytes.Equal(gotBytes, vrmBytes) {
+		t.Fatalf("c2 download/decrypt failed: hit=%v match=%v err=%v", hit1, bytes.Equal(gotBytes, vrmBytes), err)
+	}
+	// Second fetch by Bob must be an instant local plaintext cache hit (hit=true)
+	gotBytes2, hit2, err := c2.GetAvatarBytes(ctx, aliceState.AvatarHash, aliceState.AvatarEncrypted, aliceState.AvatarIV)
+	if err != nil || !hit2 || !bytes.Equal(gotBytes2, vrmBytes) {
+		t.Fatalf("c2 second fetch should hit local plaintext cache: hit=%v match=%v err=%v", hit2, bytes.Equal(gotBytes2, vrmBytes), err)
+	}
+
+	// Verify both client cache dirs contain ONLY 1 file each (plaintext only, zero ciphertext duplicates)
+	for label, dir := range map[string]string{"cli1": cli1CacheDir, "cli2": cli2CacheDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", label, err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected exactly 1 file in %s cache dir, got %d", label, len(entries))
+		}
 	}
 }

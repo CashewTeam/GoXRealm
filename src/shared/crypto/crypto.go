@@ -9,15 +9,18 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
+	"strings"
 
 	"vrmlanserver/src/shared/protocol"
 )
 
 const (
-	KeySize   = 32 // AES-256
-	NonceSize = 12 // GCM standard 96-bit nonce
+	KeySize                  = 32 // AES-256
+	NonceSize                = 12 // GCM standard 96-bit nonce
+	ConvergentAvatarIVPrefix = "v2:"
 )
 
 var (
@@ -172,4 +175,69 @@ func BinaryFrameNonce(hdr protocol.BinaryHeader) [NonceSize]byte {
 	binary.BigEndian.PutUint32(nonce[4:8], hdr.PlayerID)
 	binary.BigEndian.PutUint32(nonce[8:12], hdr.SeqNum)
 	return nonce
+}
+
+// DeriveConvergentAvatarKeyAndNonce deterministically derives an AES-256 key and 12-byte GCM nonce
+// from the plaintext VRM's SHA-256 digest. Identical VRM files always encrypt to the exact same
+// ciphertext blob so server-side deduplication works across reconnects, rooms, and server restarts.
+func DeriveConvergentAvatarKeyAndNonce(plainSHA256 [32]byte) (key []byte, nonce []byte) {
+	kInput := make([]byte, 0, len("vrmlan-avatar-key-v1:")+32)
+	kInput = append(kInput, "vrmlan-avatar-key-v1:"...)
+	kInput = append(kInput, plainSHA256[:]...)
+	keySum := sha256.Sum256(kInput)
+
+	nInput := make([]byte, 0, len("vrmlan-avatar-iv-v1:")+32)
+	nInput = append(nInput, "vrmlan-avatar-iv-v1:"...)
+	nInput = append(nInput, plainSHA256[:]...)
+	nonceSum := sha256.Sum256(nInput)
+
+	key = append([]byte(nil), keySum[:]...)
+	nonce = append([]byte(nil), nonceSum[:NonceSize]...)
+	return key, nonce
+}
+
+// EncryptAvatarConvergent encrypts plainData using deterministic convergent encryption and wraps
+// the 32-byte plaintext SHA-256 digest with roomKey ("v2:<SealBox>").
+func EncryptAvatarConvergent(plainData, roomKey []byte) (ciphertext []byte, plainHashHex string, sealedMeta string, err error) {
+	plainSum := sha256.Sum256(plainData)
+	blobKey, blobNonce := DeriveConvergentAvatarKeyAndNonce(plainSum)
+	ciphertext, err = EncryptWithNonce(blobKey, blobNonce, plainData)
+	if err != nil {
+		return nil, "", "", err
+	}
+	box, err := SealBox(roomKey, plainSum[:])
+	if err != nil {
+		return nil, "", "", err
+	}
+	return ciphertext, hex.EncodeToString(plainSum[:]), ConvergentAvatarIVPrefix + box, nil
+}
+
+// UnsealConvergentAvatarPlainHash unwraps a "v2:<SealBox>" avatar metadata string using roomKey.
+// Returns ok=false (with nil error) if ivMeta is not a convergent v2 payload (legacy format).
+func UnsealConvergentAvatarPlainHash(roomKey []byte, ivMeta string) (plainSum [32]byte, plainHashHex string, ok bool, err error) {
+	if !strings.HasPrefix(ivMeta, ConvergentAvatarIVPrefix) {
+		return plainSum, "", false, nil
+	}
+	raw, err := OpenBox(roomKey, strings.TrimPrefix(ivMeta, ConvergentAvatarIVPrefix))
+	if err != nil {
+		return plainSum, "", true, err
+	}
+	if len(raw) != 32 {
+		return plainSum, "", true, errors.New("invalid unsealed avatar plain hash length")
+	}
+	copy(plainSum[:], raw)
+	return plainSum, hex.EncodeToString(plainSum[:]), true, nil
+}
+
+// DecryptAvatarConvergent decrypts a convergent-encrypted VRM blob using its unsealed plaintext SHA-256.
+func DecryptAvatarConvergent(plainSum [32]byte, ciphertext []byte) ([]byte, error) {
+	blobKey, blobNonce := DeriveConvergentAvatarKeyAndNonce(plainSum)
+	plain, err := DecryptWithNonce(blobKey, blobNonce, ciphertext)
+	if err != nil {
+		return nil, err
+	}
+	if sha256.Sum256(plain) != plainSum {
+		return nil, errors.New("decrypted avatar sha256 mismatch")
+	}
+	return plain, nil
 }

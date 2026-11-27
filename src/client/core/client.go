@@ -389,8 +389,9 @@ func (c *Client) SwitchRoom(roomID uint32) error {
 	return c.sendText(raw)
 }
 
-// UploadAndAnnounceAvatar encrypts the VRM with the room AES-256-GCM key (when active),
-// uploads the opaque ciphertext to the server cache (HEAD->PUT), and broadcasts avatar_update.
+// UploadAndAnnounceAvatar encrypts the VRM using deterministic convergent encryption (when room
+// encryption is active), uploads the opaque ciphertext to the server cache (HEAD->PUT) without
+// storing redundant ciphertext on the client, and broadcasts avatar_update.
 func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileName string) (hash string, uploaded bool, err error) {
 	c.mu.RLock()
 	cache := c.avatarCache
@@ -405,28 +406,31 @@ func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileN
 		return "", false, errors.New("avatar cache not initialized")
 	}
 
-	payload := data
-	encrypted := false
-	ivB64 := ""
+	// Keep one deduplicated plaintext copy locally indexed by plain SHA-256.
+	if _, _, err := cache.SaveLocal(data); err != nil {
+		return "", false, err
+	}
+
 	if len(roomKey) == vrmcrypto.KeySize {
-		nonce, nErr := vrmcrypto.GenerateNonce()
-		if nErr != nil {
-			return "", false, nErr
-		}
-		ct, eErr := vrmcrypto.EncryptWithNonce(roomKey, nonce, data)
+		ct, _, sealedMeta, eErr := vrmcrypto.EncryptAvatarConvergent(data, roomKey)
 		if eErr != nil {
 			return "", false, eErr
 		}
-		payload = ct
-		encrypted = true
-		ivB64 = base64.StdEncoding.EncodeToString(nonce)
+		hash, uploaded, err = cache.EnsureUploadedRemoteOnly(ctx, httpBase, ct)
+		if err != nil {
+			return "", false, err
+		}
+		if err := c.sendAvatarUpdate(hash, fileName, int64(len(ct)), true, sealedMeta); err != nil {
+			return "", uploaded, err
+		}
+		return hash, uploaded, nil
 	}
 
-	hash, uploaded, err = cache.EnsureUploaded(ctx, httpBase, payload)
+	hash, uploaded, err = cache.EnsureUploaded(ctx, httpBase, data)
 	if err != nil {
 		return "", false, err
 	}
-	if err := c.sendAvatarUpdate(hash, fileName, int64(len(payload)), encrypted, ivB64); err != nil {
+	if err := c.sendAvatarUpdate(hash, fileName, int64(len(data)), false, ""); err != nil {
 		return "", uploaded, err
 	}
 	return hash, uploaded, nil
@@ -451,17 +455,9 @@ func (c *Client) GetAvatarFilePath(ctx context.Context, hash string) (path strin
 }
 
 // GetAvatarBytes downloads/reads the cached VRM by hash and automatically decrypts it
-// if encrypted==true (looking up IV from arguments or tracked remote player state).
+// if encrypted==true. For convergent v2 avatars, it unseals plainHash first and hits the
+// local plaintext cache directly with zero HTTP download whenever possible.
 func (c *Client) GetAvatarBytes(ctx context.Context, hash string, encrypted bool, ivB64 string) ([]byte, bool, error) {
-	path, cacheHit, err := c.GetAvatarFilePath(ctx, hash)
-	if err != nil {
-		return nil, false, err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, cacheHit, err
-	}
-
 	// If caller did not pass encrypted/iv explicitly, look up metadata from room players.
 	if !encrypted && ivB64 == "" {
 		c.mu.RLock()
@@ -473,6 +469,52 @@ func (c *Client) GetAvatarBytes(ctx context.Context, hash string, encrypted bool
 			}
 		}
 		c.mu.RUnlock()
+	}
+
+	if encrypted && strings.HasPrefix(ivB64, vrmcrypto.ConvergentAvatarIVPrefix) {
+		c.mu.RLock()
+		cache := c.avatarCache
+		httpBase := c.serverBase
+		roomKey := append([]byte(nil), c.roomKey...)
+		c.mu.RUnlock()
+		if cache == nil {
+			return nil, false, errors.New("avatar cache not initialized")
+		}
+		if len(roomKey) != vrmcrypto.KeySize {
+			return nil, false, errors.New("room key unavailable to decrypt avatar")
+		}
+		plainSum, plainHash, _, err := vrmcrypto.UnsealConvergentAvatarPlainHash(roomKey, ivB64)
+		if err != nil {
+			return nil, false, fmt.Errorf("unseal avatar key failed: %w", err)
+		}
+		// Instant local plaintext cache hit (no HTTP download needed!)
+		if cache.HasLocal(plainHash) {
+			if plain, rErr := os.ReadFile(cache.Path(plainHash)); rErr == nil {
+				return plain, true, nil
+			}
+		}
+		if httpBase == "" {
+			return nil, false, errors.New("not connected")
+		}
+		ct, err := cache.FetchBytes(ctx, httpBase, hash)
+		if err != nil {
+			return nil, false, err
+		}
+		plain, err := vrmcrypto.DecryptAvatarConvergent(plainSum, ct)
+		if err != nil {
+			return nil, false, fmt.Errorf("decrypt convergent avatar failed: %w", err)
+		}
+		_, _, _ = cache.SaveLocal(plain)
+		return plain, false, nil
+	}
+
+	path, cacheHit, err := c.GetAvatarFilePath(ctx, hash)
+	if err != nil {
+		return nil, false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, cacheHit, err
 	}
 
 	if !encrypted {

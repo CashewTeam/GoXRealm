@@ -27,15 +27,16 @@ type avatarEntry struct {
 	lastAccess time.Time
 }
 
-// AvatarStore caches VRM binary blobs on disk indexed by SHA-256 with LRU eviction.
+// AvatarStore caches VRM binary blobs on disk indexed by SHA-256 with LRU & TTL eviction.
 type AvatarStore struct {
-	dir        string
-	maxFile    int64
-	maxCache   int64
-	inUseFn    func() map[string]struct{}
-	onEventFn  func(level EventLevel, msg string)
+	dir       string
+	maxFile   int64
+	maxCache  int64
+	inUseFn   func() map[string]struct{}
+	onEventFn func(level EventLevel, msg string)
 
 	mu         sync.Mutex
+	ttl        time.Duration
 	entries    map[string]*avatarEntry
 	totalBytes int64
 }
@@ -109,6 +110,12 @@ func (a *AvatarStore) filePath(hash string) string {
 	return filepath.Join(a.dir, hash+".vrm")
 }
 
+func (a *AvatarStore) SetTTL(ttl time.Duration) {
+	a.mu.Lock()
+	a.ttl = ttl
+	a.mu.Unlock()
+}
+
 func (a *AvatarStore) Has(hash string) (int64, bool) {
 	if !IsValidSHA256(hash) {
 		return 0, false
@@ -119,12 +126,17 @@ func (a *AvatarStore) Has(hash string) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if _, err := os.Stat(a.filePath(hash)); err != nil {
+	path := a.filePath(hash)
+	if _, err := os.Stat(path); err != nil {
 		a.totalBytes -= entry.size
 		delete(a.entries, hash)
 		return 0, false
 	}
-	entry.lastAccess = time.Now()
+	now := time.Now()
+	if now.Sub(entry.lastAccess) > time.Minute {
+		_ = os.Chtimes(path, now, now)
+	}
+	entry.lastAccess = now
 	return entry.size, true
 }
 
@@ -135,15 +147,24 @@ func (a *AvatarStore) Open(hash string) (*os.File, int64, time.Time, error) {
 	}
 	a.mu.Lock()
 	entry, ok := a.entries[hash]
+	var touchDisk bool
+	now := time.Now()
 	if ok {
-		entry.lastAccess = time.Now()
+		if now.Sub(entry.lastAccess) > time.Minute {
+			touchDisk = true
+		}
+		entry.lastAccess = now
 	}
 	a.mu.Unlock()
 
 	if !ok {
 		return nil, 0, time.Time{}, ErrAvatarNotFound
 	}
-	f, err := os.Open(a.filePath(hash))
+	path := a.filePath(hash)
+	if touchDisk {
+		_ = os.Chtimes(path, now, now)
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			a.mu.Lock()
@@ -249,6 +270,70 @@ func (a *AvatarStore) Stats() (count int, totalBytes int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.entries), a.totalBytes
+}
+
+// PruneExpired removes cached avatar files not accessed within ttl that are not currently in use.
+func (a *AvatarStore) PruneExpired() (removed int, freedBytes int64) {
+	a.mu.Lock()
+	ttl := a.ttl
+	if ttl <= 0 {
+		a.mu.Unlock()
+		return 0, 0
+	}
+	var inUse map[string]struct{}
+	if a.inUseFn != nil {
+		inUse = a.inUseFn()
+	}
+	now := time.Now()
+	for hash, e := range a.entries {
+		if _, used := inUse[hash]; used {
+			continue
+		}
+		if now.Sub(e.lastAccess) > ttl {
+			_ = os.Remove(a.filePath(hash))
+			delete(a.entries, hash)
+			a.totalBytes -= e.size
+			removed++
+			freedBytes += e.size
+		}
+	}
+	if a.totalBytes < 0 {
+		a.totalBytes = 0
+	}
+	a.mu.Unlock()
+
+	if removed > 0 && a.onEventFn != nil {
+		a.onEventFn(LevelInfo, fmt.Sprintf("pruned %d expired cached avatars (freed %.2f MB)", removed, float64(freedBytes)/(1024*1024)))
+	}
+	return removed, freedBytes
+}
+
+// PurgeUnused deletes all cached avatar files not currently worn by any online player.
+func (a *AvatarStore) PurgeUnused() (removed int, freedBytes int64) {
+	a.mu.Lock()
+	var inUse map[string]struct{}
+	if a.inUseFn != nil {
+		inUse = a.inUseFn()
+	}
+	for hash, e := range a.entries {
+		if _, used := inUse[hash]; used {
+			continue
+		}
+		_ = os.Remove(a.filePath(hash))
+		delete(a.entries, hash)
+		a.totalBytes -= e.size
+		removed++
+		freedBytes += e.size
+	}
+	if a.totalBytes < 0 {
+		a.totalBytes = 0
+	}
+	a.mu.Unlock()
+
+	if removed > 0 && a.onEventFn != nil {
+		a.onEventFn(LevelInfo, fmt.Sprintf("purged %d unused cached avatars (freed %.2f MB)", removed, float64(freedBytes)/(1024*1024)))
+	}
+	return removed, freedBytes
 }
 
 func (a *AvatarStore) evictLocked(protectHash string) []string {

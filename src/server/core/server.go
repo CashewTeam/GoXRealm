@@ -68,6 +68,10 @@ func NewServer(cfg Config) *Server {
 		},
 	)
 	if err == nil {
+		if cfg.AvatarCacheTTLDays > 0 {
+			store.SetTTL(time.Duration(cfg.AvatarCacheTTLDays) * 24 * time.Hour)
+			store.PruneExpired()
+		}
 		s.avatarStore = store
 	} else {
 		s.events.Publish(LevelError, "avatar", fmt.Sprintf("init avatar store failed: %v", err))
@@ -649,12 +653,18 @@ func (s *Server) broadcastText(room *Room, data []byte, excludeID uint32) {
 func (s *Server) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
+	pruneTicker := time.NewTicker(10 * time.Minute)
+	defer pruneTicker.Stop()
 	timeout := time.Duration(s.cfg.HeartbeatTimeoutSec) * time.Second
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-pruneTicker.C:
+			if s.avatarStore != nil {
+				s.avatarStore.PruneExpired()
+			}
 		case <-ticker.C:
 			now := time.Now()
 			var stale []*Player

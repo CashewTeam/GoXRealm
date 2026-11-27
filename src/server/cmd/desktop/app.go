@@ -46,6 +46,7 @@ type ServerApp struct {
 	cfgAvatarCacheDir  string
 	cfgMaxAvatarMB     string
 	cfgMaxCacheMB      string
+	cfgAvatarTTLDays   string
 	cfgVoiceMaxDist    string
 	cfgHeartbeatSec    string
 	cfgEnableDiscovery bool
@@ -93,6 +94,7 @@ func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	a.cfgAvatarCacheDir = cfg.AvatarCacheDir
 	a.cfgMaxAvatarMB = strconv.FormatInt(cfg.MaxAvatarBytes/(1024*1024), 10)
 	a.cfgMaxCacheMB = strconv.FormatInt(cfg.MaxCacheBytes/(1024*1024), 10)
+	a.cfgAvatarTTLDays = strconv.Itoa(cfg.AvatarCacheTTLDays)
 	a.cfgVoiceMaxDist = strconv.FormatFloat(float64(cfg.VoiceMaxDistance), 'f', -1, 32)
 	a.cfgHeartbeatSec = strconv.Itoa(cfg.HeartbeatTimeoutSec)
 	a.cfgEnableDiscovery = cfg.EnableLANDiscovery
@@ -112,6 +114,10 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 	maxCacheMB, err := strconv.ParseInt(strings.TrimSpace(a.cfgMaxCacheMB), 10, 64)
 	if err != nil || maxCacheMB < maxAvatarMB {
 		return core.Config{}, fmt.Errorf("总缓存上限 (MB) 不能小于单模型上限")
+	}
+	ttlDays, err := strconv.Atoi(strings.TrimSpace(a.cfgAvatarTTLDays))
+	if err != nil || ttlDays < 0 || ttlDays > 3650 {
+		return core.Config{}, fmt.Errorf("缓存过期天数必须为 0~3650 的整数（0 表示不过期）")
 	}
 	voiceDist, err := strconv.ParseFloat(strings.TrimSpace(a.cfgVoiceMaxDist), 32)
 	if err != nil || voiceDist < 0 {
@@ -148,6 +154,7 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		AvatarCacheDir:      strings.TrimSpace(a.cfgAvatarCacheDir),
 		MaxAvatarBytes:      maxAvatarMB * 1024 * 1024,
 		MaxCacheBytes:       maxCacheMB * 1024 * 1024,
+		AvatarCacheTTLDays:  ttlDays,
 		HeartbeatTimeoutSec: hbSec,
 		VoiceMaxDistance:    float32(voiceDist),
 		EnableLANDiscovery:  a.cfgEnableDiscovery,
@@ -387,6 +394,9 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Field(c, "VRM 总缓存上限 (MB，超限自动 LRU 淘汰)", func() {
 						ui.TextInput(c, &a.cfgMaxCacheMB).FillWidth().Placeholder("2048")
 					})
+					ui.Field(c, "缓存自动过期天数 (天，0 = 不过期)", func() {
+						ui.TextInput(c, &a.cfgAvatarTTLDays).FillWidth().Placeholder("7")
+					})
 					ui.Field(c, "语音最大传播距离 (米，0 = 房间内不限制)", func() {
 						ui.TextInput(c, &a.cfgVoiceMaxDist).FillWidth().Placeholder("0")
 					})
@@ -423,6 +433,19 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 						go func(next core.Config) {
 							_ = a.ctrl.Restart(&next)
 						}(cfg)
+					}
+				}
+				if ui.Button(c, "清理闲置缓存").Clicked() {
+					removed, freed, err := a.ctrl.PurgeUnusedAvatarCache()
+					if err != nil {
+						a.configFeedback = "清理失败：" + err.Error()
+						a.configFeedbackErr = true
+					} else if removed == 0 {
+						a.configFeedback = "当前没有可清理的闲置缓存"
+						a.configFeedbackErr = false
+					} else {
+						a.configFeedback = fmt.Sprintf("已清理 %d 个闲置缓存，释放 %.2f MB", removed, float64(freed)/(1024*1024))
+						a.configFeedbackErr = false
 					}
 				}
 

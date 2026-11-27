@@ -104,13 +104,23 @@ func (a *AvatarCache) SaveLocal(data []byte) (string, string, error) {
 	return hash, target, nil
 }
 
-// EnsureUploaded checks the server via HEAD and only PUTs the VRM bytes on a cache miss.
+// EnsureUploaded saves data locally, checks the server via HEAD, and only PUTs on a cache miss.
 func (a *AvatarCache) EnsureUploaded(ctx context.Context, serverHTTPBase string, data []byte) (hash string, uploaded bool, err error) {
 	hash, _, err = a.SaveLocal(data)
 	if err != nil {
 		return "", false, err
 	}
+	return a.ensureUploadedHash(ctx, serverHTTPBase, hash, data)
+}
 
+// EnsureUploadedRemoteOnly checks the server via HEAD and PUTs on a cache miss WITHOUT writing
+// the blob to local disk (used for encrypted blobs when plaintext is already cached locally).
+func (a *AvatarCache) EnsureUploadedRemoteOnly(ctx context.Context, serverHTTPBase string, data []byte) (hash string, uploaded bool, err error) {
+	hash = ComputeSHA256(data)
+	return a.ensureUploadedHash(ctx, serverHTTPBase, hash, data)
+}
+
+func (a *AvatarCache) ensureUploadedHash(ctx context.Context, serverHTTPBase, hash string, data []byte) (string, bool, error) {
 	url := fmt.Sprintf("%s/api/v1/avatars/%s", strings.TrimRight(serverHTTPBase, "/"), hash)
 
 	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
@@ -144,6 +154,40 @@ func (a *AvatarCache) EnsureUploaded(ctx context.Context, serverHTTPBase string,
 		return "", false, fmt.Errorf("PUT avatar failed (%d): %s", putResp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	return hash, putResp.StatusCode == http.StatusCreated, nil
+}
+
+// FetchBytes downloads a verified avatar blob into memory without saving ciphertext to disk.
+func (a *AvatarCache) FetchBytes(ctx context.Context, serverHTTPBase, hash string) ([]byte, error) {
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	if !IsValidSHA256(hash) {
+		return nil, ErrInvalidHash
+	}
+	url := fmt.Sprintf("%s/api/v1/avatars/%s", strings.TrimRight(serverHTTPBase, "/"), hash)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GET avatar: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET avatar %s returned %d", hash[:12], resp.StatusCode)
+	}
+	const maxDownloadBytes = 128 * 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDownloadBytes {
+		return nil, errors.New("downloaded avatar exceeds safety limit")
+	}
+	if ComputeSHA256(data) != hash {
+		return nil, ErrDownloadHashFailed
+	}
+	return data, nil
 }
 
 // EnsureDownloaded returns the local cached file path for hash, downloading from server on cache miss.

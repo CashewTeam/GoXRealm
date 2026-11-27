@@ -22,6 +22,7 @@ type Config struct {
 	AvatarCacheDir      string  `json:"avatarCacheDir"`
 	MaxAvatarBytes      int64   `json:"maxAvatarBytes"`
 	MaxCacheBytes       int64   `json:"maxCacheBytes"`
+	AvatarCacheTTLDays  int     `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
 	HeartbeatTimeoutSec int     `json:"heartbeatTimeoutSec"`
 	VoiceMaxDistance    float32 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
 	EnableLANDiscovery  bool    `json:"enableLanDiscovery"`
@@ -38,6 +39,7 @@ func DefaultConfig() Config {
 		AvatarCacheDir:      "./cache/avatars",
 		MaxAvatarBytes:      100 * 1024 * 1024,      // 100 MB
 		MaxCacheBytes:       2 * 1024 * 1024 * 1024, // 2 GB
+		AvatarCacheTTLDays:  7,
 		HeartbeatTimeoutSec: 15,
 		VoiceMaxDistance:    0,
 		EnableLANDiscovery:  true,
@@ -63,6 +65,9 @@ func (c *Config) Normalize() {
 	}
 	if c.MaxCacheBytes <= 0 {
 		c.MaxCacheBytes = def.MaxCacheBytes
+	}
+	if c.AvatarCacheTTLDays < 0 {
+		c.AvatarCacheTTLDays = 0
 	}
 	if c.HeartbeatTimeoutSec <= 0 {
 		c.HeartbeatTimeoutSec = def.HeartbeatTimeoutSec
