@@ -20,9 +20,13 @@ import (
 )
 
 // localBridge runs on 127.0.0.1:<ephemeralPort> so the Three.js WebView talks
-// directly to the shared Go client/core for both signaling and high-frequency binary frames.
+// directly to the shared Go client/core for profiles, signaling, VRM cache, and realtime binary frames.
 type localBridge struct {
-	client *clientcore.Client
+	client     *clientcore.Client
+	configPath string
+
+	cfgMu      sync.Mutex
+	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -102,9 +106,20 @@ func (b *bridgeWS) writeLoop(ctx context.Context) {
 	}
 }
 
-func newLocalBridge() *localBridge {
+func newLocalBridge(configPath string) *localBridge {
+	if configPath == "" {
+		configPath = "client_config.json"
+	}
+	store, err := clientcore.LoadOrCreateProfileStore(configPath)
+	if err != nil {
+		store = clientcore.ClientProfileStore{}
+		store.Normalize()
+	}
+
 	b := &localBridge{
-		wsConns: make(map[*bridgeWS]struct{}),
+		configPath: configPath,
+		activeUUID: store.ActiveUUID,
+		wsConns:    make(map[*bridgeWS]struct{}),
 	}
 	b.client = clientcore.NewClient(clientcore.Callbacks{
 		OnPlayerJoin: func(p protocol.PlayerState) {
@@ -149,6 +164,14 @@ func (b *localBridge) Start() (string, error) {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /bridge/profiles", b.handleProfilesGet)
+	mux.HandleFunc("POST /bridge/profiles/select", b.handleProfileSelect)
+	mux.HandleFunc("POST /bridge/profiles/create", b.handleProfileCreate)
+	mux.HandleFunc("PUT /bridge/profiles/{uuid}", b.handleProfileUpdate)
+	mux.HandleFunc("DELETE /bridge/profiles/{uuid}", b.handleProfileDelete)
+	mux.HandleFunc("POST /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarSave)
+	mux.HandleFunc("DELETE /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarClear)
+
 	mux.HandleFunc("POST /bridge/connect", b.handleConnect)
 	mux.HandleFunc("POST /bridge/disconnect", b.handleDisconnect)
 	mux.HandleFunc("POST /bridge/chat", b.handleChat)
@@ -158,6 +181,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/rooms/create", b.handleRoomCreate)
 	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
+	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
+	mux.HandleFunc("GET /bridge/avatar/local/{hash}", b.handleAvatarLocalGet)
 	mux.HandleFunc("GET /bridge/avatar/{hash}", b.handleAvatarGet)
 	mux.HandleFunc("/bridge/ws", b.handleWS)
 
@@ -214,9 +239,217 @@ func (b *localBridge) broadcastBinary(frame []byte) {
 	}
 }
 
+type profileView struct {
+	UUID            string `json:"uuid"`
+	Name            string `json:"name"`
+	LastServerAddr  string `json:"lastServerAddr"`
+	AvatarPlainHash string `json:"avatarPlainHash,omitempty"`
+	AvatarFileName  string `json:"avatarFileName,omitempty"`
+	HasCachedAvatar bool   `json:"hasCachedAvatar"`
+	UpdatedAt       int64  `json:"updatedAt,omitempty"`
+}
+
+func (b *localBridge) loadStoreLocked() clientcore.ClientProfileStore {
+	store, err := clientcore.LoadOrCreateProfileStore(b.configPath)
+	if err != nil {
+		store = clientcore.ClientProfileStore{}
+		store.Normalize()
+	}
+	return store
+}
+
+func (b *localBridge) buildStoreResponseLocked(store clientcore.ClientProfileStore) map[string]any {
+	// Keep this window's selected profile UUID if it still exists; otherwise fall back to store.ActiveUUID.
+	if store.FindIndex(b.activeUUID) < 0 {
+		b.activeUUID = store.ActiveUUID
+	}
+	views := make([]profileView, 0, len(store.Profiles))
+	for _, p := range store.Profiles {
+		hasCached := false
+		if p.AvatarPlainHash != "" {
+			if _, err := b.client.ReadLocalPlainAvatar(p.AvatarPlainHash); err == nil {
+				hasCached = true
+			}
+		}
+		views = append(views, profileView{
+			UUID:            p.UUID,
+			Name:            p.Name,
+			LastServerAddr:  p.LastServerAddr,
+			AvatarPlainHash: p.AvatarPlainHash,
+			AvatarFileName:  p.AvatarFileName,
+			HasCachedAvatar: hasCached,
+			UpdatedAt:       p.UpdatedAt,
+		})
+	}
+	return map[string]any{
+		"activeUuid": b.activeUUID,
+		"profiles":   views,
+	}
+}
+
+func (b *localBridge) handleProfilesGet(w http.ResponseWriter, r *http.Request) {
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleProfileSelect(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UUID string `json:"uuid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	p, ok := store.SelectProfile(req.UUID)
+	if !ok {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "profile not found"})
+		return
+	}
+	b.activeUUID = p.UUID
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleProfileCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	created := store.CreateProfile(req.Name)
+	b.activeUUID = created.UUID
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusCreated, resp)
+}
+
+func (b *localBridge) handleProfileUpdate(w http.ResponseWriter, r *http.Request) {
+	targetUUID := protocol.NormalizeUUID(r.PathValue("uuid"))
+	var req struct {
+		Name           *string `json:"name"`
+		LastServerAddr *string `json:"lastServerAddr"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	idx := store.FindIndex(targetUUID)
+	if idx < 0 {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "profile not found"})
+		return
+	}
+	p := store.Profiles[idx]
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		p.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.LastServerAddr != nil && strings.TrimSpace(*req.LastServerAddr) != "" {
+		p.LastServerAddr = strings.TrimSpace(*req.LastServerAddr)
+	}
+	store.UpsertProfile(p)
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleProfileDelete(w http.ResponseWriter, r *http.Request) {
+	targetUUID := protocol.NormalizeUUID(r.PathValue("uuid"))
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if !store.DeleteProfile(targetUUID) {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "profile not found"})
+		return
+	}
+	if b.activeUUID == targetUUID {
+		b.activeUUID = store.ActiveUUID
+	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleProfileAvatarSave(w http.ResponseWriter, r *http.Request) {
+	const maxUploadBytes = 100 * 1024 * 1024
+	targetUUID := protocol.NormalizeUUID(r.PathValue("uuid"))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxUploadBytes+1))
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading vrm body"})
+		return
+	}
+	if int64(len(data)) > maxUploadBytes {
+		writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "vrm file exceeds 100MB limit"})
+		return
+	}
+	fileName := r.URL.Query().Get("name")
+	if fileName == "" {
+		fileName = "avatar.vrm"
+	}
+
+	plainHash, err := b.client.SaveLocalPlainAvatar(data)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	idx := store.FindIndex(targetUUID)
+	if idx < 0 {
+		idx = store.FindIndex(b.activeUUID)
+	}
+	if idx >= 0 {
+		p := store.Profiles[idx]
+		p.AvatarPlainHash = plainHash
+		p.AvatarFileName = fileName
+		store.UpsertProfile(p)
+		_ = clientcore.SaveProfileStore(b.configPath, store)
+	}
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+
+	resp["plainHash"] = plainHash
+	resp["fileName"] = fileName
+	resp["size"] = len(data)
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleProfileAvatarClear(w http.ResponseWriter, r *http.Request) {
+	targetUUID := protocol.NormalizeUUID(r.PathValue("uuid"))
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if idx := store.FindIndex(targetUUID); idx >= 0 {
+		p := store.Profiles[idx]
+		p.AvatarPlainHash = ""
+		p.AvatarFileName = ""
+		store.UpsertProfile(p)
+		_ = clientcore.SaveProfileStore(b.configPath, store)
+	}
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
 type connectRequest struct {
 	ServerAddr string `json:"serverAddr"`
 	Name       string `json:"name"`
+	UUID       string `json:"uuid,omitempty"`
 	Password   string `json:"password,omitempty"`
 }
 
@@ -226,9 +459,36 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	targetUUID := protocol.NormalizeUUID(req.UUID)
+	if targetUUID == "" {
+		targetUUID = b.activeUUID
+	}
+	idx := store.FindIndex(targetUUID)
+	var profile clientcore.ClientProfile
+	if idx >= 0 {
+		profile = store.Profiles[idx]
+	} else {
+		profile = store.ActiveProfile()
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		profile.Name = strings.TrimSpace(req.Name)
+	}
+	if strings.TrimSpace(req.ServerAddr) != "" {
+		profile.LastServerAddr = strings.TrimSpace(req.ServerAddr)
+	}
+	profile = store.UpsertProfile(profile)
+	b.activeUUID = profile.UUID
+	store.ActiveUUID = profile.UUID
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	b.cfgMu.Unlock()
+
 	welcome, err := b.client.Connect(r.Context(), clientcore.ConnectOptions{
-		ServerAddr: req.ServerAddr,
-		Name:       req.Name,
+		ServerAddr: profile.LastServerAddr,
+		UUID:       profile.UUID,
+		Name:       profile.Name,
 		ClientType: protocol.ClientTypeDesktop,
 		RoomID:     protocol.LobbyRoomID,
 		Password:   req.Password,
@@ -239,6 +499,7 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"playerId":  welcome.PlayerID,
+		"uuid":      welcome.UUID,
 		"room":      welcome.Room,
 		"players":   welcome.Players,
 		"encrypted": b.client.IsEncrypted(),
@@ -322,6 +583,7 @@ func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"connected": b.client.IsConnected(),
 		"playerId":  b.client.PlayerID(),
+		"uuid":      b.client.PlayerUUID(),
 		"rttMs":     b.client.RTTMs(),
 		"players":   b.client.Players(),
 	})
@@ -342,17 +604,81 @@ func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request)
 	if fileName == "" {
 		fileName = "avatar.vrm"
 	}
+
+	plainHash, saveErr := b.client.SaveLocalPlainAvatar(data)
+	if saveErr == nil && plainHash != "" {
+		b.cfgMu.Lock()
+		store := b.loadStoreLocked()
+		if idx := store.FindIndex(b.activeUUID); idx >= 0 {
+			p := store.Profiles[idx]
+			p.AvatarPlainHash = plainHash
+			p.AvatarFileName = fileName
+			store.UpsertProfile(p)
+			_ = clientcore.SaveProfileStore(b.configPath, store)
+		}
+		b.cfgMu.Unlock()
+	}
+
 	hash, uploaded, err := b.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
-		"hash":     hash,
-		"fileName": fileName,
-		"size":     len(data),
-		"uploaded": uploaded,
+		"hash":      hash,
+		"plainHash": plainHash,
+		"fileName":  fileName,
+		"size":      len(data),
+		"uploaded":  uploaded,
 	})
+}
+
+func (b *localBridge) handleAvatarRestore(w http.ResponseWriter, r *http.Request) {
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	var plainHash, fileName string
+	if idx := store.FindIndex(b.activeUUID); idx >= 0 {
+		plainHash = store.Profiles[idx].AvatarPlainHash
+		fileName = store.Profiles[idx].AvatarFileName
+	}
+	b.cfgMu.Unlock()
+
+	if plainHash == "" {
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "no saved avatar"})
+		return
+	}
+	data, err := b.client.ReadLocalPlainAvatar(plainHash)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "saved avatar cache missing"})
+		return
+	}
+	if fileName == "" {
+		fileName = "saved_avatar.vrm"
+	}
+	hash, uploaded, err := b.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"hash":      hash,
+		"plainHash": plainHash,
+		"fileName":  fileName,
+		"size":      len(data),
+		"uploaded":  uploaded,
+	})
+}
+
+func (b *localBridge) handleAvatarLocalGet(w http.ResponseWriter, r *http.Request) {
+	plainHash := strings.ToLower(r.PathValue("hash"))
+	data, err := b.client.ReadLocalPlainAvatar(plainHash)
+	if err != nil {
+		http.Error(w, "local avatar not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func (b *localBridge) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
@@ -406,7 +732,7 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 func withLoopbackCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

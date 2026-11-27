@@ -119,3 +119,4 @@
 | 2026-11-28 | **Phase 3 开发完成**：实现服务端语音距离裁剪配置（`VoiceMaxDistance`）、MyGo 麦克风权限授权与后台不降频设置、前端 `AudioWorklet` 16kHz PCM16 麦克风采集（音频输入设备选择热切换 / VAD / 按住 `V` 键说话 / 耳返自测）、HRTF 3D `PositionalAudio` 空间语音、VRM 说话口型（`aa`）与角色头顶 3D 聊天气泡；全部测试通过并重新编译双端二进制。 |
 | 2026-11-28 | **Phase 4 开发完成**：基于 `github.com/egoist/mygo/ui` 实现纯 Go GPU 原生渲染服务端管理台 `src/server/cmd/desktop`（`ServerController` 生命周期与实时吞吐采样、启停/重启与一键复制局域网地址、房间/玩家监控、可视化 `config.json` 配置编辑、分级可筛选调试日志流），通过 `ui.NewTester` 无头渲染测试并编译产出 `bin/vrm-server-ui.exe`。 |
 | 2026-11-28 | **Phase 5 开发完成**：全量落地零证书应用层加密（X25519 + 房间密码 + AES-256-GCM 保护 VRM 密文落盘/聊天/语音）、可选 TLS、多房间创建/切换/自动回收、同端口局域网 UDP 自动发现、Headless 机器人（`bin/vrm-bot.exe`）与 Android/PICO `gomobile` 嵌入包（`src/server/mobile`）；全部前后端测试通过并产出全部 4 个零 CGO 二进制。 |
+| 2026-11-28 | **客户端多档案配置管理 + 服务端 UUID 玩家识别**：升级 `client_config.json` 为多玩家档案库 `ClientProfileStore`（自动兼容迁移旧单配置），支持启动页下拉按昵称选择配置、新建/删除配置（带二次确认）、修改昵称与服务器地址防抖自动保存、登录页直接选择/更换/清除 VRM 模型并自动保存，进房自动恢复加载；服务端以 `UUID` 作为唯一标识（同 UUID 重复登录自动顶掉旧会话）。 |

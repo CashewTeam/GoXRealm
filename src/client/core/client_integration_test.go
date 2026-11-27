@@ -290,3 +290,48 @@ func TestMobileEmbeddedServer(t *testing.T) {
 		t.Fatalf("mobile status json failed: %v", err)
 	}
 }
+
+func TestClientConfigPersistence(t *testing.T) {
+	path := t.TempDir() + "/client_config.json"
+	store, err := clientcore.LoadOrCreateProfileStore(path)
+	if err != nil || len(store.Profiles) != 1 || store.ActiveProfile().UUID == "" {
+		t.Fatalf("create default profile store failed: %+v err=%v", store, err)
+	}
+
+	p1 := store.ActiveProfile()
+	p1.Name = "SavedAlice"
+	p1.LastServerAddr = "192.168.1.99:8080"
+	p1.AvatarPlainHash = clientcore.ComputeSHA256([]byte("my-vrm-bytes"))
+	p1.AvatarFileName = "Seed-san.vrm"
+	store.UpsertProfile(p1)
+
+	p2 := store.CreateProfile("SecondBob")
+	if p2.UUID == p1.UUID || p2.Name != "SecondBob" || store.ActiveUUID != p2.UUID {
+		t.Fatalf("create second profile failed: p1=%+v p2=%+v", p1, p2)
+	}
+	if err := clientcore.SaveProfileStore(path, store); err != nil {
+		t.Fatalf("save profile store: %v", err)
+	}
+
+	reloaded, err := clientcore.LoadOrCreateProfileStore(path)
+	if err != nil || len(reloaded.Profiles) != 2 || reloaded.ActiveUUID != p2.UUID {
+		t.Fatalf("reload store mismatch: %+v err=%v", reloaded, err)
+	}
+
+	if _, ok := reloaded.SelectProfile(p1.UUID); !ok {
+		t.Fatal("failed to select p1")
+	}
+	got1 := reloaded.ActiveProfile()
+	if got1.Name != "SavedAlice" || got1.AvatarFileName != "Seed-san.vrm" || got1.LastServerAddr != "192.168.1.99:8080" {
+		t.Fatalf("p1 fields mismatch after reload: %+v", got1)
+	}
+
+	// Delete p2 and verify only p1 remains
+	if !reloaded.DeleteProfile(p2.UUID) || len(reloaded.Profiles) != 1 {
+		t.Fatalf("delete p2 failed: %+v", reloaded.Profiles)
+	}
+	// Deleting last profile auto-creates a fresh usable default profile
+	if !reloaded.DeleteProfile(p1.UUID) || len(reloaded.Profiles) != 1 || reloaded.Profiles[0].UUID == p1.UUID {
+		t.Fatalf("delete last profile should create fresh default: %+v", reloaded.Profiles)
+	}
+}

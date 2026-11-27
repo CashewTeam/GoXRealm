@@ -148,3 +148,38 @@ func TestVoiceDistanceCulling(t *testing.T) {
 		t.Fatalf("expected far listener to be culled, got %d", len(s3.binaries))
 	}
 }
+
+func TestDuplicateUUIDKicksPreviousSession(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	srv := NewServer(cfg)
+
+	const playerUUID = "550e8400-e29b-41d4-a716-446655440000"
+	s1 := &mockSender{}
+	p1, w1, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: 1,
+		UUID:            playerUUID,
+		Name:            "Alice-Old",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, s1)
+	if err != nil || w1.UUID != playerUUID {
+		t.Fatalf("register p1 failed: uuid=%q err=%v", w1.UUID, err)
+	}
+
+	s2 := &mockSender{}
+	p2, w2, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: 1,
+		UUID:            playerUUID,
+		Name:            "Alice-New",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, s2)
+	if err != nil || w2.UUID != playerUUID || p2.ID == p1.ID {
+		t.Fatalf("register p2 failed: uuid=%q p1=%d p2=%d err=%v", w2.UUID, p1.ID, p2.ID, err)
+	}
+	if !s1.closed {
+		t.Fatal("expected previous session with same UUID to be closed")
+	}
+	if srv.GetStatus().OnlinePlayers != 1 {
+		t.Fatalf("expected exactly 1 online player after UUID takeover, got %d", srv.GetStatus().OnlinePlayers)
+	}
+}

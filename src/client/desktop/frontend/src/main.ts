@@ -1,12 +1,28 @@
 import "./style.css";
 import { BridgeClient } from "./bridge/BridgeClient";
+import { ClientProfile, ClientProfileStore } from "./bridge/protocol";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
 import { World } from "./scene/World";
 
 const canvasRoot = document.getElementById("canvas-root")!;
 const loginOverlay = document.getElementById("login-overlay")!;
 const loginForm = document.getElementById("login-form") as HTMLFormElement;
+const selectProfile = document.getElementById("select-profile") as HTMLSelectElement;
+const btnProfileNew = document.getElementById("btn-profile-new") as HTMLButtonElement;
+const btnProfileDel = document.getElementById("btn-profile-del") as HTMLButtonElement;
+const profileSaveBadge = document.getElementById("profile-save-badge")!;
+const deleteConfirmBox = document.getElementById("delete-confirm-box")!;
+const deleteConfirmText = document.getElementById("delete-confirm-text")!;
+const btnDelCancel = document.getElementById("btn-del-cancel") as HTMLButtonElement;
+const btnDelConfirm = document.getElementById("btn-del-confirm") as HTMLButtonElement;
+
 const inputName = document.getElementById("input-name") as HTMLInputElement;
+const inputUuid = document.getElementById("input-uuid") as HTMLInputElement;
+const loginAvatarName = document.getElementById("login-avatar-name")!;
+const btnLoginVrm = document.getElementById("btn-login-vrm") as HTMLButtonElement;
+const btnLoginVrmClear = document.getElementById("btn-login-vrm-clear") as HTMLButtonElement;
+const fileLoginVrm = document.getElementById("file-login-vrm") as HTMLInputElement;
+
 const inputServer = document.getElementById("input-server") as HTMLInputElement;
 const inputPassword = document.getElementById("input-password") as HTMLInputElement;
 const btnDiscover = document.getElementById("btn-discover") as HTMLButtonElement;
@@ -52,7 +68,82 @@ const chatInput = document.getElementById("chat-input") as HTMLInputElement;
 inputName.value = `Player-${Math.floor(100 + Math.random() * 900)}`;
 
 let myPlayerId = 0;
+let profileStore: ClientProfileStore | null = null;
+let mySavedProfile: ClientProfile | null = null;
+let autoSaveTimer: number | null = null;
 let lastVmcUiUpdate = 0;
+
+function flashSavedBadge(msg = "已自动保存"): void {
+  profileSaveBadge.textContent = msg;
+  window.setTimeout(() => {
+    if (profileSaveBadge.textContent === msg) {
+      profileSaveBadge.textContent = "自动保存已开启";
+    }
+  }, 1600);
+}
+
+function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = false): void {
+  profileStore = store;
+  selectProfile.innerHTML = "";
+  for (const p of store.profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.uuid;
+    opt.textContent = p.name;
+    selectProfile.appendChild(opt);
+  }
+  selectProfile.value = store.activeUuid;
+
+  const active = store.profiles.find((p) => p.uuid === store.activeUuid) ?? store.profiles[0] ?? null;
+  mySavedProfile = active;
+  if (!active) return;
+
+  if (!preserveTypingFocus || document.activeElement !== inputName) {
+    inputName.value = active.name;
+  }
+  if (!preserveTypingFocus || document.activeElement !== inputServer) {
+    inputServer.value = active.lastServerAddr;
+  }
+  inputUuid.value = active.uuid;
+
+  if (active.hasCachedAvatar && active.avatarFileName) {
+    loginAvatarName.textContent = active.avatarFileName;
+    btnLoginVrm.textContent = "更换模型";
+    btnLoginVrmClear.classList.remove("hidden");
+  } else {
+    loginAvatarName.textContent = "默认占位体（未选择 VRM）";
+    btnLoginVrm.textContent = "选择模型";
+    btnLoginVrmClear.classList.add("hidden");
+  }
+}
+
+async function loadSavedProfile(): Promise<void> {
+  const store = await bridge.getProfiles();
+  if (store) {
+    renderProfileStore(store);
+  }
+}
+
+function scheduleProfileAutoSave(): void {
+  if (!mySavedProfile) return;
+  if (autoSaveTimer !== null) {
+    clearTimeout(autoSaveTimer);
+  }
+  const targetUuid = mySavedProfile.uuid;
+  autoSaveTimer = window.setTimeout(async () => {
+    autoSaveTimer = null;
+    const name = inputName.value.trim();
+    const lastServerAddr = inputServer.value.trim();
+    if (!name && !lastServerAddr) return;
+    const updated = await bridge.updateProfile(targetUuid, {
+      name: name || undefined,
+      lastServerAddr: lastServerAddr || undefined,
+    });
+    if (updated) {
+      renderProfileStore(updated, true);
+      flashSavedBadge("已自动保存");
+    }
+  }, 260);
+}
 
 function formatTime(ts?: number): string {
   const d = ts ? new Date(ts) : new Date();
@@ -113,6 +204,7 @@ function showLogin(errText?: string): void {
   resetAvatarHud();
   hud.classList.add("hidden");
   loginOverlay.classList.remove("hidden");
+  void loadSavedProfile();
   if (errText) {
     loginError.textContent = errText;
     loginError.classList.remove("hidden");
@@ -155,6 +247,9 @@ const bridge = new BridgeClient({
     updateOnlineCount();
     void refreshRoomsList(ev.room.roomId);
     appendSystemMessage(`已切换至房间 #${ev.room.roomId} · ${ev.room.name}`);
+    if (world.hasLocalVrm) {
+      void bridge.restoreSavedAvatar();
+    }
   },
   onTransform(playerId, tf) {
     world.applyRemoteTransform(playerId, tf);
@@ -284,18 +379,102 @@ btnDiscover.addEventListener("click", async () => {
   }
 });
 
+void loadSavedProfile();
+
+selectProfile.addEventListener("change", async () => {
+  deleteConfirmBox.classList.add("hidden");
+  const updated = await bridge.selectProfile(selectProfile.value);
+  if (updated) {
+    renderProfileStore(updated);
+    flashSavedBadge("已切换配置");
+  }
+});
+
+btnProfileNew.addEventListener("click", async () => {
+  deleteConfirmBox.classList.add("hidden");
+  const updated = await bridge.createProfile();
+  if (updated) {
+    renderProfileStore(updated);
+    inputName.focus();
+    inputName.select();
+    flashSavedBadge("已新建并保存");
+  }
+});
+
+btnProfileDel.addEventListener("click", () => {
+  if (!mySavedProfile) return;
+  const count = profileStore?.profiles.length ?? 1;
+  deleteConfirmText.textContent =
+    count <= 1
+      ? `确定删除配置「${mySavedProfile.name}」吗？这是最后一个配置，删除后将自动新建一个空白配置。`
+      : `确定删除配置「${mySavedProfile.name}」吗？此操作不可撤销。`;
+  deleteConfirmBox.classList.remove("hidden");
+});
+
+btnDelCancel.addEventListener("click", () => {
+  deleteConfirmBox.classList.add("hidden");
+});
+
+btnDelConfirm.addEventListener("click", async () => {
+  if (!mySavedProfile) return;
+  deleteConfirmBox.classList.add("hidden");
+  const updated = await bridge.deleteProfile(mySavedProfile.uuid);
+  if (updated) {
+    renderProfileStore(updated);
+    flashSavedBadge("已删除配置");
+  }
+});
+
+inputName.addEventListener("input", scheduleProfileAutoSave);
+inputServer.addEventListener("input", scheduleProfileAutoSave);
+
+btnLoginVrm.addEventListener("click", () => fileLoginVrm.click());
+fileLoginVrm.addEventListener("change", async () => {
+  const file = fileLoginVrm.files?.[0];
+  fileLoginVrm.value = "";
+  if (!file || !mySavedProfile) return;
+
+  btnLoginVrm.disabled = true;
+  loginAvatarName.textContent = `保存中：${file.name}...`;
+  loginError.classList.add("hidden");
+  try {
+    const buffer = await file.arrayBuffer();
+    const updated = await bridge.saveProfileAvatar(mySavedProfile.uuid, buffer, file.name);
+    if (updated) {
+      renderProfileStore(updated);
+      flashSavedBadge("模型已自动保存");
+    }
+  } catch (err) {
+    loginError.textContent = err instanceof Error ? err.message : String(err);
+    loginError.classList.remove("hidden");
+    await loadSavedProfile();
+  } finally {
+    btnLoginVrm.disabled = false;
+  }
+});
+
+btnLoginVrmClear.addEventListener("click", async () => {
+  if (!mySavedProfile) return;
+  const updated = await bridge.clearProfileAvatar(mySavedProfile.uuid);
+  if (updated) {
+    renderProfileStore(updated);
+    flashSavedBadge("已清除模型");
+  }
+});
+
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = inputName.value.trim();
   const serverAddr = inputServer.value.trim();
   const password = inputPassword.value;
+  const uuid = inputUuid.value.trim();
   if (!name || !serverAddr) return;
 
   btnConnect.disabled = true;
   loginError.classList.add("hidden");
   try {
     await voice.resumeAudioContext();
-    const welcome = await bridge.connect(serverAddr, name, password);
+    const welcome = await bridge.connect(serverAddr, name, password, uuid);
     myPlayerId = welcome.playerId;
     chatLog.innerHTML = "";
     resetAvatarHud();
@@ -309,9 +488,10 @@ loginForm.addEventListener("submit", async (e) => {
       world.upsertRemotePlayer(p, url);
     }
 
+    const shortUuid = (welcome.uuid || uuid).slice(0, 8);
     hudRoom.textContent = `${welcome.room.name} #${welcome.room.roomId}`;
     hudEnc.classList.toggle("hidden", !welcome.encrypted);
-    hudMe.textContent = `${name} (#${welcome.playerId})`;
+    hudMe.textContent = shortUuid ? `${name} (${shortUuid})` : `${name} (#${welcome.playerId})`;
     hudRtt.textContent = "-- ms";
     updateOnlineCount();
     appendSystemMessage(
@@ -322,6 +502,7 @@ loginForm.addEventListener("submit", async (e) => {
     hud.classList.remove("hidden");
     void refreshRoomsList(welcome.room.roomId);
     void refreshMicDevices(true);
+    void autoRestoreSavedAvatar();
   } catch (err) {
     loginError.textContent = err instanceof Error ? err.message : String(err);
     loginError.classList.remove("hidden");
@@ -329,6 +510,29 @@ loginForm.addEventListener("submit", async (e) => {
     btnConnect.disabled = false;
   }
 });
+
+async function autoRestoreSavedAvatar(): Promise<void> {
+  if (!mySavedProfile?.hasCachedAvatar || !mySavedProfile.avatarPlainHash) {
+    return;
+  }
+  const plainHash = mySavedProfile.avatarPlainHash;
+  const fileName = mySavedProfile.avatarFileName || "已保存模型.vrm";
+  avatarStatus.textContent = `正在恢复上次模型：${fileName}...`;
+  try {
+    const resp = await fetch(bridge.getLocalPlainAvatarUrl(plainHash));
+    if (!resp.ok) return;
+    const buf = await resp.arrayBuffer();
+    await world.setLocalVrm(buf);
+    const res = await bridge.restoreSavedAvatar();
+    if (res) {
+      const cacheTag = res.uploaded ? "已同步" : "缓存秒传";
+      avatarStatus.textContent = `模型：${res.fileName} (${cacheTag})`;
+      appendSystemMessage(`已自动恢复上次 VRM：${res.fileName} (${cacheTag})`);
+    }
+  } catch (err) {
+    console.warn("Auto restore saved VRM failed:", err);
+  }
+}
 
 selectRoom.addEventListener("change", () => {
   const id = Number(selectRoom.value);
@@ -367,6 +571,11 @@ fileVrm.addEventListener("change", async () => {
     avatarStatus.textContent = `同步缓存中：${file.name}...`;
 
     const res = await bridge.uploadAvatar(buffer, file.name);
+    if (res.plainHash && mySavedProfile) {
+      mySavedProfile.avatarPlainHash = res.plainHash;
+      mySavedProfile.avatarFileName = file.name;
+      mySavedProfile.hasCachedAvatar = true;
+    }
     const cacheTag = res.uploaded ? "已上传" : "缓存秒传";
     avatarStatus.textContent = `模型：${file.name} (${cacheTag})`;
     appendSystemMessage(`VRM 已就绪：${file.name} [${res.hash.slice(0, 8)}] (${cacheTag})`);

@@ -23,6 +23,7 @@ import (
 // ConnectOptions configures how Client connects to a VRMLanServer.
 type ConnectOptions struct {
 	ServerAddr string              // e.g. "127.0.0.1:8080", "http://192.168.1.5:8080", or "wss://..."
+	UUID       string              // Persistent player UUID (auto-generated if empty)
 	Name       string              // Display name
 	ClientType protocol.ClientType // Desktop / Headless / XR
 	RoomID     uint32              // Defaults to 0 (Public Lobby)
@@ -53,6 +54,7 @@ type Client struct {
 	connected   bool
 	serverBase  string // normalized "http(s)://host:port"
 	playerID    uint32
+	playerUUID  string
 	room        protocol.RoomInfo
 	players     map[uint32]protocol.PlayerState
 	sessionKey  []byte
@@ -142,9 +144,14 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	if name == "" {
 		name = "Player"
 	}
+	clientUUID := protocol.NormalizeUUID(opts.UUID)
+	if clientUUID == "" {
+		clientUUID = protocol.NewUUIDv4()
+	}
 	roomAuth := vrmcrypto.ComputeRoomAuth(opts.Password, clientPubB64)
 	helloBytes, err := protocol.MarshalEnvelope(protocol.TypeHello, c.seqText.Add(1), protocol.HelloData{
 		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            clientUUID,
 		Name:            name,
 		ClientType:      opts.ClientType,
 		RoomID:          opts.RoomID,
@@ -213,6 +220,10 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	c.connected = true
 	c.serverBase = httpBase
 	c.playerID = welcome.PlayerID
+	c.playerUUID = welcome.UUID
+	if c.playerUUID == "" {
+		c.playerUUID = clientUUID
+	}
 	c.room = welcome.Room
 	c.sessionKey = sessionKey
 	c.roomKey = roomKey
@@ -270,6 +281,38 @@ func (c *Client) PlayerID() uint32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.playerID
+}
+
+func (c *Client) PlayerUUID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.playerUUID
+}
+
+// SaveLocalPlainAvatar stores an unencrypted VRM in local client cache and returns its SHA-256 hash.
+func (c *Client) SaveLocalPlainAvatar(data []byte) (string, error) {
+	c.mu.RLock()
+	cache := c.avatarCache
+	c.mu.RUnlock()
+	if cache == nil {
+		return "", errors.New("avatar cache not initialized")
+	}
+	hash, _, err := cache.SaveLocal(data)
+	return hash, err
+}
+
+// ReadLocalPlainAvatar loads a previously saved local plaintext VRM by its SHA-256 hash.
+func (c *Client) ReadLocalPlainAvatar(plainHash string) ([]byte, error) {
+	c.mu.RLock()
+	cache := c.avatarCache
+	c.mu.RUnlock()
+	if cache == nil {
+		return nil, errors.New("avatar cache not initialized")
+	}
+	if !cache.HasLocal(plainHash) {
+		return nil, os.ErrNotExist
+	}
+	return os.ReadFile(cache.Path(plainHash))
 }
 
 func (c *Client) Room() protocol.RoomInfo {

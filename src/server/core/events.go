@@ -41,6 +41,7 @@ type ServerStatus struct {
 
 type PlayerSnapshot struct {
 	PlayerID   uint32              `json:"playerId"`
+	UUID       string              `json:"uuid"`
 	Name       string              `json:"name"`
 	ClientType protocol.ClientType `json:"clientType"`
 	AvatarHash string              `json:"avatarHash"`

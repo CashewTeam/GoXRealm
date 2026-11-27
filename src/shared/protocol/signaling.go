@@ -28,6 +28,7 @@ func MarshalEnvelope(msgType string, seq uint32, data any) ([]byte, error) {
 
 type HelloData struct {
 	ProtocolVersion uint8      `json:"protocolVersion"`
+	UUID            string     `json:"uuid"`
 	Name            string     `json:"name"`
 	ClientType      ClientType `json:"clientType"`
 	RoomID          uint32     `json:"roomId"`
@@ -45,6 +46,7 @@ type RoomInfo struct {
 
 type PlayerState struct {
 	PlayerID        uint32     `json:"playerId"`
+	UUID            string     `json:"uuid"`
 	Name            string     `json:"name"`
 	ClientType      ClientType `json:"clientType"`
 	AvatarHash      string     `json:"avatarHash"`
@@ -55,6 +57,7 @@ type PlayerState struct {
 
 type WelcomeData struct {
 	PlayerID     uint32        `json:"playerId"`
+	UUID         string        `json:"uuid"`
 	ServerPubKey string        `json:"serverPubKey,omitempty"`
 	RoomKeyEnc   string        `json:"roomKeyEnc,omitempty"`
 	Room         RoomInfo      `json:"room"`
@@ -65,6 +68,7 @@ type PlayerJoinData = PlayerState
 
 type PlayerLeaveData struct {
 	PlayerID uint32 `json:"playerId"`
+	UUID     string `json:"uuid,omitempty"`
 	Reason   string `json:"reason"`
 }
 
@@ -78,6 +82,7 @@ type AvatarUpdateData struct {
 
 type AvatarUpdatedData struct {
 	PlayerID   uint32 `json:"playerId"`
+	UUID       string `json:"uuid,omitempty"`
 	AvatarHash string `json:"avatarHash"`
 	Encrypted  bool   `json:"encrypted,omitempty"`
 	IV         string `json:"iv,omitempty"`
@@ -91,6 +96,7 @@ type ChatRequestData struct {
 
 type ChatBroadcastData struct {
 	PlayerID  uint32 `json:"playerId"`
+	UUID      string `json:"uuid,omitempty"`
 	Name      string `json:"name"`
 	Text      string `json:"text"`
 	Encrypted bool   `json:"encrypted,omitempty"`

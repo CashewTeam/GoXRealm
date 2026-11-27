@@ -26,9 +26,10 @@ func (d DesktopBridge) BridgeAddr() string {
 
 func main() {
 	devURL := flag.String("dev-url", os.Getenv("VRM_CLIENT_DEV_URL"), "optional Vite dev server URL (e.g. http://localhost:5173)")
+	cfgPath := flag.String("config", "client_config.json", "path to local client profile config file")
 	flag.Parse()
 
-	bridge := newLocalBridge()
+	bridge := newLocalBridge(*cfgPath)
 	bridgeAddr, err := bridge.Start()
 	if err != nil {
 		log.Fatalf("start local bridge failed: %v", err)

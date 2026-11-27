@@ -284,11 +284,11 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 
 					// Table header
 					ui.Row(c).FillWidth().Padding(6, 10).Radius(6).Background(colCardAlt).Gap(8).Children(func() {
-						ui.Text(c, "ID").Width(60).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "UUID").Width(120).FontSize(12).Bold().TextColor(colMuted)
 						ui.Text(c, "昵称").Grow(1).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "客户端类型").Width(100).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "VRM 模型 Hash").Width(160).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "加入时间").Width(90).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "类型").Width(85).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "VRM Hash").Width(130).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "加入时间").Width(80).FontSize(12).Bold().TextColor(colMuted)
 					})
 
 					for _, p := range room.Players {
@@ -296,12 +296,16 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 						if len(p.AvatarHash) >= 12 {
 							hashLabel = p.AvatarHash[:12] + "..."
 						}
+						uuidLabel := p.UUID
+						if len(uuidLabel) > 13 {
+							uuidLabel = uuidLabel[:13] + "..."
+						}
 						ui.Row(c).FillWidth().Padding(7, 10).Radius(6).Border(1, colBorder).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, fmt.Sprintf("#%d", p.PlayerID)).Width(60).FontSize(13).Bold().TextColor(colInfoLog)
-							ui.Text(c, p.Name).Grow(1).FontSize(13).TextColor(colText)
-							ui.Text(c, p.ClientType.String()).Width(100).FontSize(12).TextColor(colGreen)
-							ui.Text(c, hashLabel).Width(160).FontSize(12).TextColor(colMuted)
-							ui.Text(c, p.JoinedAt.Format("15:04:05")).Width(90).FontSize(12).TextColor(colMuted)
+							ui.Text(c, uuidLabel).Width(120).FontSize(12).Bold().TextColor(colInfoLog)
+							ui.Text(c, fmt.Sprintf("%s (#%d)", p.Name, p.PlayerID)).Grow(1).FontSize(13).TextColor(colText)
+							ui.Text(c, p.ClientType.String()).Width(85).FontSize(12).TextColor(colGreen)
+							ui.Text(c, hashLabel).Width(130).FontSize(12).TextColor(colMuted)
+							ui.Text(c, p.JoinedAt.Format("15:04:05")).Width(80).FontSize(12).TextColor(colMuted)
 						})
 					}
 				})

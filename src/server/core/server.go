@@ -22,12 +22,13 @@ type Server struct {
 	serverPrivKey *ecdh.PrivateKey
 	serverPubKey  string
 
-	mu        sync.RWMutex
-	running   bool
-	startedAt time.Time
-	cancel    context.CancelFunc
-	rooms     map[uint32]*Room
-	players   map[uint32]*Player
+	mu            sync.RWMutex
+	running       bool
+	startedAt     time.Time
+	cancel        context.CancelFunc
+	rooms         map[uint32]*Room
+	players       map[uint32]*Player
+	playersByUUID map[string]*Player
 
 	nextPlayerID  atomic.Uint32
 	nextRoomID    atomic.Uint32
@@ -51,6 +52,7 @@ func NewServer(cfg Config) *Server {
 		serverPubKey:  pub,
 		rooms:         make(map[uint32]*Room),
 		players:       make(map[uint32]*Player),
+		playersByUUID: make(map[string]*Player),
 		events:        newEventBus(),
 	}
 	// Always initialize built-in Public Lobby (Room 0).
@@ -130,6 +132,7 @@ func (s *Server) Stop() error {
 		players = append(players, p)
 	}
 	s.players = make(map[uint32]*Player)
+	s.playersByUUID = make(map[string]*Player)
 	for id, r := range s.rooms {
 		r.mu.Lock()
 		r.players = make(map[uint32]*Player)
@@ -270,8 +273,26 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		serverPub = s.serverPubKey
 	}
 
+	playerUUID := protocol.NormalizeUUID(hello.UUID)
+	if playerUUID == "" {
+		playerUUID = protocol.NewUUIDv4()
+	}
+
+	// If a player with the same UUID is already connected, kick the stale session first.
+	s.mu.RLock()
+	existingSameUUID := s.playersByUUID[playerUUID]
+	s.mu.RUnlock()
+	if existingSameUUID != nil {
+		s.events.Publish(LevelWarn, "room", fmt.Sprintf("duplicate login for uuid=%s (%s): kicking previous session #%d",
+			shortUUID(playerUUID), existingSameUUID.Name, existingSameUUID.ID))
+		if existingSameUUID.sender != nil {
+			_ = existingSameUUID.sender.Close("duplicate_login")
+		}
+		s.UnregisterPlayer(existingSameUUID.ID, "duplicate_login")
+	}
+
 	pid := s.nextPlayerID.Add(1)
-	player := newPlayer(pid, hello, room.ID, sessionKey, sender)
+	player := newPlayer(pid, playerUUID, hello, room.ID, sessionKey, sender)
 
 	existing, err := room.Add(player)
 	if err != nil {
@@ -280,10 +301,12 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 
 	s.mu.Lock()
 	s.players[pid] = player
+	s.playersByUUID[playerUUID] = player
 	s.mu.Unlock()
 
 	welcome := protocol.WelcomeData{
 		PlayerID:     pid,
+		UUID:         playerUUID,
 		ServerPubKey: serverPub,
 		RoomKeyEnc:   roomKeyEnc,
 		Room:         room.Info(),
@@ -294,8 +317,8 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		s.broadcastText(room, joinBytes, pid)
 	}
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: id=%d name=%q type=%s room=%d encrypted=%v",
-		pid, player.Name, player.ClientType, room.ID, sessionKey != nil))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: uuid=%s id=%d name=%q type=%s room=%d encrypted=%v",
+		shortUUID(playerUUID), pid, player.Name, player.ClientType, room.ID, sessionKey != nil))
 	return player, welcome, nil
 }
 
@@ -342,6 +365,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		oldRoom.Remove(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
+			UUID:     player.UUID,
 			Reason:   "room_switch",
 		}); err == nil {
 			s.broadcastText(oldRoom, leaveBytes, playerID)
@@ -389,6 +413,9 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 	player, ok := s.players[playerID]
 	if ok {
 		delete(s.players, playerID)
+		if cur, exists := s.playersByUUID[player.UUID]; exists && cur.ID == playerID {
+			delete(s.playersByUUID, player.UUID)
+		}
 	}
 	var room *Room
 	var roomID uint32
@@ -405,13 +432,15 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		room.Remove(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
+			UUID:     player.UUID,
 			Reason:   reason,
 		}); err == nil {
 			s.broadcastText(room, leaveBytes, playerID)
 		}
 		s.reapEmptyRoomIfCustom(roomID)
 	}
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player left: id=%d name=%q reason=%s", player.ID, player.Name, reason))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player left: uuid=%s id=%d name=%q reason=%s",
+		shortUUID(player.UUID), player.ID, player.Name, reason))
 }
 
 // HandleTextMessage processes reliable JSON signaling messages from a registered player.
@@ -452,6 +481,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 		bcast := protocol.ChatBroadcastData{
 			PlayerID:  player.ID,
+			UUID:      player.UUID,
 			Name:      player.Name,
 			Text:      req.Text,
 			Encrypted: req.Encrypted,
@@ -470,14 +500,15 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		player.SetAvatar(req.AvatarHash, req.Encrypted, req.IV)
 		if out, err := protocol.MarshalEnvelope(protocol.TypeAvatarUpdated, 0, protocol.AvatarUpdatedData{
 			PlayerID:   player.ID,
+			UUID:       player.UUID,
 			AvatarHash: req.AvatarHash,
 			Encrypted:  req.Encrypted,
 			IV:         req.IV,
 		}); err == nil && room != nil {
 			s.broadcastText(room, out, 0)
 		}
-		s.events.Publish(LevelInfo, "avatar", fmt.Sprintf("player %d updated avatar hash=%s encrypted=%v",
-			player.ID, shortHash(req.AvatarHash), req.Encrypted))
+		s.events.Publish(LevelInfo, "avatar", fmt.Sprintf("player uuid=%s (%s) updated avatar hash=%s encrypted=%v",
+			shortUUID(player.UUID), player.Name, shortHash(req.AvatarHash), req.Encrypted))
 
 	case protocol.TypeRoomList:
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomList, env.Seq, s.GetRoomsResponse()); err == nil {
@@ -651,4 +682,11 @@ func shortHash(h string) string {
 		return h[:12]
 	}
 	return h
+}
+
+func shortUUID(u string) string {
+	if len(u) > 8 {
+		return u[:8]
+	}
+	return u
 }

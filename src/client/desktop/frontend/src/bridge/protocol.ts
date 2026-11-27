@@ -14,8 +14,24 @@ export interface Transform {
   rot: [number, number, number, number];
 }
 
+export interface ClientProfile {
+  uuid: string;
+  name: string;
+  lastServerAddr: string;
+  avatarPlainHash?: string;
+  avatarFileName?: string;
+  hasCachedAvatar: boolean;
+  updatedAt?: number;
+}
+
+export interface ClientProfileStore {
+  activeUuid: string;
+  profiles: ClientProfile[];
+}
+
 export interface PlayerState {
   playerId: number;
+  uuid?: string;
   name: string;
   clientType: number;
   avatarHash: string;
@@ -33,6 +49,7 @@ export interface RoomInfo {
 
 export interface WelcomeData {
   playerId: number;
+  uuid?: string;
   room: RoomInfo;
   players: PlayerState[];
   encrypted?: boolean;
@@ -70,6 +87,7 @@ export interface AvatarUpdatedData {
 
 export interface UploadAvatarResult {
   hash: string;
+  plainHash?: string;
   fileName: string;
   size: number;
   uploaded: boolean;

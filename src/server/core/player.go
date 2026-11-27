@@ -16,8 +16,10 @@ type Sender interface {
 }
 
 // Player represents an active connected player in a room.
+// UUID is the persistent player identity; ID is the compact runtime session alias for binary headers.
 type Player struct {
 	ID         uint32
+	UUID       string
 	Name       string
 	ClientType protocol.ClientType
 	JoinedAt   time.Time
@@ -34,7 +36,7 @@ type Player struct {
 	sender Sender
 }
 
-func newPlayer(id uint32, hello protocol.HelloData, roomID uint32, sessionKey []byte, sender Sender) *Player {
+func newPlayer(id uint32, uuid string, hello protocol.HelloData, roomID uint32, sessionKey []byte, sender Sender) *Player {
 	now := time.Now()
 	name := hello.Name
 	if name == "" {
@@ -42,6 +44,7 @@ func newPlayer(id uint32, hello protocol.HelloData, roomID uint32, sessionKey []
 	}
 	return &Player{
 		ID:           id,
+		UUID:         uuid,
 		Name:         name,
 		ClientType:   hello.ClientType,
 		JoinedAt:     now,
@@ -106,6 +109,7 @@ func (p *Player) State() protocol.PlayerState {
 	defer p.mu.RUnlock()
 	return protocol.PlayerState{
 		PlayerID:        p.ID,
+		UUID:            p.UUID,
 		Name:            p.Name,
 		ClientType:      p.ClientType,
 		AvatarHash:      p.avatarHash,
@@ -120,6 +124,7 @@ func (p *Player) Snapshot() PlayerSnapshot {
 	defer p.mu.RUnlock()
 	return PlayerSnapshot{
 		PlayerID:   p.ID,
+		UUID:       p.UUID,
 		Name:       p.Name,
 		ClientType: p.ClientType,
 		AvatarHash: p.avatarHash,

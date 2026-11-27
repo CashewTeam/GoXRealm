@@ -1,6 +1,7 @@
 import {
   AvatarUpdatedData,
   ChatBroadcastData,
+  ClientProfileStore,
   decodeBinaryFrame,
   decodeTransformPayload,
   DiscoveryServer,
@@ -57,20 +58,107 @@ export class BridgeClient {
     return Boolean(this.bridgeAddr);
   }
 
-  public async connect(serverAddr: string, name: string, password = ""): Promise<WelcomeData> {
+  public async getProfiles(): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles`);
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async selectProfile(uuid: string): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles/select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uuid }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async createProfile(name = ""): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async updateProfile(
+    uuid: string,
+    patch: { name?: string; lastServerAddr?: string }
+  ): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles/${encodeURIComponent(uuid)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async deleteProfile(uuid: string): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles/${encodeURIComponent(uuid)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async saveProfileAvatar(
+    uuid: string,
+    buffer: ArrayBuffer,
+    fileName: string
+  ): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(
+      `http://${this.bridgeAddr}/bridge/profiles/${encodeURIComponent(uuid)}/avatar?name=${encodeURIComponent(fileName)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: buffer,
+      }
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `保存模型失败 (${res.status})`);
+    }
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async clearProfileAvatar(uuid: string): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles/${encodeURIComponent(uuid)}/avatar`, {
+      method: "DELETE",
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async connect(serverAddr: string, name: string, password = "", uuid = ""): Promise<WelcomeData> {
     this.disconnect();
     if (this.bridgeAddr) {
-      return this.connectViaGoBridge(serverAddr, name, password);
+      return this.connectViaGoBridge(serverAddr, name, password, uuid);
     }
     return this.connectDirectWS(serverAddr, name);
   }
 
-  private async connectViaGoBridge(serverAddr: string, name: string, password: string): Promise<WelcomeData> {
+  private async connectViaGoBridge(
+    serverAddr: string,
+    name: string,
+    password: string,
+    uuid: string
+  ): Promise<WelcomeData> {
     const base = `http://${this.bridgeAddr}`;
     const res = await fetch(`${base}/bridge/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ serverAddr, name, password }),
+      body: JSON.stringify({ serverAddr, name, password, uuid }),
     });
     const body = await res.json();
     if (!res.ok) {
@@ -247,6 +335,17 @@ export class BridgeClient {
         body: JSON.stringify({ roomId }),
       });
     }
+  }
+
+  public getLocalPlainAvatarUrl(plainHash: string): string {
+    return `http://${this.bridgeAddr}/bridge/avatar/local/${encodeURIComponent(plainHash)}`;
+  }
+
+  public async restoreSavedAvatar(): Promise<UploadAvatarResult | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/avatar/restore`, { method: "POST" });
+    if (!res.ok) return null;
+    return (await res.json()) as UploadAvatarResult;
   }
 
   public getAvatarUrl(hash: string, encrypted = false, iv = ""): string {
