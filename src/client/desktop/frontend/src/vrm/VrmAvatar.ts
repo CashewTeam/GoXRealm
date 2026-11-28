@@ -21,6 +21,10 @@ import {
   SYNC_EXPRESSION_PRESETS,
   VmcBonePose,
   VmcFrame,
+  vmcToVrmBonePosition,
+  vmcToVrmBoneRotation,
+  vrmToVmcBonePosition,
+  vrmToVmcBoneRotation,
 } from "./oscVmc";
 import { CharacterAnimator } from "./animations/CharacterAnimator";
 import { LocomotionInput } from "./animations/types";
@@ -880,11 +884,10 @@ export class VrmAvatarController {
   }
 
   /**
-   * Samples current normalized humanoid bones & expressions and packs into standard VMC/OSC bundle
-   * using canonical VRM 1.0 bone orientation so VRM 0.x and VRM 1.0 clients stay mutually consistent.
+   * Samples current normalized humanoid bones & expressions and packs into standard Unity VMC/OSC bundle
+   * so both external VMC receivers and VRM 0.x / VRM 1.0 clients decode identical anatomical poses.
    */
   public sampleVmcBundle(): Uint8Array {
-    const signXZ = this.isVrm0 ? -1 : 1;
     const bones: VmcBonePose[] = [];
     for (const boneName of ALL_VRM_BONES) {
       const node = this.vrm.humanoid.getNormalizedBoneNode(boneName);
@@ -901,8 +904,11 @@ export class VrmAvatarController {
       const p = node.position;
       bones.push({
         bone: boneName,
-        pos: boneName === VRMHumanBoneName.Hips ? [p.x * signXZ, p.y, p.z * signXZ] : [0, 0, 0],
-        rot: [q.x * signXZ, q.y, q.z * signXZ, q.w],
+        pos:
+          boneName === VRMHumanBoneName.Hips
+            ? vrmToVmcBonePosition([p.x, p.y, p.z], this.isVrm0)
+            : [0, 0, 0],
+        rot: vrmToVmcBoneRotation([q.x, q.y, q.z, q.w], this.isVrm0),
       });
     }
 
@@ -931,24 +937,25 @@ export class VrmAvatarController {
   }
 
   /**
-   * Queues incoming canonical VMC frame targets for smooth remote playback.
+   * Queues incoming standard Unity VMC/OSC frame targets for smooth remote playback.
    */
   public applyVmcFrame(frame: VmcFrame): void {
-    const signXZ = this.isVrm0 ? -1 : 1;
     for (const b of frame.bones) {
       let q = this.targetBoneQuats.get(b.bone);
       if (!q) {
         q = new THREE.Quaternion();
         this.targetBoneQuats.set(b.bone, q);
       }
-      q.set(b.rot[0] * signXZ, b.rot[1], b.rot[2] * signXZ, b.rot[3]).normalize();
+      const rot = vmcToVrmBoneRotation(b.rot, this.isVrm0);
+      q.set(rot[0], rot[1], rot[2], rot[3]).normalize();
 
       if (b.bone === VRMHumanBoneName.Hips) {
         if (!this.targetHipsPos) {
           this.targetHipsPos = new THREE.Vector3();
         }
         if (b.pos[0] !== 0 || b.pos[1] !== 0 || b.pos[2] !== 0) {
-          this.targetHipsPos.set(b.pos[0] * signXZ, b.pos[1], b.pos[2] * signXZ);
+          const pos = vmcToVrmBonePosition(b.pos, this.isVrm0);
+          this.targetHipsPos.set(pos[0], pos[1], pos[2]);
         }
       }
     }

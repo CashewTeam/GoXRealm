@@ -15,20 +15,23 @@ function makeNodeMap(bones: VRMHumanBoneName[]) {
 }
 
 describe("ExternalVmcBlender 3-layer blending & timeout fallback", () => {
-  test("upper_body mode overrides upper body bones while preserving Layer 0 legs and hips", () => {
+  test("upper_body mode converts Unity VMC coordinates accurately while preserving Layer 0 legs and hips", () => {
     const blender = new ExternalVmcBlender();
     blender.setBlendMode("upper_body");
 
-    const armQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+    // Standard Unity VMC LeftUpperArm lowered to side has qz > 0; for VRM 1.0 (isVrm0=false)
+    // it must map to negative Z rotation around VRM +Z so the arm lowers instead of raising overhead.
+    const armDownVmc: [number, number, number, number] = [0, 0, 0.574, 0.819];
+    const expectedVrm1ArmQ = new THREE.Quaternion(0, 0, -0.574, 0.819);
     const legQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.7);
     const legLayer0 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -0.25);
 
-    const nodes = makeNodeMap([VRMHumanBoneName.Head, VRMHumanBoneName.RightUpperArm, VRMHumanBoneName.LeftUpperLeg, VRMHumanBoneName.Hips]);
+    const nodes = makeNodeMap([VRMHumanBoneName.Head, VRMHumanBoneName.LeftUpperArm, VRMHumanBoneName.LeftUpperLeg, VRMHumanBoneName.Hips]);
 
     blender.applyFrame(
       {
         bones: [
-          { bone: VRMHumanBoneName.RightUpperArm, pos: [0, 0, 0], rot: [armQ.x, armQ.y, armQ.z, armQ.w] },
+          { bone: VRMHumanBoneName.LeftUpperArm, pos: [0, 0, 0], rot: armDownVmc },
           { bone: VRMHumanBoneName.LeftUpperLeg, pos: [0, 0, 0], rot: [legQ.x, legQ.y, legQ.z, legQ.w] },
           { bone: VRMHumanBoneName.Hips, pos: [0, 1.5, 0], rot: [0, 0, 0, 1] },
         ],
@@ -43,17 +46,40 @@ describe("ExternalVmcBlender 3-layer blending & timeout fallback", () => {
     for (let i = 0; i < 10; i++) {
       // Simulate Layer 0 setting leg rotation every frame
       nodes.get(VRMHumanBoneName.LeftUpperLeg)!.quaternion.copy(legLayer0);
-      nodes.get(VRMHumanBoneName.RightUpperArm)!.quaternion.identity();
+      nodes.get(VRMHumanBoneName.LeftUpperArm)!.quaternion.identity();
       nodes.get(VRMHumanBoneName.Hips)!.position.set(0, 0.9, 0);
       lastRes = blender.blendNodes((b) => nodes.get(b) ?? null, 0.02);
     }
 
     expect(lastRes!.weight).toBeGreaterThan(0.95);
-    expect(nodes.get(VRMHumanBoneName.RightUpperArm)!.quaternion.angleTo(armQ)).toBeLessThan(0.05);
+    expect(nodes.get(VRMHumanBoneName.LeftUpperArm)!.quaternion.angleTo(expectedVrm1ArmQ)).toBeLessThan(0.05);
     // Leg & Hips remain untouched by Layer 1 in upper_body mode
     expect(nodes.get(VRMHumanBoneName.LeftUpperLeg)!.quaternion.angleTo(legLayer0)).toBeLessThan(1e-5);
     expect(nodes.get(VRMHumanBoneName.Hips)!.position.y).toBeCloseTo(0.9, 5);
     expect(lastRes!.blends.get("happy")).toBeGreaterThan(0.7);
+  });
+
+  test("converts standard Unity VMC arm-down to positive Z on VRM 0.x normalized skeleton", () => {
+    const blender = new ExternalVmcBlender();
+    blender.setBlendMode("upper_body");
+
+    const nodes = makeNodeMap([VRMHumanBoneName.LeftUpperArm]);
+    blender.applyFrame(
+      {
+        bones: [{ bone: VRMHumanBoneName.LeftUpperArm, pos: [0, 0, 0], rot: [0, 0, 0.574, 0.819] }],
+        blends: {},
+        applyBlend: false,
+      },
+      true
+    );
+
+    for (let i = 0; i < 10; i++) {
+      nodes.get(VRMHumanBoneName.LeftUpperArm)!.quaternion.identity();
+      blender.blendNodes((b) => nodes.get(b) ?? null, 0.02);
+    }
+    const q = nodes.get(VRMHumanBoneName.LeftUpperArm)!.quaternion;
+    expect(q.z).toBeGreaterThan(0.55);
+    expect(q.w).toBeCloseTo(0.819, 2);
   });
 
   test("full mode overrides lower body & hips and fades back smoothly to Layer 0 after 400ms timeout", () => {

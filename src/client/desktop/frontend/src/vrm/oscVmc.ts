@@ -54,8 +54,19 @@ for (const [pascal, camel] of Object.entries(VRMHumanBoneName)) {
   VMC_TO_VRM_BONE.set(pascal, camel);
   VMC_TO_VRM_BONE.set(camel, camel);
 }
-// Extra Unity HumanBodyBones aliases for thumbs (VRM 0.x / external VMC senders)
+// Standard Unity HumanBodyBones thumb names:
+// Unity has LeftThumbProximal -> LeftThumbIntermediate -> LeftThumbDistal,
+// while VRM 1.0 / @pixiv/three-vrm uses LeftThumbMetacarpal -> LeftThumbProximal -> LeftThumbDistal.
+VRM_TO_VMC_BONE.set(VRMHumanBoneName.LeftThumbMetacarpal, "LeftThumbProximal");
+VRM_TO_VMC_BONE.set(VRMHumanBoneName.LeftThumbProximal, "LeftThumbIntermediate");
+VRM_TO_VMC_BONE.set(VRMHumanBoneName.RightThumbMetacarpal, "RightThumbProximal");
+VRM_TO_VMC_BONE.set(VRMHumanBoneName.RightThumbProximal, "RightThumbIntermediate");
+
+VMC_TO_VRM_BONE.set("LeftThumbMetacarpal", VRMHumanBoneName.LeftThumbMetacarpal);
+VMC_TO_VRM_BONE.set("LeftThumbProximal", VRMHumanBoneName.LeftThumbMetacarpal);
 VMC_TO_VRM_BONE.set("LeftThumbIntermediate", VRMHumanBoneName.LeftThumbProximal);
+VMC_TO_VRM_BONE.set("RightThumbMetacarpal", VRMHumanBoneName.RightThumbMetacarpal);
+VMC_TO_VRM_BONE.set("RightThumbProximal", VRMHumanBoneName.RightThumbMetacarpal);
 VMC_TO_VRM_BONE.set("RightThumbIntermediate", VRMHumanBoneName.RightThumbProximal);
 
 // Standard VRM 1.0 expression preset <-> VMC BlendShape names
@@ -103,12 +114,53 @@ const VMC_TO_VRM_BLEND: Record<string, string> = {
   Fun: "relaxed",
   Relaxed: "relaxed",
   Surprised: "surprised",
+  Neutral: "neutral",
+  LookUp: "lookUp",
+  LookDown: "lookDown",
+  LookLeft: "lookLeft",
+  LookRight: "lookRight",
   A: "aa",
   I: "ih",
   U: "ou",
   E: "ee",
   O: "oh",
 };
+
+const VMC_TO_VRM_BLEND_LOWER: Record<string, string> = Object.fromEntries(
+  Object.entries(VMC_TO_VRM_BLEND).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+/**
+ * Converts a Unity Left-Handed VMC/OSC normalized bone quaternion into Three.js VRM normalized bone space:
+ * - VRM 1.0 (`isVrm0=false`, faces +Z): mirror X axis -> (qx, -qy, -qz, qw)
+ * - VRM 0.x (`isVrm0=true`, internal skeleton faces -Z): mirror Z axis -> (-qx, -qy, qz, qw)
+ */
+export function vmcToVrmBoneRotation(
+  rot: readonly [number, number, number, number],
+  isVrm0: boolean
+): [number, number, number, number] {
+  return isVrm0 ? [-rot[0], -rot[1], rot[2], rot[3]] : [rot[0], -rot[1], -rot[2], rot[3]];
+}
+
+/**
+ * Converts a Unity Left-Handed VMC/OSC bone position into Three.js VRM normalized bone space.
+ */
+export function vmcToVrmBonePosition(
+  pos: readonly [number, number, number],
+  isVrm0: boolean
+): [number, number, number] {
+  return isVrm0 ? [pos[0], pos[1], -pos[2]] : [-pos[0], pos[1], pos[2]];
+}
+
+/**
+ * Converts a Three.js VRM normalized bone quaternion into Unity Left-Handed VMC/OSC wire space.
+ */
+export const vrmToVmcBoneRotation = vmcToVrmBoneRotation;
+
+/**
+ * Converts a Three.js VRM normalized bone position into Unity Left-Handed VMC/OSC wire space.
+ */
+export const vrmToVmcBonePosition = vmcToVrmBonePosition;
 
 export function isCoreBone(bone: VRMHumanBoneName): boolean {
   return CORE_BONE_SET.has(bone);
@@ -262,7 +314,10 @@ function decodeOscMessage(bytes: Uint8Array, target: VmcFrame): void {
     const nameRes = readOscString(bytes, argStart);
     if (!nameRes || nameRes.next + 4 > bytes.length) return;
     const view = new DataView(bytes.buffer, bytes.byteOffset + nameRes.next, 4);
-    const preset = VMC_TO_VRM_BLEND[nameRes.value] ?? nameRes.value;
+    const preset =
+      VMC_TO_VRM_BLEND[nameRes.value] ??
+      VMC_TO_VRM_BLEND_LOWER[nameRes.value.toLowerCase()] ??
+      nameRes.value;
     target.blends[preset] = view.getFloat32(0, false);
   } else if (addr === "/VMC/Ext/Blend/Apply") {
     target.applyBlend = true;

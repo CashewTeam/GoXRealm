@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { VRM, VRMHumanBoneName } from "@pixiv/three-vrm";
 import { VmcBlendMode } from "../bridge/protocol";
-import { VmcFrame } from "./oscVmc";
+import { vmcToVrmBonePosition, vmcToVrmBoneRotation, VmcFrame } from "./oscVmc";
 
 /**
  * Bones overridden in `upper_body` VMC mode so Layer 0 CharacterAnimator keeps
@@ -102,20 +102,21 @@ export class ExternalVmcBlender {
   }
 
   public applyFrame(frame: VmcFrame, isVrm0: boolean): void {
-    const signXZ = isVrm0 ? -1 : 1;
     for (const b of frame.bones) {
       let q = this.boneTargets.get(b.bone);
       if (!q) {
         q = new THREE.Quaternion();
         this.boneTargets.set(b.bone, q);
       }
-      q.set(b.rot[0] * signXZ, b.rot[1], b.rot[2] * signXZ, b.rot[3]).normalize();
+      const rot = vmcToVrmBoneRotation(b.rot, isVrm0);
+      q.set(rot[0], rot[1], rot[2], rot[3]).normalize();
 
       if (b.bone === VRMHumanBoneName.Hips && (b.pos[0] !== 0 || b.pos[1] !== 0 || b.pos[2] !== 0)) {
         if (!this.hipsPosTarget) {
           this.hipsPosTarget = new THREE.Vector3();
         }
-        this.hipsPosTarget.set(b.pos[0] * signXZ, b.pos[1], b.pos[2] * signXZ);
+        const pos = vmcToVrmBonePosition(b.pos, isVrm0);
+        this.hipsPosTarget.set(pos[0], pos[1], pos[2]);
       }
     }
     for (const [k, v] of Object.entries(frame.blends)) {
