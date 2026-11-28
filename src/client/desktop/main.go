@@ -64,6 +64,7 @@ func main() {
 			},
 		})
 		if win != nil {
+			bridge.SetWindow(win)
 			if page := win.Page(); page != nil {
 				page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
 					for _, perm := range req.Permissions {

@@ -31,10 +31,11 @@ type EmbeddedServerStatus struct {
 // embeddedServerHost embeds server/core + transport inside the desktop client process
 // and shares the local client's AvatarCache so local models never create duplicate disk copies.
 type embeddedServerHost struct {
-	mu          sync.Mutex
-	avatarCache *clientcore.AvatarCache
-	cacheDir    string
-	cfg         clientcore.EmbeddedServerConfig
+	mu           sync.Mutex
+	avatarCache  *clientcore.AvatarCache
+	cacheDir     string
+	cfg          clientcore.EmbeddedServerConfig
+	extraPathsFn func() []string
 
 	coreSrv      *servercore.Server
 	gw           *transport.Server
@@ -45,15 +46,16 @@ type embeddedServerHost struct {
 	lastError    string
 }
 
-func newEmbeddedServerHost(avatarCache *clientcore.AvatarCache, cacheDir string, cfg clientcore.EmbeddedServerConfig) *embeddedServerHost {
+func newEmbeddedServerHost(avatarCache *clientcore.AvatarCache, cacheDir string, cfg clientcore.EmbeddedServerConfig, extraPathsFn func() []string) *embeddedServerHost {
 	cfg.Normalize()
 	if cacheDir == "" {
 		cacheDir = filepath.Join(".", "cache", "embedded_server_avatars")
 	}
 	return &embeddedServerHost{
-		avatarCache: avatarCache,
-		cacheDir:    cacheDir,
-		cfg:         cfg,
+		avatarCache:  avatarCache,
+		cacheDir:     cacheDir,
+		cfg:          cfg,
+		extraPathsFn: extraPathsFn,
 	}
 }
 
@@ -70,6 +72,13 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig) (Embedde
 
 	if e.avatarCache != nil {
 		_ = e.avatarCache.EnableConvergentIndex()
+		if e.extraPathsFn != nil {
+			for _, p := range e.extraPathsFn() {
+				if p != "" {
+					_, _, _ = e.avatarCache.IndexLocalFile(p)
+				}
+			}
+		}
 	}
 
 	srvCfg := servercore.DefaultConfig()

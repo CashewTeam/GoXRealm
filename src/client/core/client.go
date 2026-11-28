@@ -412,9 +412,13 @@ func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileN
 		return "", false, errors.New("avatar cache not initialized")
 	}
 
-	// Keep one deduplicated plaintext copy locally indexed by plain SHA-256.
-	if _, _, err := cache.SaveLocal(data); err != nil {
-		return "", false, err
+	// Keep one deduplicated plaintext copy locally indexed by plain SHA-256
+	// (skip writing to cache dir if caller already registered an external sourcePath on disk).
+	plainHash := ComputeSHA256(data)
+	if !cache.HasPlainAccessible(plainHash) {
+		if _, _, err := cache.SaveLocal(data); err != nil {
+			return "", false, err
+		}
 	}
 
 	if len(roomKey) == vrmcrypto.KeySize {

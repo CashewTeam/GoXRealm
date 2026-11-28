@@ -18,6 +18,7 @@ type ClientProfile struct {
 	UUID            string `json:"uuid"`
 	Name            string `json:"name"`
 	LastServerAddr  string `json:"lastServerAddr"`
+	AvatarModelID   string `json:"avatarModelId,omitempty"`
 	AvatarPlainHash string `json:"avatarPlainHash,omitempty"`
 	AvatarFileName  string `json:"avatarFileName,omitempty"`
 	UpdatedAt       int64  `json:"updatedAt,omitempty"`
@@ -25,6 +26,56 @@ type ClientProfile struct {
 
 // ClientConfig is an alias kept for backwards compatibility with callers referencing ClientConfig.
 type ClientConfig = ClientProfile
+
+// SavedModel represents a VRM model registered in the client's model library.
+// Removing a SavedModel only removes this metadata entry and NEVER deletes SourcePath on disk.
+type SavedModel struct {
+	ID         string `json:"id"`
+	Alias      string `json:"alias"`
+	FileName   string `json:"fileName"`
+	SourcePath string `json:"sourcePath,omitempty"`
+	PlainHash  string `json:"plainHash"`
+	FileSize   int64  `json:"fileSize,omitempty"`
+	AddedAt    int64  `json:"addedAt,omitempty"`
+}
+
+func DefaultModelAlias(fileName string) string {
+	base := filepath.Base(strings.TrimSpace(fileName))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "未命名模型"
+	}
+	ext := filepath.Ext(base)
+	if strings.EqualFold(ext, ".vrm") && len(base) > len(ext) {
+		return base[:len(base)-len(ext)]
+	}
+	return base
+}
+
+func (m *SavedModel) Normalize() {
+	m.ID = protocol.NormalizeUUID(m.ID)
+	if m.ID == "" {
+		m.ID = protocol.NewUUIDv4()
+	}
+	m.SourcePath = strings.TrimSpace(m.SourcePath)
+	m.FileName = strings.TrimSpace(m.FileName)
+	if m.FileName == "" && m.SourcePath != "" {
+		m.FileName = filepath.Base(m.SourcePath)
+	}
+	if m.FileName == "" {
+		m.FileName = "avatar.vrm"
+	}
+	m.Alias = strings.TrimSpace(m.Alias)
+	if m.Alias == "" {
+		m.Alias = DefaultModelAlias(m.FileName)
+	}
+	m.PlainHash = strings.ToLower(strings.TrimSpace(m.PlainHash))
+	if !IsValidSHA256(m.PlainHash) {
+		m.PlainHash = ""
+	}
+	if m.AddedAt == 0 {
+		m.AddedAt = time.Now().UnixMilli()
+	}
+}
 
 // EmbeddedServerConfig holds settings for the client's built-in VRM server.
 type EmbeddedServerConfig struct {
@@ -68,10 +119,11 @@ func (c *EmbeddedServerConfig) Normalize() {
 }
 
 // ClientProfileStore holds multiple saved player profiles, tracks the last selected active UUID,
-// and persists optional embedded server configuration.
+// manages the registered VRM model library, and persists optional embedded server configuration.
 type ClientProfileStore struct {
 	ActiveUUID     string                `json:"activeUuid"`
 	Profiles       []ClientProfile       `json:"profiles"`
+	Models         []SavedModel          `json:"models,omitempty"`
 	EmbeddedServer *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
 }
 
@@ -101,10 +153,12 @@ func (c *ClientProfile) Normalize() {
 	if c.LastServerAddr == "" {
 		c.LastServerAddr = "127.0.0.1:25545"
 	}
+	c.AvatarModelID = protocol.NormalizeUUID(c.AvatarModelID)
 	c.AvatarPlainHash = strings.ToLower(strings.TrimSpace(c.AvatarPlainHash))
 	if c.AvatarPlainHash != "" && !IsValidSHA256(c.AvatarPlainHash) {
 		c.AvatarPlainHash = ""
 		c.AvatarFileName = ""
+		c.AvatarModelID = ""
 	}
 	if c.UpdatedAt == 0 {
 		c.UpdatedAt = time.Now().UnixMilli()
@@ -112,12 +166,61 @@ func (c *ClientProfile) Normalize() {
 }
 
 func (s *ClientProfileStore) Normalize() {
+	seenModels := make(map[string]struct{}, len(s.Models))
+	seenHashes := make(map[string]int, len(s.Models))
+	cleanedModels := make([]SavedModel, 0, len(s.Models))
+	for _, m := range s.Models {
+		m.Normalize()
+		if m.PlainHash == "" {
+			continue
+		}
+		if _, dupID := seenModels[m.ID]; dupID {
+			continue
+		}
+		if prevIdx, dupHash := seenHashes[m.PlainHash]; dupHash {
+			// Preserve existing alias, fill SourcePath if missing
+			if cleanedModels[prevIdx].SourcePath == "" && m.SourcePath != "" {
+				cleanedModels[prevIdx].SourcePath = m.SourcePath
+			}
+			continue
+		}
+		seenModels[m.ID] = struct{}{}
+		seenHashes[m.PlainHash] = len(cleanedModels)
+		cleanedModels = append(cleanedModels, m)
+	}
+	s.Models = cleanedModels
+
 	seen := make(map[string]struct{}, len(s.Profiles))
 	cleaned := make([]ClientProfile, 0, len(s.Profiles))
 	for _, p := range s.Profiles {
 		p.Normalize()
 		if _, dup := seen[p.UUID]; dup {
 			continue
+		}
+		// Migrate or synchronize profile's bound avatar against model library
+		if p.AvatarModelID != "" {
+			if idx := s.FindModelIndex(p.AvatarModelID); idx >= 0 {
+				m := s.Models[idx]
+				p.AvatarPlainHash = m.PlainHash
+				p.AvatarFileName = m.FileName
+			} else {
+				p.AvatarModelID = ""
+			}
+		}
+		if p.AvatarModelID == "" && p.AvatarPlainHash != "" {
+			if idx := s.FindModelByPlainHash(p.AvatarPlainHash); idx >= 0 {
+				p.AvatarModelID = s.Models[idx].ID
+			} else {
+				migrated := SavedModel{
+					ID:        protocol.NewUUIDv4(),
+					Alias:     DefaultModelAlias(p.AvatarFileName),
+					FileName:  p.AvatarFileName,
+					PlainHash: p.AvatarPlainHash,
+				}
+				migrated.Normalize()
+				s.Models = append(s.Models, migrated)
+				p.AvatarModelID = migrated.ID
+			}
 		}
 		seen[p.UUID] = struct{}{}
 		cleaned = append(cleaned, p)
@@ -138,6 +241,128 @@ func (s *ClientProfileStore) Normalize() {
 	} else {
 		s.EmbeddedServer.Normalize()
 	}
+}
+
+func (s *ClientProfileStore) FindModelIndex(id string) int {
+	norm := protocol.NormalizeUUID(id)
+	if norm == "" {
+		return -1
+	}
+	for i := range s.Models {
+		if s.Models[i].ID == norm {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *ClientProfileStore) FindModelByPlainHash(plainHash string) int {
+	h := strings.ToLower(strings.TrimSpace(plainHash))
+	if !IsValidSHA256(h) {
+		return -1
+	}
+	for i := range s.Models {
+		if s.Models[i].PlainHash == h {
+			return i
+		}
+	}
+	return -1
+}
+
+// UpsertModel registers or updates a SavedModel (deduplicating by PlainHash or ID).
+func (s *ClientProfileStore) UpsertModel(m SavedModel) SavedModel {
+	m.Normalize()
+	if m.PlainHash == "" {
+		return m
+	}
+	if idx := s.FindModelIndex(m.ID); idx >= 0 {
+		if m.Alias == "" {
+			m.Alias = s.Models[idx].Alias
+		}
+		if m.AddedAt == 0 {
+			m.AddedAt = s.Models[idx].AddedAt
+		}
+		s.Models[idx] = m
+		return m
+	}
+	if idx := s.FindModelByPlainHash(m.PlainHash); idx >= 0 {
+		existing := s.Models[idx]
+		if existing.Alias != "" && strings.TrimSpace(m.Alias) == DefaultModelAlias(m.FileName) {
+			// Keep user's custom alias when re-picking the same model file
+			m.Alias = existing.Alias
+		}
+		m.ID = existing.ID
+		if m.SourcePath == "" {
+			m.SourcePath = existing.SourcePath
+		}
+		if m.FileSize == 0 {
+			m.FileSize = existing.FileSize
+		}
+		m.AddedAt = existing.AddedAt
+		s.Models[idx] = m
+		return m
+	}
+	s.Models = append(s.Models, m)
+	return m
+}
+
+func (s *ClientProfileStore) RenameModel(id, alias string) (SavedModel, bool) {
+	idx := s.FindModelIndex(id)
+	if idx < 0 {
+		return SavedModel{}, false
+	}
+	trimmed := strings.TrimSpace(alias)
+	if trimmed == "" {
+		trimmed = DefaultModelAlias(s.Models[idx].FileName)
+	}
+	s.Models[idx].Alias = trimmed
+	return s.Models[idx], true
+}
+
+func (s *ClientProfileStore) RelocateModel(id, sourcePath, fileName, plainHash string, fileSize int64) (SavedModel, bool) {
+	idx := s.FindModelIndex(id)
+	if idx < 0 {
+		return SavedModel{}, false
+	}
+	m := s.Models[idx]
+	m.SourcePath = strings.TrimSpace(sourcePath)
+	if strings.TrimSpace(fileName) != "" {
+		m.FileName = strings.TrimSpace(fileName)
+	}
+	if h := strings.ToLower(strings.TrimSpace(plainHash)); IsValidSHA256(h) {
+		m.PlainHash = h
+	}
+	if fileSize > 0 {
+		m.FileSize = fileSize
+	}
+	m.Normalize()
+	s.Models[idx] = m
+	for pi := range s.Profiles {
+		if s.Profiles[pi].AvatarModelID == m.ID {
+			s.Profiles[pi].AvatarPlainHash = m.PlainHash
+			s.Profiles[pi].AvatarFileName = m.FileName
+		}
+	}
+	return m, true
+}
+
+// RemoveModel removes ONLY the model entry from client_config.json and clears profile
+// references to it. It NEVER deletes any file on disk.
+func (s *ClientProfileStore) RemoveModel(id string) (SavedModel, bool) {
+	idx := s.FindModelIndex(id)
+	if idx < 0 {
+		return SavedModel{}, false
+	}
+	removed := s.Models[idx]
+	s.Models = append(s.Models[:idx], s.Models[idx+1:]...)
+	for i := range s.Profiles {
+		if s.Profiles[i].AvatarModelID == removed.ID {
+			s.Profiles[i].AvatarModelID = ""
+			s.Profiles[i].AvatarPlainHash = ""
+			s.Profiles[i].AvatarFileName = ""
+		}
+	}
+	return removed, true
 }
 
 func (s *ClientProfileStore) FindIndex(uuid string) int {

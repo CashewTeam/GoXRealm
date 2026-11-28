@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,17 +16,21 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/egoist/mygo"
 
 	clientcore "vrmlanserver/src/client/core"
 	"vrmlanserver/src/shared/protocol"
 )
 
 // localBridge runs on 127.0.0.1:<ephemeralPort> so the Three.js WebView talks
-// directly to the shared Go client/core for profiles, signaling, VRM cache, and realtime binary frames.
+// directly to the shared Go client/core for profiles, models, signaling, VRM cache, and realtime binary frames.
 type localBridge struct {
 	client     *clientcore.Client
 	configPath string
 	embedded   *embeddedServerHost
+
+	winMu      sync.Mutex
+	win        *mygo.Window
 
 	cfgMu      sync.Mutex
 	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
@@ -166,8 +171,39 @@ func newLocalBridge(configPath string) *localBridge {
 		b.client.AvatarCache(),
 		filepath.Join(".", "cache", "embedded_server_avatars"),
 		embCfg,
+		func() []string {
+			b.cfgMu.Lock()
+			defer b.cfgMu.Unlock()
+			st := b.loadStoreLocked()
+			paths := make([]string, 0, len(st.Models))
+			for _, m := range st.Models {
+				if m.SourcePath != "" {
+					paths = append(paths, m.SourcePath)
+				}
+			}
+			return paths
+		},
 	)
+	if cache := b.client.AvatarCache(); cache != nil {
+		for _, m := range store.Models {
+			if m.SourcePath != "" && m.PlainHash != "" {
+				cache.RegisterExternalPath(m.PlainHash, m.SourcePath)
+			}
+		}
+	}
 	return b
+}
+
+func (b *localBridge) SetWindow(w *mygo.Window) {
+	b.winMu.Lock()
+	b.win = w
+	b.winMu.Unlock()
+}
+
+func (b *localBridge) getWindow() *mygo.Window {
+	b.winMu.Lock()
+	defer b.winMu.Unlock()
+	return b.win
 }
 
 func (b *localBridge) Start() (string, error) {
@@ -184,6 +220,14 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("DELETE /bridge/profiles/{uuid}", b.handleProfileDelete)
 	mux.HandleFunc("POST /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarSave)
 	mux.HandleFunc("DELETE /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarClear)
+
+	mux.HandleFunc("GET /bridge/models", b.handleModelsGet)
+	mux.HandleFunc("POST /bridge/models/pick", b.handleModelsPick)
+	mux.HandleFunc("POST /bridge/models/import", b.handleModelImport)
+	mux.HandleFunc("PUT /bridge/models/{id}", b.handleModelRename)
+	mux.HandleFunc("POST /bridge/models/{id}/relocate", b.handleModelRelocate)
+	mux.HandleFunc("POST /bridge/models/{id}/select", b.handleModelSelect)
+	mux.HandleFunc("DELETE /bridge/models/{id}", b.handleModelRemove)
 
 	mux.HandleFunc("GET /bridge/embedded-server/status", b.handleEmbeddedServerStatus)
 	mux.HandleFunc("PUT /bridge/embedded-server/config", b.handleEmbeddedServerConfig)
@@ -264,10 +308,64 @@ type profileView struct {
 	UUID            string `json:"uuid"`
 	Name            string `json:"name"`
 	LastServerAddr  string `json:"lastServerAddr"`
+	AvatarModelID   string `json:"avatarModelId,omitempty"`
+	AvatarAlias     string `json:"avatarAlias,omitempty"`
 	AvatarPlainHash string `json:"avatarPlainHash,omitempty"`
 	AvatarFileName  string `json:"avatarFileName,omitempty"`
 	HasCachedAvatar bool   `json:"hasCachedAvatar"`
 	UpdatedAt       int64  `json:"updatedAt,omitempty"`
+}
+
+type modelView struct {
+	ID         string `json:"id"`
+	Alias      string `json:"alias"`
+	FileName   string `json:"fileName"`
+	SourcePath string `json:"sourcePath,omitempty"`
+	PlainHash  string `json:"plainHash"`
+	FileSize   int64  `json:"fileSize,omitempty"`
+	AddedAt    int64  `json:"addedAt,omitempty"`
+	Available  bool   `json:"available"`
+}
+
+func (b *localBridge) modelAvailable(m clientcore.SavedModel) bool {
+	if m.SourcePath != "" {
+		if info, err := os.Stat(m.SourcePath); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	if cache := b.client.AvatarCache(); cache != nil && m.PlainHash != "" {
+		return cache.HasLocal(m.PlainHash)
+	}
+	return false
+}
+
+func (b *localBridge) readModelBytes(store clientcore.ClientProfileStore, modelID, plainHash string) ([]byte, string, error) {
+	var m clientcore.SavedModel
+	found := false
+	if modelID != "" {
+		if idx := store.FindModelIndex(modelID); idx >= 0 {
+			m = store.Models[idx]
+			found = true
+		}
+	}
+	if !found && plainHash != "" {
+		if idx := store.FindModelByPlainHash(plainHash); idx >= 0 {
+			m = store.Models[idx]
+			found = true
+		}
+	}
+	cache := b.client.AvatarCache()
+	if cache != nil {
+		data, err := cache.ReadPlainByPathOrHash(plainHash, m.SourcePath)
+		if err == nil {
+			name := m.FileName
+			if name == "" {
+				name = "avatar.vrm"
+			}
+			return data, name, nil
+		}
+	}
+	return nil, "", os.ErrNotExist
 }
 
 func (b *localBridge) loadStoreLocked() clientcore.ClientProfileStore {
@@ -284,18 +382,41 @@ func (b *localBridge) buildStoreResponseLocked(store clientcore.ClientProfileSto
 	if store.FindIndex(b.activeUUID) < 0 {
 		b.activeUUID = store.ActiveUUID
 	}
+	modelViews := make([]modelView, 0, len(store.Models))
+	modelAliasMap := make(map[string]string, len(store.Models))
+	modelAvailMap := make(map[string]bool, len(store.Models))
+	for _, m := range store.Models {
+		avail := b.modelAvailable(m)
+		modelViews = append(modelViews, modelView{
+			ID:         m.ID,
+			Alias:      m.Alias,
+			FileName:   m.FileName,
+			SourcePath: m.SourcePath,
+			PlainHash:  m.PlainHash,
+			FileSize:   m.FileSize,
+			AddedAt:    m.AddedAt,
+			Available:  avail,
+		})
+		modelAliasMap[m.ID] = m.Alias
+		modelAvailMap[m.ID] = avail
+	}
+
 	views := make([]profileView, 0, len(store.Profiles))
 	for _, p := range store.Profiles {
 		hasCached := false
-		if p.AvatarPlainHash != "" {
-			if _, err := b.client.ReadLocalPlainAvatar(p.AvatarPlainHash); err == nil {
-				hasCached = true
+		if p.AvatarModelID != "" && modelAvailMap[p.AvatarModelID] {
+			hasCached = true
+		} else if p.AvatarPlainHash != "" {
+			if cache := b.client.AvatarCache(); cache != nil {
+				hasCached = cache.HasPlainAccessible(p.AvatarPlainHash)
 			}
 		}
 		views = append(views, profileView{
 			UUID:            p.UUID,
 			Name:            p.Name,
 			LastServerAddr:  p.LastServerAddr,
+			AvatarModelID:   p.AvatarModelID,
+			AvatarAlias:     modelAliasMap[p.AvatarModelID],
 			AvatarPlainHash: p.AvatarPlainHash,
 			AvatarFileName:  p.AvatarFileName,
 			HasCachedAvatar: hasCached,
@@ -305,6 +426,7 @@ func (b *localBridge) buildStoreResponseLocked(store clientcore.ClientProfileSto
 	return map[string]any{
 		"activeUuid": b.activeUUID,
 		"profiles":   views,
+		"models":     modelViews,
 	}
 }
 
@@ -431,21 +553,28 @@ func (b *localBridge) handleProfileAvatarSave(w http.ResponseWriter, r *http.Req
 
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
+	savedModel := store.UpsertModel(clientcore.SavedModel{
+		FileName:  fileName,
+		PlainHash: plainHash,
+		FileSize:  int64(len(data)),
+	})
 	idx := store.FindIndex(targetUUID)
 	if idx < 0 {
 		idx = store.FindIndex(b.activeUUID)
 	}
 	if idx >= 0 {
 		p := store.Profiles[idx]
+		p.AvatarModelID = savedModel.ID
 		p.AvatarPlainHash = plainHash
 		p.AvatarFileName = fileName
 		store.UpsertProfile(p)
-		_ = clientcore.SaveProfileStore(b.configPath, store)
 	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
 
 	resp["plainHash"] = plainHash
+	resp["modelId"] = savedModel.ID
 	resp["fileName"] = fileName
 	resp["size"] = len(data)
 	writeBridgeJSON(w, http.StatusOK, resp)
@@ -457,6 +586,7 @@ func (b *localBridge) handleProfileAvatarClear(w http.ResponseWriter, r *http.Re
 	store := b.loadStoreLocked()
 	if idx := store.FindIndex(targetUUID); idx >= 0 {
 		p := store.Profiles[idx]
+		p.AvatarModelID = ""
 		p.AvatarPlainHash = ""
 		p.AvatarFileName = ""
 		store.UpsertProfile(p)
@@ -464,6 +594,279 @@ func (b *localBridge) handleProfileAvatarClear(w http.ResponseWriter, r *http.Re
 	}
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelsGet(w http.ResponseWriter, r *http.Request) {
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelsPick(w http.ResponseWriter, r *http.Request) {
+	const maxModelBytes = 100 * 1024 * 1024
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:   b.getWindow(),
+		Title:    "选择 VRM 模型添加到模型库（保留原位置不复制）",
+		Multiple: true,
+		Filters: []mygo.FileFilter{
+			{Name: "VRM 模型 (*.vrm)", Extensions: []string{"vrm"}},
+		},
+	})
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(paths) == 0 {
+		b.cfgMu.Lock()
+		store := b.loadStoreLocked()
+		resp := b.buildStoreResponseLocked(store)
+		b.cfgMu.Unlock()
+		resp["canceled"] = true
+		resp["addedCount"] = 0
+		writeBridgeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	addedCount := 0
+	var skipped []string
+	cache := b.client.AvatarCache()
+
+	for _, p := range paths {
+		info, statErr := os.Stat(p)
+		if statErr != nil || info.IsDir() {
+			skipped = append(skipped, filepath.Base(p)+": 无法读取文件")
+			continue
+		}
+		if info.Size() > maxModelBytes {
+			skipped = append(skipped, filepath.Base(p)+": 超过 100MB 限制")
+			continue
+		}
+		data, readErr := os.ReadFile(p)
+		if readErr != nil {
+			skipped = append(skipped, filepath.Base(p)+": 读取失败")
+			continue
+		}
+		plainHash := clientcore.ComputeSHA256(data)
+		fileName := filepath.Base(p)
+		store.UpsertModel(clientcore.SavedModel{
+			Alias:      clientcore.DefaultModelAlias(fileName),
+			FileName:   fileName,
+			SourcePath: p,
+			PlainHash:  plainHash,
+			FileSize:   info.Size(),
+		})
+		if cache != nil {
+			cache.RegisterExternalPath(plainHash, p)
+		}
+		addedCount++
+	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+
+	resp["canceled"] = false
+	resp["addedCount"] = addedCount
+	if len(skipped) > 0 {
+		resp["skipped"] = skipped
+	}
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelImport(w http.ResponseWriter, r *http.Request) {
+	const maxUploadBytes = 100 * 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxUploadBytes+1))
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading vrm body"})
+		return
+	}
+	if int64(len(data)) > maxUploadBytes {
+		writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "vrm file exceeds 100MB limit"})
+		return
+	}
+	fileName := r.URL.Query().Get("name")
+	if fileName == "" {
+		fileName = "avatar.vrm"
+	}
+	plainHash, err := b.client.SaveLocalPlainAvatar(data)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	saved := store.UpsertModel(clientcore.SavedModel{
+		Alias:     clientcore.DefaultModelAlias(fileName),
+		FileName:  fileName,
+		PlainHash: plainHash,
+		FileSize:  int64(len(data)),
+	})
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+
+	resp["modelId"] = saved.ID
+	resp["plainHash"] = plainHash
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelRename(w http.ResponseWriter, r *http.Request) {
+	id := protocol.NormalizeUUID(r.PathValue("id"))
+	var req struct {
+		Alias string `json:"alias"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if _, ok := store.RenameModel(id, req.Alias); !ok {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
+		return
+	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelRelocate(w http.ResponseWriter, r *http.Request) {
+	const maxModelBytes = 100 * 1024 * 1024
+	id := protocol.NormalizeUUID(r.PathValue("id"))
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:   b.getWindow(),
+		Title:    "重新定位本地 VRM 模型文件",
+		Multiple: false,
+		Filters: []mygo.FileFilter{
+			{Name: "VRM 模型 (*.vrm)", Extensions: []string{"vrm"}},
+		},
+	})
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(paths) == 0 {
+		b.cfgMu.Lock()
+		store := b.loadStoreLocked()
+		resp := b.buildStoreResponseLocked(store)
+		b.cfgMu.Unlock()
+		resp["canceled"] = true
+		writeBridgeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	p := paths[0]
+	info, statErr := os.Stat(p)
+	if statErr != nil || info.IsDir() {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法读取所选文件"})
+		return
+	}
+	if info.Size() > maxModelBytes {
+		writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "vrm file exceeds 100MB limit"})
+		return
+	}
+	data, readErr := os.ReadFile(p)
+	if readErr != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": readErr.Error()})
+		return
+	}
+	plainHash := clientcore.ComputeSHA256(data)
+	fileName := filepath.Base(p)
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	updated, ok := store.RelocateModel(id, p, fileName, plainHash, info.Size())
+	if !ok {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
+		return
+	}
+	if cache := b.client.AvatarCache(); cache != nil {
+		cache.RegisterExternalPath(updated.PlainHash, updated.SourcePath)
+	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+
+	resp["canceled"] = false
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelRemove(w http.ResponseWriter, r *http.Request) {
+	id := protocol.NormalizeUUID(r.PathValue("id"))
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	removed, ok := store.RemoveModel(id)
+	if !ok {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
+		return
+	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	if cache := b.client.AvatarCache(); cache != nil && removed.SourcePath != "" {
+		// Remove only from in-memory index; NEVER delete the user's file on disk.
+		cache.UnindexExternalPath(removed.SourcePath)
+	}
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelSelect(w http.ResponseWriter, r *http.Request) {
+	id := protocol.NormalizeUUID(r.PathValue("id"))
+	wearNow := r.URL.Query().Get("wear") == "1" || r.URL.Query().Get("wear") == "true"
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	mIdx := store.FindModelIndex(id)
+	if mIdx < 0 {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
+		return
+	}
+	m := store.Models[mIdx]
+	data, _, readErr := b.readModelBytes(store, m.ID, m.PlainHash)
+	if readErr != nil {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "原模型文件已缺失，请先重新定位或移除"})
+		return
+	}
+	if m.SourcePath != "" {
+		if cache := b.client.AvatarCache(); cache != nil {
+			cache.RegisterExternalPath(m.PlainHash, m.SourcePath)
+		}
+	}
+	if idx := store.FindIndex(b.activeUUID); idx >= 0 {
+		p := store.Profiles[idx]
+		p.AvatarModelID = m.ID
+		p.AvatarPlainHash = m.PlainHash
+		p.AvatarFileName = m.FileName
+		store.UpsertProfile(p)
+		_ = clientcore.SaveProfileStore(b.configPath, store)
+	}
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+
+	if wearNow && b.client.IsConnected() {
+		hash, uploaded, upErr := b.client.UploadAndAnnounceAvatar(r.Context(), data, m.FileName)
+		if upErr != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": upErr.Error()})
+			return
+		}
+		resp["hash"] = hash
+		resp["uploaded"] = uploaded
+	}
+	resp["plainHash"] = m.PlainHash
+	resp["modelId"] = m.ID
+	resp["alias"] = m.Alias
+	resp["fileName"] = m.FileName
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
@@ -690,13 +1093,19 @@ func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request)
 	if saveErr == nil && plainHash != "" {
 		b.cfgMu.Lock()
 		store := b.loadStoreLocked()
+		savedModel := store.UpsertModel(clientcore.SavedModel{
+			FileName:  fileName,
+			PlainHash: plainHash,
+			FileSize:  int64(len(data)),
+		})
 		if idx := store.FindIndex(b.activeUUID); idx >= 0 {
 			p := store.Profiles[idx]
+			p.AvatarModelID = savedModel.ID
 			p.AvatarPlainHash = plainHash
 			p.AvatarFileName = fileName
 			store.UpsertProfile(p)
-			_ = clientcore.SaveProfileStore(b.configPath, store)
 		}
+		_ = clientcore.SaveProfileStore(b.configPath, store)
 		b.cfgMu.Unlock()
 	}
 
@@ -717,21 +1126,25 @@ func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request)
 func (b *localBridge) handleAvatarRestore(w http.ResponseWriter, r *http.Request) {
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
-	var plainHash, fileName string
+	var modelID, plainHash, fileName string
 	if idx := store.FindIndex(b.activeUUID); idx >= 0 {
+		modelID = store.Profiles[idx].AvatarModelID
 		plainHash = store.Profiles[idx].AvatarPlainHash
 		fileName = store.Profiles[idx].AvatarFileName
 	}
+	data, foundName, err := b.readModelBytes(store, modelID, plainHash)
 	b.cfgMu.Unlock()
 
-	if plainHash == "" {
+	if plainHash == "" && modelID == "" {
 		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "no saved avatar"})
 		return
 	}
-	data, err := b.client.ReadLocalPlainAvatar(plainHash)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "saved avatar cache missing"})
 		return
+	}
+	if fileName == "" {
+		fileName = foundName
 	}
 	if fileName == "" {
 		fileName = "saved_avatar.vrm"
@@ -752,7 +1165,10 @@ func (b *localBridge) handleAvatarRestore(w http.ResponseWriter, r *http.Request
 
 func (b *localBridge) handleAvatarLocalGet(w http.ResponseWriter, r *http.Request) {
 	plainHash := strings.ToLower(r.PathValue("hash"))
-	data, err := b.client.ReadLocalPlainAvatar(plainHash)
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	data, _, err := b.readModelBytes(store, "", plainHash)
+	b.cfgMu.Unlock()
 	if err != nil {
 		http.Error(w, "local avatar not found", http.StatusNotFound)
 		return

@@ -38,6 +38,7 @@ type AvatarCache struct {
 	mu                sync.RWMutex
 	convergentIndexed bool
 	blobIndex         map[string]blobIndexEntry
+	plainPaths        map[string]string // plainHash -> plainPath (for external library files)
 	onBlobIndexed     func(blobHash string)
 }
 
@@ -53,7 +54,8 @@ func NewAvatarCache(dir string) (*AvatarCache, error) {
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
-		blobIndex: make(map[string]blobIndexEntry),
+		blobIndex:  make(map[string]blobIndexEntry),
+		plainPaths: make(map[string]string),
 	}, nil
 }
 
@@ -96,11 +98,22 @@ func (a *AvatarCache) SetOnBlobIndexed(fn func(blobHash string)) {
 }
 
 // EnableConvergentIndex enables automatic indexing of local plaintext VRM files into
-// their convergent ciphertext blobHash and scans existing files in the client cache dir.
+// their convergent ciphertext blobHash and scans existing files in the client cache dir
+// as well as all registered external model paths.
 func (a *AvatarCache) EnableConvergentIndex() error {
 	a.mu.Lock()
 	a.convergentIndexed = true
+	extPaths := make([]string, 0, len(a.plainPaths))
+	for _, p := range a.plainPaths {
+		if p != "" {
+			extPaths = append(extPaths, p)
+		}
+	}
 	a.mu.Unlock()
+
+	for _, p := range extPaths {
+		_, _, _ = a.IndexLocalFile(p)
+	}
 
 	entries, err := os.ReadDir(a.dir)
 	if err != nil {
@@ -138,6 +151,7 @@ func (a *AvatarCache) indexPlainBytes(path string, data []byte) (plainHash, blob
 		plainPath:  path,
 		cipherSize: int64(len(ct)),
 	}
+	a.plainPaths[plainHash] = path
 	cb := a.onBlobIndexed
 	a.mu.Unlock()
 
@@ -145,6 +159,89 @@ func (a *AvatarCache) indexPlainBytes(path string, data []byte) (plainHash, blob
 		cb(blobHash)
 	}
 	return plainHash, blobHash, nil
+}
+
+// RegisterExternalPath records plainHash -> sourcePath and, if convergent indexing is active,
+// also updates the blobIndex so embedded server serves directly without copying into cache dir.
+func (a *AvatarCache) RegisterExternalPath(plainHash, sourcePath string) {
+	plainHash = strings.ToLower(strings.TrimSpace(plainHash))
+	sourcePath = strings.TrimSpace(sourcePath)
+	if !IsValidSHA256(plainHash) || sourcePath == "" {
+		return
+	}
+	a.mu.Lock()
+	a.plainPaths[plainHash] = sourcePath
+	indexed := a.convergentIndexed
+	a.mu.Unlock()
+	if indexed {
+		_, _, _ = a.IndexLocalFile(sourcePath)
+	}
+}
+
+// UnindexExternalPath removes path from the in-memory index (only if it is an external path,
+// never touching files inside client_avatars/). Does NOT delete any file on disk.
+func (a *AvatarCache) UnindexExternalPath(sourcePath string) {
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" {
+		return
+	}
+	absDir, _ := filepath.Abs(a.dir)
+	absSrc, _ := filepath.Abs(sourcePath)
+	if absDir != "" && strings.HasPrefix(strings.ToLower(absSrc), strings.ToLower(absDir)) {
+		return
+	}
+	a.mu.Lock()
+	for bh, entry := range a.blobIndex {
+		if entry.plainPath == sourcePath {
+			delete(a.blobIndex, bh)
+		}
+	}
+	for ph, p := range a.plainPaths {
+		if p == sourcePath {
+			delete(a.plainPaths, ph)
+		}
+	}
+	a.mu.Unlock()
+}
+
+// HasPlainAccessible checks whether plainHash can be read from an external sourcePath or cache dir.
+func (a *AvatarCache) HasPlainAccessible(plainHash string) bool {
+	plainHash = strings.ToLower(strings.TrimSpace(plainHash))
+	if !IsValidSHA256(plainHash) {
+		return false
+	}
+	a.mu.RLock()
+	extPath := a.plainPaths[plainHash]
+	a.mu.RUnlock()
+	if extPath != "" {
+		if _, err := os.Stat(extPath); err == nil {
+			return true
+		}
+	}
+	return a.HasLocal(plainHash)
+}
+
+// ReadPlainByPathOrHash reads raw VRM bytes from sourcePath (or registered external path),
+// falling back to client_avatars/<plainHash>.vrm.
+func (a *AvatarCache) ReadPlainByPathOrHash(plainHash, sourcePath string) ([]byte, error) {
+	plainHash = strings.ToLower(strings.TrimSpace(plainHash))
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" && plainHash != "" {
+		a.mu.RLock()
+		sourcePath = a.plainPaths[plainHash]
+		a.mu.RUnlock()
+	}
+	if sourcePath != "" {
+		if data, err := os.ReadFile(sourcePath); err == nil {
+			if plainHash == "" || ComputeSHA256(data) == plainHash {
+				return data, nil
+			}
+		}
+	}
+	if IsValidSHA256(plainHash) {
+		return os.ReadFile(a.Path(plainHash))
+	}
+	return nil, os.ErrNotExist
 }
 
 // SharedPlainCount returns the number of locally indexed plaintext avatars available to an embedded server.

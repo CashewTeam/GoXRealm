@@ -169,6 +169,70 @@ export class BridgeClient {
     return (await res.json()) as EmbeddedServerStatus;
   }
 
+  public async pickModels(): Promise<
+    (ClientProfileStore & { canceled?: boolean; addedCount?: number; skipped?: string[] }) | null
+  > {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/models/pick`, { method: "POST" });
+    if (!res.ok) return null;
+    return await res.json();
+  }
+
+  public async renameModel(id: string, alias: string): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/models/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ alias }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async relocateModel(id: string): Promise<(ClientProfileStore & { canceled?: boolean }) | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/models/${encodeURIComponent(id)}/relocate`, {
+      method: "POST",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  }
+
+  public async removeModel(id: string): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/models/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async selectModel(
+    id: string,
+    wearNow = false
+  ): Promise<
+    | (ClientProfileStore & {
+        plainHash?: string;
+        modelId?: string;
+        alias?: string;
+        fileName?: string;
+        hash?: string;
+        uploaded?: boolean;
+      })
+    | null
+  > {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(
+      `http://${this.bridgeAddr}/bridge/models/${encodeURIComponent(id)}/select${wearNow ? "?wear=1" : ""}`,
+      { method: "POST" }
+    );
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(body.error || `切换模型失败 (${res.status})`);
+    }
+    return body;
+  }
+
   public async connect(serverAddr: string, name: string, password = "", uuid = ""): Promise<WelcomeData> {
     this.disconnect();
     if (this.bridgeAddr) {

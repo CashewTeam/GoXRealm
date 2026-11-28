@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -582,5 +583,115 @@ func TestEmbeddedServerZeroDuplicateAvatarCache(t *testing.T) {
 	gotBByC, _, err := cliC.GetAvatarBytes(ctx, evB.AvatarHash, evB.Encrypted, evB.IV)
 	if err != nil || !bytes.Equal(gotBByC, vrmB) {
 		t.Fatalf("cliC download B via host provider failed: match=%v err=%v", bytes.Equal(gotBByC, vrmB), err)
+	}
+}
+
+func TestModelLibraryCRUDAndNeverDeletesSourceFile(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "client_config.json")
+	clientCacheDir := filepath.Join(tmp, "client_avatars")
+	embSrvDir := filepath.Join(tmp, "embedded_server_avatars")
+
+	// User's original VRM stored outside client cache
+	sourceDir := filepath.Join(tmp, "UserVRMFolder")
+	if err := os.MkdirAll(sourceDir, 0o755); err != nil {
+		t.Fatalf("mkdir source: %v", err)
+	}
+	sourcePath := filepath.Join(sourceDir, "MyCoolAvatar.vrm")
+	vrmBytes := bytes.Repeat([]byte("USER-ORIGINAL-VRM-FILE-"), 1024)
+	if err := os.WriteFile(sourcePath, vrmBytes, 0o644); err != nil {
+		t.Fatalf("write source vrm: %v", err)
+	}
+	plainHash := clientcore.ComputeSHA256(vrmBytes)
+
+	store, err := clientcore.LoadOrCreateProfileStore(cfgPath)
+	if err != nil {
+		t.Fatalf("load store: %v", err)
+	}
+	saved := store.UpsertModel(clientcore.SavedModel{
+		FileName:   "MyCoolAvatar.vrm",
+		SourcePath: sourcePath,
+		PlainHash:  plainHash,
+		FileSize:   int64(len(vrmBytes)),
+	})
+	if saved.Alias != "MyCoolAvatar" || len(store.Models) != 1 {
+		t.Fatalf("unexpected default alias or count: %+v", saved)
+	}
+
+	// Rename alias
+	renamed, ok := store.RenameModel(saved.ID, "我的常用主形象")
+	if !ok || renamed.Alias != "我的常用主形象" {
+		t.Fatalf("rename model failed: ok=%v m=%+v", ok, renamed)
+	}
+
+	// Bind to active profile and persist
+	active := store.ActiveProfile()
+	active.AvatarModelID = saved.ID
+	active.AvatarPlainHash = saved.PlainHash
+	active.AvatarFileName = saved.FileName
+	store.UpsertProfile(active)
+	if err := clientcore.SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("save store: %v", err)
+	}
+
+	reloaded, err := clientcore.LoadOrCreateProfileStore(cfgPath)
+	if err != nil || len(reloaded.Models) != 1 || reloaded.Models[0].Alias != "我的常用主形象" {
+		t.Fatalf("reload models mismatch: %+v err=%v", reloaded.Models, err)
+	}
+
+	// Verify uploading via external sourcePath keeps 0 files in client_avatars AND 0 files in embedded server
+	host := clientcore.NewClient(clientcore.Callbacks{})
+	_ = host.SetAvatarCacheDir(clientCacheDir)
+	host.AvatarCache().RegisterExternalPath(plainHash, sourcePath)
+	_ = host.AvatarCache().EnableConvergentIndex()
+
+	srvCfg := servercore.DefaultConfig()
+	srvCfg.ListenAddr = "127.0.0.1:0"
+	srvCfg.AvatarCacheDir = embSrvDir
+	srvCfg.EnableLANDiscovery = false
+	srv := servercore.NewServer(srvCfg)
+	srv.SetAvatarPlainProvider(host.AvatarCache())
+
+	gw := transport.NewServer(srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("start gw: %v", err)
+	}
+	defer gw.Stop(context.Background())
+
+	if _, err := host.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "LibHost",
+		ClientType: protocol.ClientTypeDesktop,
+	}); err != nil {
+		t.Fatalf("host connect: %v", err)
+	}
+	defer host.Disconnect()
+
+	readBytes, err := host.AvatarCache().ReadPlainByPathOrHash(plainHash, sourcePath)
+	if err != nil || !bytes.Equal(readBytes, vrmBytes) {
+		t.Fatalf("read plain by path failed: %v", err)
+	}
+	if _, uploaded, err := host.UploadAndAnnounceAvatar(ctx, readBytes, "MyCoolAvatar.vrm"); err != nil || uploaded {
+		t.Fatalf("expected instant zero-dup upload using external sourcePath, uploaded=%v err=%v", uploaded, err)
+	}
+	if entries, _ := os.ReadDir(clientCacheDir); len(entries) != 0 {
+		t.Fatalf("expected 0 duplicate copies in client_avatars when sourcePath is valid, got %d", len(entries))
+	}
+	if cnt, _ := srv.AvatarStore().Stats(); cnt != 0 {
+		t.Fatalf("expected 0 duplicate ciphertexts in embedded server, got %d", cnt)
+	}
+
+	// Remove from model library -> clears metadata & profile binding, NEVER deletes sourcePath!
+	removed, ok := reloaded.RemoveModel(saved.ID)
+	if !ok || len(reloaded.Models) != 0 || removed.SourcePath != sourcePath {
+		t.Fatalf("remove model failed: ok=%v len=%d", ok, len(reloaded.Models))
+	}
+	if p := reloaded.ActiveProfile(); p.AvatarModelID != "" || p.AvatarPlainHash != "" {
+		t.Fatalf("expected profile avatar reference cleared on model remove, got %+v", p)
+	}
+	if _, statErr := os.Stat(sourcePath); statErr != nil {
+		t.Fatalf("CRITICAL: original VRM file on disk must NOT be deleted when removing from library: %v", statErr)
 	}
 }

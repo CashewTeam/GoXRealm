@@ -14,10 +14,23 @@ export interface Transform {
   rot: [number, number, number, number];
 }
 
+export interface SavedModel {
+  id: string;
+  alias: string;
+  fileName: string;
+  sourcePath?: string;
+  plainHash: string;
+  fileSize?: number;
+  addedAt?: number;
+  available: boolean;
+}
+
 export interface ClientProfile {
   uuid: string;
   name: string;
   lastServerAddr: string;
+  avatarModelId?: string;
+  avatarAlias?: string;
   avatarPlainHash?: string;
   avatarFileName?: string;
   hasCachedAvatar: boolean;
@@ -27,6 +40,7 @@ export interface ClientProfile {
 export interface ClientProfileStore {
   activeUuid: string;
   profiles: ClientProfile[];
+  models?: SavedModel[];
   embeddedServer?: EmbeddedServerConfig;
 }
 

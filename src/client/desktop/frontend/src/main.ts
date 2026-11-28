@@ -19,6 +19,7 @@ const btnDelConfirm = document.getElementById("btn-del-confirm") as HTMLButtonEl
 const inputName = document.getElementById("input-name") as HTMLInputElement;
 const inputUuid = document.getElementById("input-uuid") as HTMLInputElement;
 const loginAvatarName = document.getElementById("login-avatar-name")!;
+const btnLoginModels = document.getElementById("btn-login-models") as HTMLButtonElement;
 const btnLoginVrm = document.getElementById("btn-login-vrm") as HTMLButtonElement;
 const btnLoginVrmClear = document.getElementById("btn-login-vrm-clear") as HTMLButtonElement;
 const fileLoginVrm = document.getElementById("file-login-vrm") as HTMLInputElement;
@@ -56,7 +57,13 @@ const btnRoomCreate = document.getElementById("btn-room-create") as HTMLButtonEl
 const btnDisconnect = document.getElementById("btn-disconnect")!;
 
 const btnImportVrm = document.getElementById("btn-import-vrm") as HTMLButtonElement;
+const btnHudModels = document.getElementById("btn-hud-models") as HTMLButtonElement;
 const btnImportVrma = document.getElementById("btn-import-vrma") as HTMLButtonElement;
+const modelLibraryModal = document.getElementById("model-library-modal")!;
+const btnModelAdd = document.getElementById("btn-model-add") as HTMLButtonElement;
+const btnModelClose = document.getElementById("btn-model-close") as HTMLButtonElement;
+const modelLibraryFeedback = document.getElementById("model-library-feedback")!;
+const modelLibraryList = document.getElementById("model-library-list")!;
 const fileVrm = document.getElementById("file-vrm") as HTMLInputElement;
 const fileVrma = document.getElementById("file-vrma") as HTMLInputElement;
 const vrmaControls = document.getElementById("vrma-controls")!;
@@ -201,8 +208,11 @@ function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = fal
   }
   inputUuid.value = active.uuid;
 
-  if (active.hasCachedAvatar && active.avatarFileName) {
-    loginAvatarName.textContent = active.avatarFileName;
+  if (active.hasCachedAvatar && (active.avatarAlias || active.avatarFileName)) {
+    loginAvatarName.textContent =
+      active.avatarAlias && active.avatarAlias !== active.avatarFileName
+        ? `${active.avatarAlias} (${active.avatarFileName})`
+        : active.avatarAlias || active.avatarFileName!;
     btnLoginVrm.textContent = "更换模型";
     btnLoginVrmClear.classList.remove("hidden");
   } else {
@@ -210,6 +220,211 @@ function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = fal
     btnLoginVrm.textContent = "选择模型";
     btnLoginVrmClear.classList.add("hidden");
   }
+  if (!modelLibraryModal.classList.contains("hidden")) {
+    renderModelLibrary();
+  }
+}
+
+let editingModelId: string | null = null;
+
+function showModelFeedback(msg: string): void {
+  if (!msg) {
+    modelLibraryFeedback.classList.add("hidden");
+    modelLibraryFeedback.textContent = "";
+    return;
+  }
+  modelLibraryFeedback.textContent = msg;
+  modelLibraryFeedback.classList.remove("hidden");
+}
+
+function renderModelLibrary(): void {
+  const models = profileStore?.models ?? [];
+  const activeModelId = mySavedProfile?.avatarModelId ?? "";
+  const activeHash = mySavedProfile?.avatarPlainHash ?? "";
+  const inWorld = loginOverlay.classList.contains("hidden");
+
+  modelLibraryList.innerHTML = "";
+  if (models.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "expr-empty";
+    empty.textContent = "暂无已保存的模型，点击右上角「+ 添加模型」从本机选择 .vrm 文件";
+    modelLibraryList.appendChild(empty);
+    return;
+  }
+
+  for (const m of models) {
+    const isBound = (activeModelId !== "" && m.id === activeModelId) || (activeHash !== "" && m.plainHash === activeHash);
+    const card = document.createElement("div");
+    card.className = `model-card${isBound ? " active" : ""}${m.available ? "" : " missing"}`;
+
+    const info = document.createElement("div");
+    info.className = "model-info";
+
+    if (editingModelId === m.id) {
+      const renameRow = document.createElement("div");
+      renameRow.className = "model-rename-row";
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.value = m.alias;
+      inp.maxLength = 40;
+      const btnSave = document.createElement("button");
+      btnSave.type = "button";
+      btnSave.className = "btn-mini";
+      btnSave.textContent = "保存";
+      const btnCancel = document.createElement("button");
+      btnCancel.type = "button";
+      btnCancel.className = "btn-mini";
+      btnCancel.textContent = "取消";
+
+      const commitRename = async () => {
+        const updated = await bridge.renameModel(m.id, inp.value.trim() || m.fileName);
+        editingModelId = null;
+        if (updated) {
+          renderProfileStore(updated);
+          showModelFeedback("模型别名已更新");
+        }
+      };
+      btnSave.addEventListener("click", () => void commitRename());
+      btnCancel.addEventListener("click", () => {
+        editingModelId = null;
+        renderModelLibrary();
+      });
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void commitRename();
+        } else if (e.key === "Escape") {
+          editingModelId = null;
+          renderModelLibrary();
+        }
+      });
+      renameRow.appendChild(inp);
+      renameRow.appendChild(btnSave);
+      renameRow.appendChild(btnCancel);
+      info.appendChild(renameRow);
+      window.setTimeout(() => {
+        inp.focus();
+        inp.select();
+      }, 0);
+    } else {
+      const titleRow = document.createElement("div");
+      titleRow.className = "model-title-row";
+      const aliasEl = document.createElement("span");
+      aliasEl.className = "model-alias";
+      aliasEl.textContent = m.alias;
+      titleRow.appendChild(aliasEl);
+
+      if (isBound) {
+        const badge = document.createElement("span");
+        badge.className = "model-badge";
+        badge.textContent = "当前使用";
+        titleRow.appendChild(badge);
+      }
+      if (!m.available) {
+        const missBadge = document.createElement("span");
+        missBadge.className = "model-badge warn";
+        missBadge.textContent = "原文件缺失";
+        titleRow.appendChild(missBadge);
+      }
+      info.appendChild(titleRow);
+    }
+
+    const sizeMb = m.fileSize ? `${(m.fileSize / (1024 * 1024)).toFixed(2)} MB · ` : "";
+    const meta = document.createElement("div");
+    meta.className = "model-meta";
+    meta.textContent = `${m.fileName} · ${sizeMb}${m.plainHash.slice(0, 8)}${m.sourcePath ? ` · ${m.sourcePath}` : " · 缓存副本"}`;
+    meta.title = m.sourcePath || m.fileName;
+    info.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "model-actions";
+
+    if (!m.available) {
+      const btnReloc = document.createElement("button");
+      btnReloc.type = "button";
+      btnReloc.className = "btn-mini";
+      btnReloc.textContent = "重新定位";
+      btnReloc.addEventListener("click", async () => {
+        const res = await bridge.relocateModel(m.id);
+        if (res && !res.canceled) {
+          renderProfileStore(res);
+          showModelFeedback(`已重新定位「${m.alias}」`);
+        }
+      });
+      actions.appendChild(btnReloc);
+    } else {
+      const btnUse = document.createElement("button");
+      btnUse.type = "button";
+      btnUse.className = "btn-mini";
+      btnUse.textContent = inWorld ? "立即换装" : isBound ? "已选中" : "选用";
+      btnUse.addEventListener("click", async () => {
+        btnUse.disabled = true;
+        try {
+          const res = await bridge.selectModel(m.id, inWorld);
+          if (!res) return;
+          renderProfileStore(res);
+          if (inWorld && res.plainHash) {
+            const resp = await fetch(bridge.getLocalPlainAvatarUrl(res.plainHash));
+            if (resp.ok) {
+              const buf = await resp.arrayBuffer();
+              await world.setLocalVrm(buf);
+              rebuildExpressionDebugSliders();
+              const cacheTag = res.uploaded ? "已上传" : "缓存秒传";
+              avatarStatus.textContent = `模型：${res.alias || res.fileName} (${cacheTag})`;
+              appendSystemMessage(`已切换模型：${res.alias || res.fileName} (${cacheTag})`);
+            }
+            modelLibraryModal.classList.add("hidden");
+          } else {
+            showModelFeedback(`已为当前角色绑定模型「${m.alias}」`);
+          }
+        } catch (err) {
+          showModelFeedback(err instanceof Error ? err.message : String(err));
+        } finally {
+          btnUse.disabled = false;
+        }
+      });
+      actions.appendChild(btnUse);
+    }
+
+    const btnRename = document.createElement("button");
+    btnRename.type = "button";
+    btnRename.className = "btn-mini";
+    btnRename.textContent = "别名";
+    btnRename.addEventListener("click", () => {
+      editingModelId = m.id;
+      renderModelLibrary();
+    });
+    actions.appendChild(btnRename);
+
+    const btnRemove = document.createElement("button");
+    btnRemove.type = "button";
+    btnRemove.className = "btn-del";
+    btnRemove.style.padding = "4px 8px";
+    btnRemove.style.fontSize = "11px";
+    btnRemove.textContent = "移除";
+    btnRemove.title = "仅从模型库列表移除，不删除硬盘上的原文件";
+    btnRemove.addEventListener("click", async () => {
+      const updated = await bridge.removeModel(m.id);
+      if (updated) {
+        if (editingModelId === m.id) editingModelId = null;
+        renderProfileStore(updated);
+        showModelFeedback(`已从列表移除「${m.alias}」（本地原文件已保留）`);
+      }
+    });
+    actions.appendChild(btnRemove);
+
+    card.appendChild(info);
+    card.appendChild(actions);
+    modelLibraryList.appendChild(card);
+  }
+}
+
+function openModelLibraryModal(): void {
+  world.exitPointerLock();
+  editingModelId = null;
+  showModelFeedback("");
+  modelLibraryModal.classList.remove("hidden");
+  renderModelLibrary();
 }
 
 let lastEmbeddedStatus: EmbeddedServerStatus | null = null;
@@ -778,6 +993,29 @@ btnEmbFill.addEventListener("click", () => {
 });
 
 btnLoginVrm.addEventListener("click", () => fileLoginVrm.click());
+btnLoginModels.addEventListener("click", openModelLibraryModal);
+btnHudModels.addEventListener("click", openModelLibraryModal);
+btnModelClose.addEventListener("click", () => modelLibraryModal.classList.add("hidden"));
+modelLibraryModal.addEventListener("click", (e) => {
+  if (e.target === modelLibraryModal) {
+    modelLibraryModal.classList.add("hidden");
+  }
+});
+btnModelAdd.addEventListener("click", async () => {
+  btnModelAdd.disabled = true;
+  showModelFeedback("");
+  try {
+    const res = await bridge.pickModels();
+    if (!res) return;
+    renderProfileStore(res);
+    if (!res.canceled) {
+      const warn = res.skipped?.length ? `（跳过：${res.skipped.join("；")}）` : "";
+      showModelFeedback(`已添加 ${res.addedCount ?? 0} 个模型到列表${warn}`);
+    }
+  } finally {
+    btnModelAdd.disabled = false;
+  }
+});
 fileLoginVrm.addEventListener("change", async () => {
   const file = fileLoginVrm.files?.[0];
   fileLoginVrm.value = "";

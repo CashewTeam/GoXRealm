@@ -54,6 +54,7 @@
             <span>当前角色模型（自动保存）</span>
             <div class="profile-avatar-row">
               <div id="login-avatar-name" class="profile-avatar-name">默认占位体（未选择 VRM）</div>
+              <button id="btn-login-models" type="button" class="btn-scan">模型库</button>
               <button id="btn-login-vrm" type="button" class="btn-scan">选择模型</button>
               <button id="btn-login-vrm-clear" type="button" class="btn-icon hidden" title="清除已选模型">×</button>
               <input id="file-login-vrm" type="file" accept=".vrm" class="hidden" />
@@ -141,7 +142,8 @@
         <div class="avatar-panel">
           <div class="avatar-actions">
             <button id="btn-import-vrm" type="button" class="btn-tool">导入 VRM</button>
-            <button id="btn-import-vrma" type="button" class="btn-tool">导入 VRMA 动画</button>
+            <button id="btn-hud-models" type="button" class="btn-tool subtle">模型库 / 换装</button>
+            <button id="btn-import-vrma" type="button" class="btn-tool">导入 VRMA</button>
             <input id="file-vrm" type="file" accept=".vrm" class="hidden" />
             <input id="file-vrma" type="file" accept=".vrma" class="hidden" />
           </div>
@@ -237,6 +239,26 @@
           <input id="chat-input" type="text" placeholder="输入聊天消息并按 Enter 发送..." maxlength="200" />
           <button type="submit">发送</button>
         </form>
+      </div>
+    </div>
+
+    <!-- Model Library Modal (accessible from Home & In-World HUD) -->
+    <div id="model-library-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <h2>VRM 模型库管理</h2>
+            <p class="modal-sub">通过原路径索引模型；从列表移除仅删除记录，绝不删除磁盘原文件</p>
+          </div>
+          <div class="modal-header-actions">
+            <button id="btn-model-add" type="button" class="btn-scan">+ 添加模型</button>
+            <button id="btn-model-close" type="button" class="btn-icon" title="关闭模型库">×</button>
+          </div>
+        </div>
+        <div id="model-library-feedback" class="modal-feedback hidden"></div>
+        <div id="model-library-list" class="model-library-list">
+          <div class="expr-empty">暂无已保存的模型，点击右上角「+ 添加模型」从本机选择 .vrm 文件</div>
+        </div>
       </div>
     </div>
 
