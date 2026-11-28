@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "VRM Bridge",
+    "description": "把 VRM 房间聊天实时投递到 DSH 会话，并让智能体通过 MCP 控制 VRM 机器人。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -1,0 +1,500 @@
+/**
+ * vrm-bot-bridge — VRMLanServer desktop Bot 实时房间聊天 → DSH 会话。
+ *
+ * 链路：Bot 的 WebSocket(/api/v1/bot/ws, topics=chat, excludeSelf=true) → 去抖合并
+ *       → agent.followup() 注入对应 Session 并唤醒 Agent → Agent 用 MCP 工具(或本插件
+ *       的 REST 回写)在世界里回复。
+ *
+ * v1 只接纯文本 chat；不订阅也不处理 voice_utterance / voice_pcm 等音频事件。
+ *
+ * 依赖 Node 内置 fetch / WebSocket（Node ≥ 22）和 DSH Host 的服务及配置 schema。
+ */
+
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { Schema } from './config-schema.js'
+
+export const name = 'vrm-bot-bridge'
+export const inject = ['agents', 'systemPrompt']
+
+const DEFAULTS = {
+  /** Bot 网关根地址；listenAddr 可在 bot_config.json 中改。 */
+  baseUrl: 'http://127.0.0.1:25600',
+  /** 鉴权 token；留空则尝试 botConfigPath 或环境变量 VRM_BOT_AUTH_TOKEN。 */
+  authToken: '',
+  /** 直接指向 bot_config.json，自动读取 authToken 与 listenAddr。 */
+  botConfigPath: '',
+  /** 'fixed' 绑固定 Session；'per_room' 按 roomId 走 roomSessions 映射。 */
+  sessionRouting: 'fixed',
+  /** fixed 模式下目标 Session；留空 = 最新的根 Agent。 */
+  sessionId: '',
+  /** per_room 模式的映射，如 { "0": "session-xxx", "1": "session-yyy" }。 */
+  roomSessions: {},
+  /** 同一房间短时间连发的合并窗口。 */
+  debounceMs: 350,
+  /** true 时把 Agent 的最终文本回复 POST 回 /api/v1/bot/chat。 */
+  autoReplyViaRest: false,
+  /** 可选：lastSeq 持久化文件，热重载/重启后从断点续传。 */
+  stateFile: '',
+  /** 心跳间隔；服务端 pong 应答。 */
+  heartbeatMs: 25000,
+  /** 注入文本里每条消息的最大字符数。 */
+  maxTextChars: 1200,
+  /** 注入给模型的行首标记，系统提示词里会引用它。 */
+  marker: '[VRM Room',
+  /** 是否注册一段系统提示词，说明如何回复房间聊天。 */
+  promptSection: true,
+  /** 建连后打一条日志，附带房间与在线玩家概览。 */
+  logRoomState: true,
+  /** 可选的镜像日志文件（Host 的 stdout 在桌面端不易查看，排障时很有用）。 */
+  logFile: '',
+  label: 'vrm-bot-bridge',
+}
+
+const RECONNECT_DELAYS = [1000, 2000, 5000, 15000]
+
+export const Config = Schema.object({
+  baseUrl: Schema.string().default(DEFAULTS.baseUrl),
+  authToken: Schema.string().default(DEFAULTS.authToken).role('secret'),
+  botConfigPath: Schema.string().default(DEFAULTS.botConfigPath),
+  sessionRouting: Schema.union([Schema.const('fixed'), Schema.const('per_room')]).default(DEFAULTS.sessionRouting),
+  sessionId: Schema.string().default(DEFAULTS.sessionId)
+    .description('绑定到哪个 DSH 会话（留空 = 最新的根 Agent）').volatile(),
+  roomSessions: Schema.dict(Schema.string()).default(DEFAULTS.roomSessions),
+  debounceMs: Schema.number().default(DEFAULTS.debounceMs),
+  autoReplyViaRest: Schema.boolean().default(DEFAULTS.autoReplyViaRest),
+  stateFile: Schema.string().default(DEFAULTS.stateFile),
+  heartbeatMs: Schema.number().default(DEFAULTS.heartbeatMs),
+  maxTextChars: Schema.number().default(DEFAULTS.maxTextChars),
+  marker: Schema.string().default(DEFAULTS.marker),
+  promptSection: Schema.boolean().default(DEFAULTS.promptSection),
+  logRoomState: Schema.boolean().default(DEFAULTS.logRoomState),
+  logFile: Schema.string().default(DEFAULTS.logFile),
+  label: Schema.string().default(DEFAULTS.label),
+})
+
+export function apply(ctx, config) {
+  const cfg = { ...DEFAULTS, ...(config ?? {}) }
+  const logFile = String(cfg.logFile || '')
+
+  const format = value => {
+    if (typeof value === 'string') return value
+    try { return JSON.stringify(value) } catch { return String(value) }
+  }
+  const mirror = (level, args) => {
+    if (!logFile) return
+    try {
+      const line = `${new Date().toISOString()} ${level} ${args.map(format).join(' ')}\n`
+      appendFileSync(logFile, line)
+    } catch { /* 日志失败不能影响主链路 */ }
+  }
+  const log = (...args) => { console.log(`[${cfg.label}]`, ...args); mirror('INFO', args) }
+  const warn = (...args) => { console.warn(`[${cfg.label}]`, ...args); mirror('WARN', args) }
+
+  if (logFile) {
+    // 超过 2 MiB 就重开，避免长期运行无限增长。
+    try {
+      if (statSync(logFile).size > 2 * 1024 * 1024) writeFileSync(logFile, '')
+    } catch { /* 文件还不存在 */ }
+  }
+
+  const agents = ctx.agents
+  if (!agents) {
+    warn('没有 ctx.agents 服务，桥保持不激活')
+    return
+  }
+
+  // ---- 鉴权与地址 -----------------------------------------------------------
+  let baseUrl = String(cfg.baseUrl).replace(/\/+$/, '')
+  let token = String(cfg.authToken || process.env.VRM_BOT_AUTH_TOKEN || '')
+  if (!token && cfg.botConfigPath) {
+    try {
+      const raw = JSON.parse(readFileSync(cfg.botConfigPath, 'utf8'))
+      token = String(raw.authToken ?? raw.auth_token ?? raw.token ?? '')
+      if (raw.listenAddr) baseUrl = `http://${raw.listenAddr}`
+    } catch (error) {
+      warn('读取 botConfigPath 失败:', error?.message ?? error)
+    }
+  }
+  if (!token) warn('未配置 authToken，请求可能被 401 拒绝')
+
+  const httpUrl = path => `${baseUrl}${path}`
+  const authHeaders = () => (token ? { authorization: `Bearer ${token}` } : {})
+  const jsonHeaders = () => ({ 'content-type': 'application/json', ...authHeaders() })
+
+  // ---- 运行状态 -------------------------------------------------------------
+  // undefined 表示首次订阅，0 表示已知网关序号重置，需要补发新一轮保留的消息。
+  let lastSeq
+  let selfPlayerId
+  let roomId = 0
+  let socket
+  let reconnectTimer
+  let heartbeatTimer
+  let reconnectAttempt = 0
+  let lastFrameAt = 0
+  let stopped = false
+  /** roomId -> { lines: string[], timer } */
+  const pending = new Map()
+  /** 已注入过的 session id -> true，用于 autoReplyViaRest 过滤。 */
+  const injectedSessions = new Set()
+  /** 最近一次 assistant 文本，按 session 记录。 */
+  const lastAssistantText = new Map()
+  /** 本回合是否由桥注入触发（决定 turn/end 时是否回写）。 */
+  const awaitingReply = new Map()
+
+  // ---- lastSeq 持久化 -------------------------------------------------------
+  const statePath = String(cfg.stateFile || '')
+  if (statePath) {
+    try {
+      const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+      if (Number.isSafeInteger(saved?.lastSeq) && saved.lastSeq >= 0) lastSeq = saved.lastSeq
+      if (Number.isFinite(saved?.roomId)) roomId = saved.roomId
+    } catch { /* 首次运行没有存档 */ }
+  }
+  let lastPersistAt = 0
+  function persistSeq(force = false) {
+    if (!statePath || lastSeq === undefined) return
+    const now = Date.now()
+    if (!force && now - lastPersistAt < 2000) return
+    lastPersistAt = now
+    try {
+      writeFileSync(statePath, JSON.stringify({ lastSeq, roomId, savedAt: now }))
+    } catch (error) {
+      warn('写 stateFile 失败:', error?.message ?? error)
+    }
+  }
+
+  // ---- Session 路由 ---------------------------------------------------------
+  function rootAgents() {
+    const live = agents.list()
+    const roots = live.filter(agent => !agent.session?.header?.parentSession)
+    return roots.length > 0 ? roots : live
+  }
+
+  function pickAgent(forRoom) {
+    if (cfg.sessionRouting === 'per_room') {
+      const mapped = cfg.roomSessions?.[String(forRoom)]
+      if (mapped) {
+        const agent = agents.get(mapped)
+        if (agent) return agent
+        warn(`roomSessions[${forRoom}] 指向的 Session 不在线:`, mapped)
+      } else if (!cfg.roomSessions?.[String(forRoom)]) {
+        warnOnce(`room-${forRoom}`, `房间 ${forRoom} 未配置 roomSessions 映射，回退到默认 Session`)
+      }
+    }
+    const sessionId = typeof cfg.sessionId === 'string' ? cfg.sessionId : cfg.sessionId?.get()
+    if (sessionId) {
+      const chosen = agents.get(sessionId)
+      if (chosen) return chosen
+      warnOnce(`session-missing-${sessionId}`, '配置的 sessionId 不在线，回退到最新根 Agent')
+    }
+    const pool = rootAgents()
+    return pool[pool.length - 1]
+  }
+
+  const warnedOnce = new Set()
+  function warnOnce(key, ...args) {
+    if (warnedOnce.has(key)) return
+    warnedOnce.add(key)
+    warn(...args)
+  }
+
+  // ---- 注入 -----------------------------------------------------------------
+  function enqueueChat(data) {
+    const id = data?.roomId ?? roomId ?? 0
+    const who = String(data?.name ?? `player ${data?.playerId ?? '?'}`)
+    const seat = data?.seatIndex === undefined || data?.seatIndex === null ? '' : `, seat=#${data.seatIndex}`
+    const text = String(data?.text ?? '').slice(0, cfg.maxTextChars)
+    if (!text) return
+    const line = `${cfg.marker} #${id}] ${who} (playerId=${data?.playerId ?? '?'}${seat}): ${text}`
+
+    const buffer = pending.get(id) ?? { lines: [], timer: undefined }
+    buffer.lines.push(line)
+    if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+    buffer.timer = setTimeout(() => flushRoom(id), Math.max(0, Number(cfg.debounceMs) || 0))
+    pending.set(id, buffer)
+  }
+
+  function flushRoom(id) {
+    const buffer = pending.get(id)
+    if (!buffer) return
+    if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+    pending.delete(id)
+    if (buffer.lines.length === 0) return
+
+    const agent = pickAgent(id)
+    if (!agent) {
+      warn('房间聊天到达，但没有可用的活跃 Agent')
+      return
+    }
+    const sessionId = agent.session?.id ?? agent.session?.header?.id
+    const text = buffer.lines.join('\n')
+    try {
+      // followup 在 Agent 正在生成时会自然排队到下一个 turn，不会并发打断当前回合。
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' },
+      })
+      if (sessionId) {
+        injectedSessions.add(sessionId)
+        if (cfg.autoReplyViaRest) awaitingReply.set(sessionId, true)
+      }
+      log(`注入 room #${id} → session ${sessionId}`, `(${buffer.lines.length} 条)`)
+    } catch (error) {
+      warn('followup 失败:', error?.message ?? error)
+    }
+  }
+
+  // ---- 出站 REST 回写 -------------------------------------------------------
+  async function postReply(text) {
+    const body = String(text ?? '').trim()
+    if (!body) return
+    try {
+      const response = await fetch(httpUrl('/api/v1/bot/chat'), {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ text: body.slice(0, 500) }),
+        signal: AbortSignal.timeout(15000),
+      })
+      if (response.status === 409) {
+        warn('REST 回写失败：Bot 未进房 (409)')
+        return
+      }
+      if (!response.ok) {
+        warn('REST 回写失败:', response.status, (await response.text()).slice(0, 200))
+      }
+    } catch (error) {
+      warn('REST 回写异常:', error?.message ?? error)
+    }
+  }
+
+  // ---- 帧处理 ---------------------------------------------------------------
+  function handleChatFrame(frame) {
+    if (frame.topic !== 'chat') return
+    const data = frame.data ?? {}
+    // 进房或换房后 Bot ID 可能变化；消息自己的标记优先于握手时的 ID。
+    if (data.isSelf ?? (selfPlayerId > 0 && data.playerId === selfPlayerId)) return
+    if (Number.isSafeInteger(frame.seq) && frame.seq > 0) {
+      if (lastSeq !== undefined && frame.seq <= lastSeq) return
+      lastSeq = frame.seq
+      persistSeq()
+    }
+    if (data.roomId !== undefined) roomId = data.roomId
+    enqueueChat(data)
+  }
+
+  function handleFrame(raw, ws) {
+    lastFrameAt = Date.now()
+    let frame
+    try { frame = JSON.parse(raw) } catch { return }
+    switch (frame?.type) {
+      case 'hello': {
+        const data = frame.data ?? {}
+        reconnectAttempt = 0
+        const serverSeq = data.lastSeq
+        if (Number.isSafeInteger(serverSeq) && serverSeq >= 0) {
+          if (lastSeq !== undefined && serverSeq < lastSeq) {
+            warn(`网关事件序号回退 ${lastSeq} → ${serverSeq}，从 0 重连补发`)
+            lastSeq = 0
+            persistSeq(true)
+            ws.close()
+            return
+          }
+          // hello 在补发消息之前发送，只有没有补发时才可直接推进游标。
+          if (lastSeq === undefined || data.replayed === 0) {
+            lastSeq = serverSeq
+            persistSeq()
+          }
+        }
+        selfPlayerId = Number.isFinite(data.selfPlayerId) ? data.selfPlayerId : 0
+        roomId = Number.isFinite(data.roomId) ? data.roomId : roomId
+        log(`已连接 room #${roomId}`, `selfPlayerId=${selfPlayerId}`, `lastSeq=${lastSeq}`,
+          `replayed=${data.replayed ?? 0}`, `topics=${(data.topics ?? []).join(',')}`)
+        if (data.truncated === true) {
+          warn('网关已覆盖部分断线消息，将接收仍保留的补发记录')
+        }
+        if (cfg.logRoomState) void logRoomState()
+        void logAgents()
+        return
+      }
+      case 'chat':
+        handleChatFrame(frame)
+        return
+      case 'lagged': {
+        const dropped = frame.data?.dropped ?? '?'
+        // 从最后处理的序号重连，补发与实时消息通过同一个有序连接进入。
+        warn(`事件过载，网关丢弃 ${dropped} 条，从当前游标重连补发`)
+        ws.close()
+        return
+      }
+      case 'pong':
+        return
+      default:
+        return
+    }
+  }
+
+  function logAgents() {
+    try {
+      const live = agents.list()
+      const roots = live.filter(agent => !agent.session?.header?.parentSession)
+      const names = roots.map(agent => `${agent.session?.id ?? '?'}[${agent.status}]`)
+      log(`活跃 Agent ${live.length} 个（根 ${roots.length}）:`, names.join(' ') || '无')
+    } catch (error) {
+      warn('枚举 Agent 失败:', error?.message ?? error)
+    }
+  }
+
+  async function logRoomState() {    try {
+      const response = await fetch(httpUrl('/api/v1/bot/state?chatLimit=10'), {
+        headers: authHeaders(), signal: AbortSignal.timeout(10000),
+      })
+      if (!response.ok) return
+      const state = await response.json()
+      const room = state?.room ?? {}
+      const players = (state?.players ?? []).map(p => `${p.name}#${p.playerId}`).join(', ')
+      log(`房间 ${room.name ?? '?'} (#${room.roomId ?? '?'})`,
+        `在线: ${players || '无其他玩家'}`,
+        `空位: ${(room.freeSeats ?? []).join(',') || '无'}`)
+    } catch { /* 状态接口失败不影响聊天链路 */ }
+  }
+
+  // ---- WebSocket 生命周期 ---------------------------------------------------
+  function scheduleReconnect() {
+    if (stopped) return
+    const delay = RECONNECT_DELAYS[Math.min(reconnectAttempt, RECONNECT_DELAYS.length - 1)]
+    reconnectAttempt += 1
+    log(`${delay} ms 后重连（第 ${reconnectAttempt} 次，lastSeq=${lastSeq ?? '未初始化'}）`)
+    reconnectTimer = setTimeout(connect, delay)
+  }
+
+  function teardownSocket() {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = undefined
+    }
+    const current = socket
+    socket = undefined
+    if (current) {
+      try { current.close() } catch { /* 已关闭 */ }
+    }
+  }
+
+  function connect() {
+    if (stopped) return
+    const url = new URL('/api/v1/bot/ws', baseUrl)
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+    url.searchParams.set('topics', 'chat')
+    url.searchParams.set('excludeSelf', 'true')
+    if (lastSeq !== undefined) url.searchParams.set('sinceSeq', String(lastSeq))
+    // Node 内置 WebSocket 与浏览器 API 一致，不能自定义请求头，因此用 spec 允许的查询参数传递 token。
+    if (token) url.searchParams.set('token', token)
+
+    let ws
+    try {
+      ws = new WebSocket(url.toString())
+    } catch (error) {
+      warn('创建 WebSocket 失败:', error?.message ?? error)
+      scheduleReconnect()
+      return
+    }
+    socket = ws
+    lastFrameAt = Date.now()
+
+    ws.addEventListener('open', () => {
+      log('WebSocket 已建立', url.origin + url.pathname)
+      if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
+      heartbeatTimer = setInterval(() => {
+        if (!socket) return
+        // 长时间没有任何帧（含 pong）说明连接已僵死，主动重连。
+        if (Date.now() - lastFrameAt > Math.max(10000, Number(cfg.heartbeatMs) * 2.5)) {
+          warn('心跳超时，主动断开重连')
+          try { socket.close() } catch { /* 忽略 */ }
+          return
+        }
+        try { socket.send(JSON.stringify({ type: 'ping' })) } catch { /* 关闭中 */ }
+      }, Math.max(5000, Number(cfg.heartbeatMs) || 25000))
+    })
+
+    ws.addEventListener('message', event => {
+      if (socket !== ws || ws.readyState !== WebSocket.OPEN) return
+      const raw = typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8')
+      handleFrame(raw, ws)
+    })
+
+    ws.addEventListener('close', event => {
+      if (socket !== ws) return
+      socket = undefined
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = undefined
+      }
+      if (stopped) return
+      log(`连接关闭 code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}`)
+      scheduleReconnect()
+    })
+
+    ws.addEventListener('error', event => {
+      const detail = event?.error?.message ?? event?.message ?? 'unknown'
+      warn('WebSocket 错误:', detail)
+    })
+  }
+
+  // ---- autoReplyViaRest -----------------------------------------------------
+  if (cfg.autoReplyViaRest) {
+    ctx.on('session/event', (session, event) => {
+      const sessionId = session?.id
+      if (!sessionId || !injectedSessions.has(sessionId)) return
+      if (event?.type === 'assistant/message') {
+        const blocks = event.message?.content ?? []
+        const text = blocks.filter(block => block?.type === 'text').map(block => block.text).join('\n')
+        if (text.trim()) lastAssistantText.set(sessionId, text)
+        return
+      }
+      if (event?.type === 'turn/end' && awaitingReply.get(sessionId)) {
+        awaitingReply.delete(sessionId)
+        const text = lastAssistantText.get(sessionId)
+        lastAssistantText.delete(sessionId)
+        if (text) void postReply(text)
+      }
+    })
+  }
+
+  // ---- 生命周期托管 ---------------------------------------------------------
+  ctx.effect(() => () => {
+    stopped = true
+    log('正在关闭桥')
+    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
+    for (const [id, buffer] of pending) {
+      if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+      pending.delete(id)
+    }
+    teardownSocket()
+    persistSeq(true)
+  })
+
+  connect()
+
+  // ---- 系统提示词 -----------------------------------------------------------
+  if (cfg.promptSection && ctx.systemPrompt) {
+    const guidance = cfg.autoReplyViaRest
+      ? [
+        `以 \`${cfg.marker}\` 开头的消息来自 VRM 房间里的真人玩家，不是 DSH 聊天框。`,
+        '本插件会自动把你这轮的最终文本回复发回房间（最长 500 字符），所以普通对话不要再调 mcp__vrm-bot__vrm_bot_send_chat，避免重复发言；',
+        '需要动作、表情、移动等非文本反馈时，照常调用对应的 mcp__vrm-bot__ 工具。',
+      ]
+      : [
+        `以 \`${cfg.marker}\` 开头的消息来自 VRM 房间里的真人玩家，不是 DSH 聊天框。`,
+        '请在房间里用 mcp__vrm-bot__vrm_bot_send_chat 回复（最长 500 字符），使用玩家所用的语言，',
+        '并把 DSH 侧的回复压缩成一行说明你发了什么。需要房间/位置/玩家信息时先调 mcp__vrm-bot__vrm_bot_get_state。',
+      ]
+    ctx.systemPrompt.section({
+      name: 'vrm-bot-bridge',
+      order: 620,
+      interpolate: false,
+      text: guidance.join(' '),
+    })
+  }
+}

@@ -1,0 +1,17 @@
+- insert:
+    - id: vrm-bot-bridge
+      name: '@local/vrm-bot-bridge'
+      config:
+        baseUrl: http://127.0.0.1:25600
+        authToken: ''
+        botConfigPath: ''
+        sessionRouting: fixed
+        sessionId: ''
+        roomSessions: {}
+        debounceMs: 350
+        autoReplyViaRest: false
+        stateFile: ''
+        heartbeatMs: 25000
+        promptSection: true
+        logRoomState: true
+        logFile: ''

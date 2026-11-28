@@ -42,6 +42,7 @@
 | `bin/server/vrm-server.exe` (`src/server/cmd/headless`) | 服务端无头命令行版 |
 | `bin/client/vrm-client-desktop.exe` (`src/client/cmd/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，含内置服务端，无黑框） |
 | `bin/client/vrm-bot.exe` (`src/client/cmd/bot`) | 独立 AI Bot / Agent 托管客户端（MyGo WebUI + 3D 视觉 / 语音 / VMC / HTTP+WS / 内置 MCP，无黑框） |
+| `vrm-bot-bridge/` (`@local/vrm-bot-bridge`) | DSH（DeepSeek Harness）定制插件：通过 WebSocket 将 VRM 房间文本聊天推入 DSH 会话上下文并挂载 `vrm-bot` MCP 工具 |
 | `src/server/mobile` | Android / PICO `gomobile` 嵌入式服务端外观包 |
 
 ---
@@ -141,9 +142,18 @@ AI Bot 已拆分为独立编译入口 **`bin/client/vrm-bot.exe`**（`src/client
   - **离屏纯净视觉**：`GET /api/v1/bot/vision?mode=first_person|look_at|overview`（及 MCP `vrm_bot_get_vision` 多模态图像块）导出无 HUD 纯 3D JPEG 与视锥体内玩家归一化坐标包围盒。
 - **零依赖 Python 示例**（无需 `pip install` 第三方包）：
   ```powershell
-  # 在桌面端开启 Bot 模式进房后运行：
+  # 启动独立 Bot 端并进房后运行：
   python examples/bot_agent_demo.py
   ```
+- **DSH（DeepSeek Harness）定制插件（`vrm-bot-bridge/`，`@local/vrm-bot-bridge`）**：
+  - 通过 WebSocket（`/api/v1/bot/ws?topics=chat&excludeSelf=true&sinceSeq=<lastSeq>`）实时接收 VRMLanServer 房间聊天消息，并自动防抖注入目标 DSH 会话作为新回合上下文；同时内置注册 `vrm-bot` Streamable HTTP MCP 连接（`POST http://127.0.0.1:25600/mcp`），支持直接在设置页绑定会话并托管 Bot Bearer Token。
+  - **本机安装方式**（将仓库 `vrm-bot-bridge/` 软链接或复制到 DSH Profile 插件目录，以 `desktop` Profile 为例）：
+    ```powershell
+    $pluginDst = "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@local\vrm-bot-bridge"
+    New-Item -ItemType Directory -Force (Split-Path $pluginDst) | Out-Null
+    New-Item -ItemType SymbolicLink -Path $pluginDst -Target (Resolve-Path .\vrm-bot-bridge)
+    ```
+  - **启用配置**：启动 `.\bin\client\vrm-bot.exe` 并进房后，在 DSH 打开 **设置 → VRM Bridge**，选择需要接收消息的目标会话；在 **MCP 连接** 填入端点 `http://127.0.0.1:25600/mcp` 与 `bot_config.json` 中的 `authToken` 后点击 **保存** 即可。
 
 ---
 

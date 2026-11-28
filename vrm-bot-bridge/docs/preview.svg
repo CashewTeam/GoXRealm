@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <defs>
+    <marker id="vrmBotArrowOut" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4FB8B0"/>
+    </marker>
+    <marker id="vrmBotArrowBack" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#8C9CB4"/>
+    </marker>
+  </defs>
+
+  <rect x="104" y="104" width="96" height="96" rx="26" fill="#38475C"/>
+  <path d="M152 122 l7.5 22.5 22.5 7.5 -22.5 7.5 -7.5 22.5 -7.5 -22.5 -22.5 -7.5 22.5 -7.5 z" fill="#EDF3F8"/>
+
+  <path d="M216 130 C 286 88, 342 88, 404 118" fill="none" stroke="#4FB8B0" stroke-width="4" stroke-linecap="round" stroke-dasharray="14 12" marker-end="url(#vrmBotArrowOut)"/>
+  <path d="M404 176 C 342 208, 286 208, 216 170" fill="none" stroke="#8C9CB4" stroke-width="4" stroke-linecap="round" stroke-dasharray="14 12" marker-end="url(#vrmBotArrowBack)"/>
+
+  <path d="M470 108 V 90" fill="none" stroke="#38475C" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="470" cy="82" r="7" fill="#4FB8B0"/>
+  <rect x="412" y="108" width="116" height="92" rx="28" fill="#38475C"/>
+  <circle cx="446" cy="146" r="10" fill="#EDF3F8"/>
+  <circle cx="494" cy="146" r="10" fill="#EDF3F8"/>
+
+  <path d="M398 236 H 542" fill="none" stroke="#8C9CB4" stroke-width="5" stroke-linecap="round" opacity="0.45"/>
+</svg>

@@ -22,6 +22,10 @@ dist/
 node_modules/
 .vite/
 
+# DSH bridge plugin local runtime files
+vrm-bot-bridge/bridge.log
+vrm-bot-bridge/.check.cjs
+
 # OS & Editor
 .DS_Store
 Thumbs.db

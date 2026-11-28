@@ -1,0 +1,3 @@
+- insert:
+    - id: vrm-bot-mcp
+      name: '@local/vrm-bot-bridge/mcp'

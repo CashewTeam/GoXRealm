@@ -147,6 +147,7 @@ VRMLanServer/
 │   └── build.ps1                       # 一键构建前端并分别输出至 bin/server/ 与 bin/client/
 ├── examples/
 │   └── bot_agent_demo.py               # 零外部依赖 Python Bot 示例（状态、视觉抓图、聊天跟随、语音发声）
+├── vrm-bot-bridge/                     # DSH (DeepSeek Harness) 定制桥接插件 (@local/vrm-bot-bridge：WS 聊天转发 + MCP 注册)
 ├── docs/
 │   ├── architecture.md                 # 系统架构设计（本文档）
 │   ├── dev-plan.md                     # 第三阶段开发计划（v3.0 — 桌面端 Bot / AI Agent + MCP）

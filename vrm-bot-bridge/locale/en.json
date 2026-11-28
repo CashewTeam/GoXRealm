@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "VRM Bridge",
+    "description": "Relays VRM room chat into DSH sessions and lets agents control the VRM bot through MCP.",
+    "detail": "docs/DETAIL.md"
+  }
+}
