@@ -793,3 +793,64 @@ func TestDesktopAndBotEditionsIsolation(t *testing.T) {
 		t.Fatalf("bot toggle active=false status=%d active=%v, want 400 true", recBot.Code, bot.isBotActive())
 	}
 }
+
+func TestBotWSGatewayIDRestartResetsReplay(t *testing.T) {
+	tmp := t.TempDir()
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "bot_client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		Edition:         "bot",
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer b.Stop()
+
+	boundAddr, err := b.botGateway.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := b.botAuthToken()
+
+	// Seed 5 events on the new gateway so currentLastSeq=5 while a reconnecting client
+	// might still hold sinceSeq=2 (< 5) from the previous Bot process.
+	b.botGateway.RecordChat(protocol.ChatBroadcastData{PlayerID: 2, Name: "Alice", Text: "Msg1", Timestamp: 1})
+	b.botGateway.PublishEvent("players", "player_join", map[string]any{"playerId": 2})
+	b.botGateway.RecordChat(protocol.ChatBroadcastData{PlayerID: 2, Name: "Alice", Text: "Msg2", Timestamp: 2})
+	b.botGateway.RecordChat(protocol.ChatBroadcastData{PlayerID: 2, Name: "Alice", Text: "Msg3", Timestamp: 3})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws://" + boundAddr + "/api/v1/bot/ws?topics=chat&excludeSelf=true&sinceSeq=2&gatewayId=old-gateway-id&token=" + tok
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	_, rawHello, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var helloEnv struct {
+		Type string `json:"type"`
+		Data struct {
+			GatewayID string `json:"gatewayId"`
+			SeqReset  bool   `json:"seqReset"`
+			Replayed  int    `json:"replayed"`
+			LastSeq   uint64 `json:"lastSeq"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawHello, &helloEnv); err != nil {
+		t.Fatal(err)
+	}
+	if helloEnv.Type != "hello" || helloEnv.Data.GatewayID == "" || !helloEnv.Data.SeqReset || helloEnv.Data.Replayed != 3 {
+		t.Fatalf("expected seqReset=true & replayed=3 with non-empty gatewayId, got: %s", string(rawHello))
+	}
+
+	_, firstMsg, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(firstMsg), "Msg1") {
+		t.Fatalf("expected Msg1 to be replayed after gatewayId mismatch reset, got: %s", string(firstMsg))
+	}
+}

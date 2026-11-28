@@ -148,6 +148,7 @@ window.__ModuleLoader__.load({
         if (saving || !(sessionChanged || urlChanged || tokenChanged)) return
 
         let endpoint
+        let bridgeBaseUrl
         if (urlChanged) {
           try {
             const parsed = new URL(nextUrl)
@@ -156,6 +157,14 @@ window.__ModuleLoader__.load({
               return
             }
             endpoint = parsed.href
+            const cleanPath = parsed.pathname.replace(/\/+$/, '')
+            if (cleanPath === '/mcp') {
+              bridgeBaseUrl = parsed.origin
+            } else if (cleanPath.endsWith('/mcp')) {
+              bridgeBaseUrl = `${parsed.origin}${cleanPath.slice(0, -4)}`
+            } else {
+              bridgeBaseUrl = `${parsed.origin}${cleanPath}`
+            }
           } catch {
             setStatus('invalidUrl')
             return
@@ -187,12 +196,25 @@ window.__ModuleLoader__.load({
                 setCredential({ ref: nextRef, info: { configured: true, writable: true } })
               }
             }
-            if (sessionChanged) {
-              const op = selected || bridge.base?.sessionId
-                ? { op: 'set', path: ['sessionId'], value: selected }
-                : { op: 'unset', path: ['sessionId'] }
-              if (!await bridgeForm.mutate([op], bridge.revision)) throw new Error('Session binding write refused')
-              setSessionDraft(undefined)
+            if (bridgeWritable) {
+              const bridgeOps = []
+              if (urlChanged && bridgeBaseUrl) {
+                bridgeOps.push({ op: 'set', path: ['baseUrl'], value: bridgeBaseUrl })
+              }
+              if (tokenChanged) {
+                bridgeOps.push({ op: 'set', path: ['authToken'], value: token })
+              }
+              if (sessionChanged) {
+                bridgeOps.push(
+                  selected || bridge.base?.sessionId
+                    ? { op: 'set', path: ['sessionId'], value: selected }
+                    : { op: 'unset', path: ['sessionId'] }
+                )
+              }
+              if (bridgeOps.length > 0) {
+                if (!await bridgeForm.mutate(bridgeOps, bridge.revision)) throw new Error('Session binding write refused')
+                if (sessionChanged) setSessionDraft(undefined)
+              }
             }
           })
           setStatus(started ? 'saved' : 'saveBusy')

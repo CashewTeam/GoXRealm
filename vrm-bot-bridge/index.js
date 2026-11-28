@@ -107,14 +107,34 @@ export function apply(ctx, config) {
   // ---- 鉴权与地址 -----------------------------------------------------------
   let baseUrl = String(cfg.baseUrl).replace(/\/+$/, '')
   let token = String(cfg.authToken || process.env.VRM_BOT_AUTH_TOKEN || '')
-  if (!token && cfg.botConfigPath) {
+  function reloadBotConfigFromDisk(forceOverride = false) {
+    const cfgPath = String(cfg.botConfigPath || '').trim()
+    if (!cfgPath) return false
     try {
-      const raw = JSON.parse(readFileSync(cfg.botConfigPath, 'utf8'))
-      token = String(raw.authToken ?? raw.auth_token ?? raw.token ?? '')
-      if (raw.listenAddr) baseUrl = `http://${raw.listenAddr}`
+      const raw = JSON.parse(readFileSync(cfgPath, 'utf8'))
+      const fileToken = String(raw.authToken ?? raw.auth_token ?? raw.token ?? '').trim()
+      const fileAddr = String(raw.listenAddr ?? '').trim()
+      let updated = false
+      if (fileToken && (forceOverride || !token) && fileToken !== token) {
+        token = fileToken
+        updated = true
+      }
+      if (fileAddr) {
+        const nextBaseUrl = `http://${fileAddr}`
+        if ((forceOverride || !cfg.baseUrl) && nextBaseUrl !== baseUrl) {
+          baseUrl = nextBaseUrl
+          updated = true
+        }
+      }
+      if (updated) log('已从 botConfigPath 同步最新配置:', baseUrl)
+      return updated
     } catch (error) {
       warn('读取 botConfigPath 失败:', error?.message ?? error)
+      return false
     }
+  }
+  if (!token && cfg.botConfigPath) {
+    reloadBotConfigFromDisk(false)
   }
   if (!token) warn('未配置 authToken，请求可能被 401 拒绝')
 
@@ -125,6 +145,7 @@ export function apply(ctx, config) {
   // ---- 运行状态 -------------------------------------------------------------
   // undefined 表示首次订阅，0 表示已知网关序号重置，需要补发新一轮保留的消息。
   let lastSeq
+  let lastGatewayId = ''
   let selfPlayerId
   let roomId = 0
   let socket
@@ -132,6 +153,8 @@ export function apply(ctx, config) {
   let heartbeatTimer
   let reconnectAttempt = 0
   let lastFrameAt = 0
+  let lastAuthProbeAt = 0
+  let authProbeNotified = false
   let stopped = false
   /** roomId -> { lines: string[], timer } */
   const pending = new Map()
@@ -148,6 +171,7 @@ export function apply(ctx, config) {
     try {
       const saved = JSON.parse(readFileSync(statePath, 'utf8'))
       if (Number.isSafeInteger(saved?.lastSeq) && saved.lastSeq >= 0) lastSeq = saved.lastSeq
+      if (typeof saved?.gatewayId === 'string') lastGatewayId = saved.gatewayId
       if (Number.isFinite(saved?.roomId)) roomId = saved.roomId
     } catch { /* 首次运行没有存档 */ }
   }
@@ -158,7 +182,7 @@ export function apply(ctx, config) {
     if (!force && now - lastPersistAt < 2000) return
     lastPersistAt = now
     try {
-      writeFileSync(statePath, JSON.stringify({ lastSeq, roomId, savedAt: now }))
+      writeFileSync(statePath, JSON.stringify({ lastSeq, gatewayId: lastGatewayId, roomId, savedAt: now }))
     } catch (error) {
       warn('写 stateFile 失败:', error?.message ?? error)
     }
@@ -293,25 +317,50 @@ export function apply(ctx, config) {
       case 'hello': {
         const data = frame.data ?? {}
         reconnectAttempt = 0
+        authProbeNotified = false
         const serverSeq = data.lastSeq
-        if (Number.isSafeInteger(serverSeq) && serverSeq >= 0) {
-          if (lastSeq !== undefined && serverSeq < lastSeq) {
-            warn(`网关事件序号回退 ${lastSeq} → ${serverSeq}，从 0 重连补发`)
+        const serverGatewayId = typeof data.gatewayId === 'string' ? data.gatewayId : ''
+        const restarted = data.seqReset === true ||
+          (Boolean(lastGatewayId) && Boolean(serverGatewayId) && serverGatewayId !== lastGatewayId)
+
+        if (restarted) {
+          log(`检测到 Bot 网关已重启 (${lastGatewayId || 'unknown'} → ${serverGatewayId || 'unknown'})`)
+          lastGatewayId = serverGatewayId
+          if (!data.seqReset && Number.isSafeInteger(lastSeq) && lastSeq > 0) {
             lastSeq = 0
             persistSeq(true)
             ws.close()
             return
           }
-          // hello 在补发消息之前发送，只有没有补发时才可直接推进游标。
-          if (lastSeq === undefined || data.replayed === 0) {
-            lastSeq = serverSeq
-            persistSeq()
+          if (Number.isSafeInteger(serverSeq) && serverSeq >= 0) {
+            // 服务端若已按重启策略补发，先归零游标依次接收，否则直接推进至 serverSeq。
+            lastSeq = (data.replayed ?? 0) > 0 ? 0 : serverSeq
+            persistSeq(true)
+          } else {
+            lastSeq = 0
+            persistSeq(true)
+          }
+        } else {
+          if (serverGatewayId) lastGatewayId = serverGatewayId
+          if (Number.isSafeInteger(serverSeq) && serverSeq >= 0) {
+            if (lastSeq !== undefined && serverSeq < lastSeq) {
+              warn(`网关事件序号回退 ${lastSeq} → ${serverSeq}，从 0 重连补发`)
+              lastSeq = 0
+              persistSeq(true)
+              ws.close()
+              return
+            }
+            // hello 在补发消息之前发送，只有没有补发时才可直接推进游标。
+            if (lastSeq === undefined || data.replayed === 0) {
+              lastSeq = serverSeq
+              persistSeq()
+            }
           }
         }
         selfPlayerId = Number.isFinite(data.selfPlayerId) ? data.selfPlayerId : 0
         roomId = Number.isFinite(data.roomId) ? data.roomId : roomId
         log(`已连接 room #${roomId}`, `selfPlayerId=${selfPlayerId}`, `lastSeq=${lastSeq}`,
-          `replayed=${data.replayed ?? 0}`, `topics=${(data.topics ?? []).join(',')}`)
+          `gatewayId=${lastGatewayId || '-'}`, `replayed=${data.replayed ?? 0}`, `topics=${(data.topics ?? []).join(',')}`)
         if (data.truncated === true) {
           warn('网关已覆盖部分断线消息，将接收仍保留的补发记录')
         }
@@ -382,13 +431,35 @@ export function apply(ctx, config) {
     }
   }
 
+  async function probeAuthError() {
+    const now = Date.now()
+    if (now - lastAuthProbeAt < 30000) return
+    lastAuthProbeAt = now
+    try {
+      const response = await fetch(httpUrl('/api/v1/bot/state?chatLimit=0'), {
+        headers: authHeaders(),
+        signal: AbortSignal.timeout(3000),
+      })
+      if (response.status === 401) {
+        if (!authProbeNotified) {
+          authProbeNotified = true
+          warn('Bot 网关鉴权失败 (HTTP 401)：当前 authToken 与 bot_config.json 不一致，请在 设置 → VRM Bridge 更新 Token 或配置 botConfigPath')
+        }
+        reloadBotConfigFromDisk(true)
+      }
+    } catch { /* 网关尚未监听，忽略 */ }
+  }
+
   function connect() {
     if (stopped) return
     const url = new URL('/api/v1/bot/ws', baseUrl)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('topics', 'chat')
     url.searchParams.set('excludeSelf', 'true')
-    if (lastSeq !== undefined) url.searchParams.set('sinceSeq', String(lastSeq))
+    if (lastSeq !== undefined) {
+      url.searchParams.set('sinceSeq', String(lastSeq))
+      if (lastGatewayId) url.searchParams.set('gatewayId', lastGatewayId)
+    }
     // Node 内置 WebSocket 与浏览器 API 一致，不能自定义请求头，因此用 spec 允许的查询参数传递 token。
     if (token) url.searchParams.set('token', token)
 
@@ -433,6 +504,7 @@ export function apply(ctx, config) {
       }
       if (stopped) return
       log(`连接关闭 code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}`)
+      if (event.code === 1006) void probeAuthError()
       scheduleReconnect()
     })
 

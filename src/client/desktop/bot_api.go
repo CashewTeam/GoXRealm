@@ -225,8 +225,9 @@ func (c *botWSClient) writeLoop(ctx context.Context) {
 
 // botAPIGateway serves the loopback-only, Bearer-authenticated HTTP REST + WebSocket automation API.
 type botAPIGateway struct {
-	bridge *localBridge
-	mux    *http.ServeMux
+	bridge    *localBridge
+	mux       *http.ServeMux
+	gatewayID string
 
 	mu         sync.Mutex
 	listener   net.Listener
@@ -247,9 +248,18 @@ type botAPIGateway struct {
 	vrmaFiles map[string]tempVRMAEntry
 }
 
+func generateBotGatewayID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("gw-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
 func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 	g := &botAPIGateway{
 		bridge:        bridge,
+		gatewayID:     generateBotGatewayID(),
 		speakingUntil: make(map[uint32]time.Time),
 		wsClients:     make(map[*botWSClient]struct{}),
 		vrmaFiles:     make(map[string]tempVRMAEntry),
@@ -741,6 +751,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			"listenAddr":     status.EffectiveListenAddr,
 			"mcpUrl":         status.MCPURL,
 			"rpcConnected":   status.RPCConnected,
+			"gatewayId":      g.gatewayID,
 		},
 		"connected": connected,
 		"self": map[string]any{
@@ -893,6 +904,7 @@ func (g *botAPIGateway) handleEventsGet(w http.ResponseWriter, r *http.Request) 
 		"lastSeq":   lastSeq,
 		"hasMore":   hasMore,
 		"truncated": truncated,
+		"gatewayId": g.gatewayID,
 	})
 }
 
@@ -1624,6 +1636,7 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 		hasSinceSeq = true
 	}
 	excludeSelf := parseQueryBool(q.Get("excludeSelf"))
+	clientGatewayID := strings.TrimSpace(q.Get("gatewayId"))
 	rawTopics := strings.Split(q.Get("topics"), ",")
 
 	// Strict default origin policy (no InsecureSkipVerify) blocks cross-origin browser hijacking
@@ -1645,9 +1658,16 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 	var (
 		replayed  []botEvent
 		truncated bool
+		seqReset  bool
 	)
 	if hasSinceSeq {
-		truncated = sinceSeq > 0 && len(g.events) > 0 && g.events[0].Seq > sinceSeq+1
+		if (clientGatewayID != "" && clientGatewayID != g.gatewayID) || sinceSeq > currentLastSeq {
+			seqReset = true
+			sinceSeq = 0
+			truncated = len(g.events) > 0 && g.events[0].Seq > 1
+		} else {
+			truncated = sinceSeq > 0 && len(g.events) > 0 && g.events[0].Seq > sinceSeq+1
+		}
 		for _, ev := range g.events {
 			if ev.Seq > sinceSeq && client.wantsEvent(ev) {
 				replayed = append(replayed, ev)
@@ -1659,6 +1679,8 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 		"type":      "hello",
 		"timestamp": time.Now().UnixMilli(),
 		"data": map[string]any{
+			"gatewayId":    g.gatewayID,
+			"seqReset":     seqReset,
 			"selfPlayerId": selfID,
 			"roomId":       roomID,
 			"connected":    connected,
