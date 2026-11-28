@@ -14,8 +14,8 @@
       <header class="mac-toolbar">
         <div class="toolbar-left">
           <div class="mac-brand">
-            <div class="mac-brand-icon">VRM</div>
-            <span class="mac-brand-title">VRMLanClient</span>
+            <div id="home-brand-icon" class="mac-brand-icon">VRM</div>
+            <span id="home-brand-title" class="mac-brand-title">VRMLanClient</span>
           </div>
 
           <div class="toolbar-divider"></div>
@@ -36,7 +36,11 @@
           <button id="btn-home-emb-toggle" type="button" class="mac-btn">启动内置服</button>
           <button id="btn-home-emb-join" type="button" class="mac-btn-primary hidden">加入本机</button>
           <button id="btn-open-emb-modal" type="button" class="mac-btn" title="配置内置服务端">服务端设置</button>
-          <div class="toolbar-divider"></div>
+          <div id="bot-toolbar-divider" class="toolbar-divider"></div>
+          <div id="home-bot-pill" class="emb-pill online hidden">
+            <span class="status-dot online"></span>
+            <span id="home-bot-pill-text">Bot</span>
+          </div>
           <button id="btn-home-bot-toggle" type="button" class="mac-btn" title="仅切换当前窗口为 AI Bot 托管模式（独立 bot_config.json，服务端显示为 Headless）">Bot 模式：关</button>
           <button id="btn-open-bot-modal" type="button" class="mac-btn" title="配置独立 Bot 自动化接口与 MCP">Bot 设置</button>
         </div>

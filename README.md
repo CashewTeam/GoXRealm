@@ -40,8 +40,8 @@
 | :--- | :--- |
 | `bin/server/vrm-server-ui.exe` (`src/server/cmd/desktop`) | 服务端桌面管理端（MyGo Native UI，无黑框） |
 | `bin/server/vrm-server.exe` (`src/server/cmd/headless`) | 服务端无头命令行版 |
-| `bin/client/vrm-client-desktop.exe` (`src/client/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，含内置服务端，无黑框） |
-| `bin/client/vrm-bot.exe` (`src/client/headless`) | 无头 AI / 联机压测机器人（复用 `src/client/core`） |
+| `bin/client/vrm-client-desktop.exe` (`src/client/cmd/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，含内置服务端，无黑框） |
+| `bin/client/vrm-bot.exe` (`src/client/cmd/bot`) | 独立 AI Bot / Agent 托管客户端（MyGo WebUI + 3D 视觉 / 语音 / VMC / HTTP+WS / 内置 MCP，无黑框） |
 | `src/server/mobile` | Android / PICO `gomobile` 嵌入式服务端外观包 |
 
 ---
@@ -68,9 +68,9 @@ Pop-Location
 ### 2. 启动服务端与客户端
 1. **启动服务端**（也可直接在客户端主页点击「启动内置服」一键开房）：双击 `bin\server\vrm-server-ui.exe`（或运行 `.\bin\server\vrm-server.exe`），默认监听 `:25545`，首次启动自动生成 `config.json`。
 2. **启动客户端**：双击 `bin\client\vrm-client-desktop.exe`（支持本地多开测试），在主页顶部配置或切换玩家档案与 VRM 模型库，从「局域网世界」或「收藏服务器」加入房间（或点击「加入本机」直接进入内置服务端）。
-3. **可选启动测试机器人**：
+3. **启动独立 AI Bot 客户端**：
    ```powershell
-   .\bin\client\vrm-bot.exe -server 127.0.0.1:25545 -bots 2 -name Bot
+   .\bin\client\vrm-bot.exe -server 127.0.0.1:25545
    ```
 
 ---
@@ -121,9 +121,9 @@ Pop-Location
 
 ---
 
-## AI Bot / Agent 托管模式（v3.0）
+## AI Bot / Agent 独立客户端（v3.0）
 
-与普通玩家客户端共用 `bin/client/vrm-client-desktop.exe`，普通启动保持 `Desktop (2)` 人类玩家形态；在主页右上角开启 **「Bot 模式」** 窗口级开关或携带 `-bot` 启动参数时，当前窗口切换为 AI 托管状态并自动以 `Headless (0)` 身份进房（可与人类窗口同机双开隔离运行，局内顶部支持一键「人工接管」及右上角「返回主页」）。
+AI Bot 已拆分为独立编译入口 **`bin/client/vrm-bot.exe`**（`src/client/cmd/bot`，复用 `src/client/desktop` 共享 3D WebUI 引擎），与普通桌面端 `bin/client/vrm-client-desktop.exe`（`Desktop (2)` 身份，读取 `client_config.json`）彻底隔离。启动 `vrm-bot.exe` 时自动进入 AI 托管状态并默认使用 `bot_client_config.json`（档案与 UUID 隔离）和 `bot_config.json`，以 `Headless (0)` 身份进房（可与桌面客户端同机双开运行，局内顶部支持一键「人工接管」及右上角「返回主页」）。
 
 - **独立配置 `bot_config.json`**（支持 `-bot-config` 隔离路径，首次自动生成 32 位 `authToken`）：
   - `listenAddr`（默认 `"127.0.0.1:25600"`，强制仅监听回环地址且无宽松 CORS）
@@ -133,8 +133,8 @@ Pop-Location
   - `muteOutputAudio`（默认 `true`，仅静音本地扬声器而不阻断嘴型口型动画）
   - `lowPowerRender`（默认 `true`，关闭阴影降采样式省电渲染并启用后台 25 Hz 保底驱动）
 - **自动化接口与内置 MCP Server（`POST /mcp`）**：
-  - **HTTP REST**：`/api/v1/bot/{state,events,session,seat,avatar,motion/move,motion/action,expression,vrma,chat,voice/*,vision}`
-  - **流式 WebSocket**：`GET /api/v1/bot/ws?topics=chat,players,state,voice_pcm,voice_utterance,lifecycle`
+  - **HTTP REST**：`/api/v1/bot/{state,events,session,seat,avatar,motion/move,motion/action,expression,vrma,chat,voice/*,vision}`（`events` 支持 `sinceSeq`、`topics`、`excludeSelf=true` 增量过滤）
+  - **流式 WebSocket**：`GET /api/v1/bot/ws?topics=chat,players,state,voice_pcm,voice_utterance,lifecycle`（支持 `sinceSeq` 断线无间隙补发、`excludeSelf=true` 屏蔽 Bot 自身广播，并附带 `hello` / `lagged` 生命周期帧）
   - **内置 MCP Server（`POST /mcp`）**：同端口挂载无状态 Streamable HTTP JSON-RPC 2.0 端点，零外部依赖提供 12 个高内聚工具（`vrm_bot_get_state`、`vrm_bot_get_vision`、`vrm_bot_poll_events`、`vrm_bot_session`、`vrm_bot_seat`、`vrm_bot_set_avatar`、`vrm_bot_move`、`vrm_bot_action`、`vrm_bot_expression`、`vrm_bot_vrma`、`vrm_bot_send_chat`、`vrm_bot_voice`），主页 Bot 设置弹窗支持「一键复制 MCP 配置 JSON」。
   - **无声卡语音**：Go 层直收远端 PCM 与 25s 强切有界 VAD 分句（最多 20 条 / 10 MB），并按 20ms 切片发声联动本地 `aa` 口型。
   - **离屏纯净视觉**：`GET /api/v1/bot/vision?mode=first_person|look_at|overview`（及 MCP `vrm_bot_get_vision` 多模态图像块）导出无 HUD 纯 3D JPEG 与视锥体内玩家归一化坐标包围盒。

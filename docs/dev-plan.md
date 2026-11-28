@@ -10,9 +10,9 @@
 本阶段围绕 **「共用桌面端入口 + 独立 `bot_config.json` + 可切换 AI Bot / Agent 托管模式」** 展开。不另起独立 Go 渲染栈，而是直接复用 `src/client/desktop` 现有的 VRM 0.x/1.0 渲染、60 Hz SpringBone 物理、[CharacterAnimator](file:///e:/github/VRMLanServer/src/client/desktop/frontend/src/vrm/animations/CharacterAnimator.ts)、[characterAnimations.json](file:///e:/github/VRMLanServer/src/client/desktop/frontend/src/vrm/animations/characterAnimations.json)、VRMA 播控与零重复缓存体系，使 AI Bot 能够 **看见其他玩家的模型样貌与动作**，并对外提供标准自动化接口与 MCP Server。
 
 ### 已确认关键架构决策与工程防坑准则
-1. **启动形态（共用入口 + 窗口级运行时开关）**：
-   - 与人类客户端共用 `bin/client/vrm-client-desktop.exe`，普通双开启动默认保持人类玩家状态；仅在 **当前窗口** 点击主页「Bot 自动化」开关或带 `-bot` 参数启动时激活 Bot 模式（**不把开关态写死在共享配置里**，彻底避免多开时人类窗口被误识别为 `Headless` 或互抢端口）。
-   - 现有 `bin/client/vrm-bot.exe`（`src/client/headless`）保留专门用于轻量级多并发压测。
+1. **启动形态（独立双编译入口 + 共享 3D WebUI 包）**：
+   - `src/client/desktop` 提供共享 3D WebUI + Bridge 引擎包（`package desktop`），由 `src/client/cmd/desktop` 编译为普通人类端 **`bin/client/vrm-client-desktop.exe`**，由 `src/client/cmd/bot` 编译为独立 AI Bot 客户端 **`bin/client/vrm-bot.exe`**（替代原 `src/client/headless`）。
+   - 人类端隐藏 Bot 自动化入口；Bot 端默认隔离读写 `bot_client_config.json` 与 `bot_config.json`，始终激活 Bot 网关并以 `Headless (0)` 进房，支持 `-config`/`-bot-config`/`-api-addr`/`-server` 多开隔离。
 2. **独立 Bot 配置文件（`bot_config.json`）**：
    - Bot 设置单独持久化于 **`bot_config.json`**（支持 `-bot-config` 指定独立路径），与人类客户端 `client_config.json`（档案/模型库/收藏服/视角）彻底隔离。
 3. **服务端身份标识（`ClientTypeHeadless = 0`）**：

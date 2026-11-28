@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"context"
@@ -280,6 +280,15 @@ func mcpToolDefinitions() []mcpTool {
 						"maximum":     200,
 						"description": "Maximum events to return (default 50).",
 					},
+					"topics": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional topic filter list (e.g. ['chat', 'voice_utterance']). Omit for all topics.",
+					},
+					"excludeSelf": map[string]any{
+						"type":        "boolean",
+						"description": "When true, omits events originated by the Bot itself (such as its own chat broadcasts).",
+					},
 					"includeAudioBase64": map[string]any{
 						"type":        "boolean",
 						"description": "When true, embeds wavBase64 (<= 4 MB) inside voice_utterance events for direct speech transcription.",
@@ -546,7 +555,33 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		sinceSeq := uint64(max(0, argInt(args, "sinceSeq", 0)))
 		limit := argInt(args, "limit", 50)
 		includeAudio := argBool(args, "includeAudioBase64", false)
-		events, lastSeq, hasMore := g.pollEvents(sinceSeq, limit)
+		excludeSelf := argBool(args, "excludeSelf", false)
+
+		var rawTopics []string
+		switch tv := args["topics"].(type) {
+		case []any:
+			for _, item := range tv {
+				if s, ok := item.(string); ok {
+					rawTopics = append(rawTopics, s)
+				}
+			}
+		case []string:
+			rawTopics = append(rawTopics, tv...)
+		case string:
+			rawTopics = strings.Split(tv, ",")
+		}
+		var (
+			topicsMap map[string]bool
+			allTopics = true
+		)
+		if len(rawTopics) > 0 {
+			topicsMap, allTopics = parseTopicFilter(rawTopics)
+			if !allTopics && len(topicsMap) == 0 {
+				allTopics = true
+			}
+		}
+
+		events, lastSeq, hasMore, truncated := g.pollEventsFiltered(sinceSeq, limit, topicsMap, allTopics, excludeSelf)
 
 		outEvents := make([]map[string]any, 0, len(events))
 		for _, ev := range events {
@@ -573,9 +608,10 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 			outEvents = append(outEvents, item)
 		}
 		return mcpTextResult(map[string]any{
-			"events":  outEvents,
-			"lastSeq": lastSeq,
-			"hasMore": hasMore,
+			"events":    outEvents,
+			"lastSeq":   lastSeq,
+			"hasMore":   hasMore,
+			"truncated": truncated,
 		})
 
 	case "vrm_bot_session":

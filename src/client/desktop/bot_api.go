@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"context"
@@ -51,6 +51,9 @@ type botChatRecord struct {
 	Name      string `json:"name"`
 	Text      string `json:"text"`
 	Timestamp int64  `json:"timestamp"`
+	IsSelf    bool   `json:"isSelf"`
+	RoomID    uint32 `json:"roomId"`
+	SeatIndex int    `json:"seatIndex,omitempty"`
 }
 
 type tempVRMAEntry struct {
@@ -60,20 +63,10 @@ type tempVRMAEntry struct {
 	CreatedAt time.Time
 }
 
-type botWSClient struct {
-	conn   *websocket.Conn
-	topics map[string]bool
-	all    bool
-	sendCh chan []byte
-	done   chan struct{}
-	once   sync.Once
-}
-
-func newBotWSClient(conn *websocket.Conn, topics []string) *botWSClient {
-	conn.SetReadLimit(1 << 20)
-	topicMap := make(map[string]bool, len(topics))
+func parseTopicFilter(raw []string) (map[string]bool, bool) {
+	topicMap := make(map[string]bool, len(raw))
 	all := false
-	for _, t := range topics {
+	for _, t := range raw {
 		norm := strings.ToLower(strings.TrimSpace(t))
 		if norm == "" {
 			continue
@@ -84,17 +77,58 @@ func newBotWSClient(conn *websocket.Conn, topics []string) *botWSClient {
 		}
 		topicMap[norm] = true
 	}
+	return topicMap, all
+}
+
+func parseQueryBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func botEventIsSelf(ev botEvent) bool {
+	switch d := ev.Data.(type) {
+	case botChatRecord:
+		return d.IsSelf
+	case *botChatRecord:
+		return d != nil && d.IsSelf
+	case map[string]any:
+		v, _ := d["isSelf"].(bool)
+		return v
+	default:
+		return false
+	}
+}
+
+type botWSClient struct {
+	conn        *websocket.Conn
+	topics      map[string]bool
+	all         bool
+	excludeSelf bool
+	sendCh      chan []byte
+	dropped     atomic.Uint64
+	done        chan struct{}
+	once        sync.Once
+}
+
+func newBotWSClient(conn *websocket.Conn, topics []string, excludeSelf bool) *botWSClient {
+	conn.SetReadLimit(1 << 20)
+	topicMap, all := parseTopicFilter(topics)
 	if !all && len(topicMap) == 0 {
 		topicMap["chat"] = true
 		topicMap["players"] = true
 		topicMap["lifecycle"] = true
 	}
 	return &botWSClient{
-		conn:   conn,
-		topics: topicMap,
-		all:    all,
-		sendCh: make(chan []byte, 128),
-		done:   make(chan struct{}),
+		conn:        conn,
+		topics:      topicMap,
+		all:         all,
+		excludeSelf: excludeSelf,
+		sendCh:      make(chan []byte, maxBotEventHistory+64),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -105,16 +139,43 @@ func (c *botWSClient) wants(topic string) bool {
 	return c.topics[strings.ToLower(topic)]
 }
 
+func (c *botWSClient) wantsEvent(ev botEvent) bool {
+	if !c.wants(ev.Topic) {
+		return false
+	}
+	if c.excludeSelf && botEventIsSelf(ev) {
+		return false
+	}
+	return true
+}
+
+func (c *botWSClient) topicList() []string {
+	if c.all {
+		return []string{"*"}
+	}
+	out := make([]string, 0, len(c.topics))
+	for k := range c.topics {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (c *botWSClient) sendRaw(raw []byte) {
+	select {
+	case <-c.done:
+	case c.sendCh <- raw:
+	default:
+		c.dropped.Add(1)
+	}
+}
+
 func (c *botWSClient) sendJSON(v any) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	select {
-	case <-c.done:
-	case c.sendCh <- raw:
-	default:
-	}
+	c.sendRaw(raw)
 }
 
 func (c *botWSClient) close() {
@@ -127,6 +188,25 @@ func (c *botWSClient) close() {
 func (c *botWSClient) writeLoop(ctx context.Context) {
 	defer c.close()
 	for {
+		if dropped := c.dropped.Swap(0); dropped > 0 {
+			lagRaw, err := json.Marshal(map[string]any{
+				"topic":     "lifecycle",
+				"type":      "lagged",
+				"timestamp": time.Now().UnixMilli(),
+				"data": map[string]any{
+					"dropped": dropped,
+					"hint":    "resync via GET /api/v1/bot/events?sinceSeq=<lastSeq>",
+				},
+			})
+			if err == nil {
+				wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				wErr := c.conn.Write(wctx, websocket.MessageText, lagRaw)
+				cancel()
+				if wErr != nil {
+					return
+				}
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -367,36 +447,53 @@ func (g *botAPIGateway) PublishEvent(topic, evType string, data any) uint64 {
 		Timestamp: time.Now().UnixMilli(),
 		Data:      data,
 	}
+	raw, marshalErr := json.Marshal(ev)
 
+	// Maintain strict lock order stateMu -> wsMu so WebSocket replay+subscribe is gap-free.
 	g.stateMu.Lock()
 	g.events = append(g.events, ev)
 	if len(g.events) > maxBotEventHistory {
 		trim := len(g.events) - maxBotEventHistory
 		g.events = append([]botEvent(nil), g.events[trim:]...)
 	}
+	if marshalErr == nil {
+		g.wsMu.Lock()
+		for c := range g.wsClients {
+			if c.wantsEvent(ev) {
+				c.sendRaw(raw)
+			}
+		}
+		g.wsMu.Unlock()
+	}
 	g.stateMu.Unlock()
 
-	g.wsMu.Lock()
-	clients := make([]*botWSClient, 0, len(g.wsClients))
-	for c := range g.wsClients {
-		if c.wants(topic) {
-			clients = append(clients, c)
-		}
-	}
-	g.wsMu.Unlock()
-
-	for _, c := range clients {
-		c.sendJSON(ev)
-	}
 	return seq
 }
 
 func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
+	selfID := g.bridge.client.PlayerID()
+	isSelf := selfID != 0 && msg.PlayerID == selfID
+	roomID := g.bridge.client.Room().RoomID
+	seatIndex := 0
+	if isSelf {
+		seatIndex = g.bridge.client.SeatIndex()
+	} else {
+		for _, p := range g.bridge.client.Players() {
+			if p.PlayerID == msg.PlayerID {
+				seatIndex = p.SeatIndex
+				break
+			}
+		}
+	}
+
 	rec := botChatRecord{
 		PlayerID:  msg.PlayerID,
 		Name:      msg.Name,
 		Text:      msg.Text,
 		Timestamp: msg.Timestamp,
+		IsSelf:    isSelf,
+		RoomID:    roomID,
+		SeatIndex: seatIndex,
 	}
 	g.stateMu.Lock()
 	g.chats = append(g.chats, rec)
@@ -720,7 +817,7 @@ func (g *botAPIGateway) handleStateGet(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, g.buildStatePayload(r.Context(), chatLimit, includeAssets))
 }
 
-func (g *botAPIGateway) pollEvents(sinceSeq uint64, limit int) ([]botEvent, uint64, bool) {
+func (g *botAPIGateway) pollEventsFiltered(sinceSeq uint64, limit int, topics map[string]bool, allTopics bool, excludeSelf bool) ([]botEvent, uint64, bool, bool) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -731,8 +828,15 @@ func (g *botAPIGateway) pollEvents(sinceSeq uint64, limit int) ([]botEvent, uint
 	g.stateMu.RLock()
 	matched := make([]botEvent, 0, limit)
 	hasMore := false
+	truncated := sinceSeq > 0 && len(g.events) > 0 && g.events[0].Seq > sinceSeq+1
 	for _, ev := range g.events {
 		if ev.Seq <= sinceSeq {
+			continue
+		}
+		if !allTopics && len(topics) > 0 && !topics[strings.ToLower(ev.Topic)] {
+			continue
+		}
+		if excludeSelf && botEventIsSelf(ev) {
 			continue
 		}
 		if len(matched) >= limit {
@@ -744,31 +848,51 @@ func (g *botAPIGateway) pollEvents(sinceSeq uint64, limit int) ([]botEvent, uint
 	lastSeq := g.seqCounter.Load()
 	g.stateMu.RUnlock()
 
-	if len(matched) > 0 {
+	if hasMore && len(matched) > 0 {
 		lastSeq = matched[len(matched)-1].Seq
 	}
+	return matched, lastSeq, hasMore, truncated
+}
+
+func (g *botAPIGateway) pollEvents(sinceSeq uint64, limit int) ([]botEvent, uint64, bool) {
+	matched, lastSeq, hasMore, _ := g.pollEventsFiltered(sinceSeq, limit, nil, true, false)
 	return matched, lastSeq, hasMore
 }
 
 func (g *botAPIGateway) handleEventsGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	var sinceSeq uint64
-	if raw := strings.TrimSpace(r.URL.Query().Get("sinceSeq")); raw != "" {
-		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			sinceSeq = n
+	if raw := strings.TrimSpace(q.Get("sinceSeq")); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sinceSeq"})
+			return
 		}
+		sinceSeq = n
 	}
 	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			limit = n
 		}
 	}
 
-	matched, lastSeq, hasMore := g.pollEvents(sinceSeq, limit)
+	var topics map[string]bool
+	allTopics := true
+	if rawTopics := strings.TrimSpace(q.Get("topics")); rawTopics != "" {
+		topics, allTopics = parseTopicFilter(strings.Split(rawTopics, ","))
+		if !allTopics && len(topics) == 0 {
+			allTopics = true
+		}
+	}
+	excludeSelf := parseQueryBool(q.Get("excludeSelf"))
+
+	matched, lastSeq, hasMore, truncated := g.pollEventsFiltered(sinceSeq, limit, topics, allTopics, excludeSelf)
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
-		"events":  matched,
-		"lastSeq": lastSeq,
-		"hasMore": hasMore,
+		"events":    matched,
+		"lastSeq":   lastSeq,
+		"hasMore":   hasMore,
+		"truncated": truncated,
 	})
 }
 
@@ -1485,6 +1609,23 @@ func (g *botAPIGateway) handleVisionGet(w http.ResponseWriter, r *http.Request) 
 }
 
 func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var (
+		sinceSeq    uint64
+		hasSinceSeq bool
+	)
+	if rawSince := strings.TrimSpace(q.Get("sinceSeq")); rawSince != "" {
+		n, err := strconv.ParseUint(rawSince, 10, 64)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sinceSeq"})
+			return
+		}
+		sinceSeq = n
+		hasSinceSeq = true
+	}
+	excludeSelf := parseQueryBool(q.Get("excludeSelf"))
+	rawTopics := strings.Split(q.Get("topics"), ",")
+
 	// Strict default origin policy (no InsecureSkipVerify) blocks cross-origin browser hijacking
 	// while still permitting direct loopback CLI/Python/Agent clients without an Origin header.
 	conn, err := websocket.Accept(w, r, nil)
@@ -1492,12 +1633,48 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawTopics := strings.Split(r.URL.Query().Get("topics"), ",")
-	client := newBotWSClient(conn, rawTopics)
+	client := newBotWSClient(conn, rawTopics, excludeSelf)
 
+	selfID := g.bridge.client.PlayerID()
+	roomID := g.bridge.client.Room().RoomID
+	connected := g.bridge.client.IsConnected()
+
+	g.stateMu.RLock()
 	g.wsMu.Lock()
+	currentLastSeq := g.seqCounter.Load()
+	var (
+		replayed  []botEvent
+		truncated bool
+	)
+	if hasSinceSeq {
+		truncated = sinceSeq > 0 && len(g.events) > 0 && g.events[0].Seq > sinceSeq+1
+		for _, ev := range g.events {
+			if ev.Seq > sinceSeq && client.wantsEvent(ev) {
+				replayed = append(replayed, ev)
+			}
+		}
+	}
+	client.sendJSON(map[string]any{
+		"topic":     "lifecycle",
+		"type":      "hello",
+		"timestamp": time.Now().UnixMilli(),
+		"data": map[string]any{
+			"selfPlayerId": selfID,
+			"roomId":       roomID,
+			"connected":    connected,
+			"lastSeq":      currentLastSeq,
+			"replayed":     len(replayed),
+			"truncated":    truncated,
+			"excludeSelf":  excludeSelf,
+			"topics":       client.topicList(),
+		},
+	})
+	for _, ev := range replayed {
+		client.sendJSON(ev)
+	}
 	g.wsClients[client] = struct{}{}
 	g.wsMu.Unlock()
+	g.stateMu.RUnlock()
 
 	defer func() {
 		g.wsMu.Lock()

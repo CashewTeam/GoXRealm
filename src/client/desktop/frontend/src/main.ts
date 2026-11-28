@@ -20,6 +20,8 @@ const canvasRoot = document.getElementById("canvas-root")!;
 
 // Home Hub Toolbar & Workspace
 const homeOverlay = document.getElementById("home-overlay")!;
+const homeBrandIcon = document.getElementById("home-brand-icon")!;
+const homeBrandTitle = document.getElementById("home-brand-title")!;
 const homeProfileSelect = document.getElementById("home-profile-select") as HTMLSelectElement;
 const btnOpenProfileModal = document.getElementById("btn-open-profile-modal") as HTMLButtonElement;
 const btnOpenModelsModal = document.getElementById("btn-open-models-modal") as HTMLButtonElement;
@@ -29,6 +31,9 @@ const homeEmbText = document.getElementById("home-emb-text")!;
 const btnHomeEmbToggle = document.getElementById("btn-home-emb-toggle") as HTMLButtonElement;
 const btnHomeEmbJoin = document.getElementById("btn-home-emb-join") as HTMLButtonElement;
 const btnOpenEmbModal = document.getElementById("btn-open-emb-modal") as HTMLButtonElement;
+const botToolbarDivider = document.getElementById("bot-toolbar-divider")!;
+const homeBotPill = document.getElementById("home-bot-pill")!;
+const homeBotPillText = document.getElementById("home-bot-pill-text")!;
 const btnHomeBotToggle = document.getElementById("btn-home-bot-toggle") as HTMLButtonElement;
 const btnOpenBotModal = document.getElementById("btn-open-bot-modal") as HTMLButtonElement;
 
@@ -1206,6 +1211,10 @@ function clientTypeLabel(t: number): string {
 function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void {
   botStatus = st;
   if (!st) {
+    homeBrandIcon.textContent = "VRM";
+    homeBrandTitle.textContent = "VRMLanClient";
+    document.title = "VRMLanClient";
+    homeBotPill.classList.add("hidden");
     btnHomeBotToggle.textContent = "Bot 模式：关";
     btnHomeBotToggle.classList.remove("active");
     botHudBar.classList.add("hidden");
@@ -1213,19 +1222,49 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     return;
   }
 
+  const edition = st.edition ?? "";
   const active = st.active;
   const takeover = st.manualTakeover;
+
+  if (edition === "desktop") {
+    homeBrandIcon.textContent = "VRM";
+    homeBrandTitle.textContent = "VRMLanClient";
+    document.title = "VRMLanClient";
+    botToolbarDivider.classList.add("hidden");
+    homeBotPill.classList.add("hidden");
+    btnHomeBotToggle.classList.add("hidden");
+    btnOpenBotModal.classList.add("hidden");
+  } else if (edition === "bot") {
+    homeBrandIcon.textContent = "BOT";
+    homeBrandTitle.textContent = "VRMLanBot";
+    document.title = "VRMLanBot";
+    botToolbarDivider.classList.remove("hidden");
+    homeBotPill.classList.remove("hidden");
+    homeBotPillText.textContent = `AI Bot · ${st.effectiveListenAddr}`;
+    btnHomeBotToggle.classList.add("hidden");
+    btnOpenBotModal.classList.remove("hidden");
+    btnBotModalToggle.classList.add("hidden");
+  } else {
+    homeBrandIcon.textContent = "VRM";
+    homeBrandTitle.textContent = "VRMLanClient";
+    document.title = "VRMLanClient";
+    botToolbarDivider.classList.remove("hidden");
+    homeBotPill.classList.add("hidden");
+    btnHomeBotToggle.classList.remove("hidden");
+    btnOpenBotModal.classList.remove("hidden");
+    btnBotModalToggle.classList.remove("hidden");
+  }
 
   btnHomeBotToggle.textContent = active ? "Bot 模式：开" : "Bot 模式：关";
   btnHomeBotToggle.classList.toggle("active", active);
 
   botStatusBanner.classList.toggle("online", active);
   botStatusTitle.textContent = active
-    ? `当前窗口：AI Bot 托管模式 (${st.effectiveListenAddr})`
+    ? `当前端：独立 AI Bot 客户端 (${st.effectiveListenAddr})`
     : "当前窗口：普通玩家模式 (Desktop)";
   botStatusSub.textContent = active
     ? `握手类型 Headless (0) · MCP 端点 ${st.mcpUrl}`
-    : "窗口级运行开关 · 开启后独立读取 bot_config.json 并以 Headless 类型进房";
+    : "开启后独立读取 bot_config.json 并以 Headless 类型进房";
   btnBotModalToggle.textContent = active ? "关闭当前窗口 Bot 模式" : "开启当前窗口 Bot 模式";
   btnBotModalToggle.classList.toggle("active", active);
 
@@ -1309,7 +1348,7 @@ function renderPlayerListOverlay(): void {
       playerId: myPlayerId,
       uuid: myFullUuid,
       name: myDisplayName || "Me",
-      clientType: 2,
+      clientType: botStatus?.active ? 0 : 2,
       seatIndex: mySeatIndex,
       isAdmin: myIsAdmin,
       isSelf: true,

@@ -1,0 +1,130 @@
+package desktop
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/url"
+
+	"github.com/egoist/mygo"
+)
+
+//go:embed all:frontend/dist
+var frontendDist embed.FS
+
+// DesktopBridge exposes the local loopback bridge address via MyGo IPC as well.
+type DesktopBridge struct {
+	addr string
+}
+
+func (d DesktopBridge) BridgeAddr() string {
+	return d.addr
+}
+
+type AutoConnectOptions struct {
+	ServerAddr string `json:"serverAddr"`
+	Password   string `json:"password,omitempty"`
+	RoomID     uint32 `json:"roomId"`
+}
+
+type LaunchOptions struct {
+	DevURL          string
+	ConfigPath      string
+	BotConfigPath   string
+	BotEdition      bool
+	APIAddrOverride string
+	AutoConnect     *AutoConnectOptions
+}
+
+// Run starts either the standalone Desktop client ("desktop" edition) or standalone AI Bot client ("bot" edition).
+func Run(opts LaunchOptions) error {
+	edition := "desktop"
+	winTitle := "VRMLanClient"
+	if opts.BotEdition {
+		edition = "bot"
+		winTitle = "VRMLanBot (AI Agent)"
+	}
+
+	cfgPath := opts.ConfigPath
+	if cfgPath == "" {
+		if opts.BotEdition {
+			cfgPath = "bot_client_config.json"
+		} else {
+			cfgPath = "client_config.json"
+		}
+	}
+	botCfgPath := opts.BotConfigPath
+	if botCfgPath == "" {
+		botCfgPath = "bot_config.json"
+	}
+
+	var autoConn *botAutoConnect
+	if opts.AutoConnect != nil && opts.AutoConnect.ServerAddr != "" {
+		autoConn = &botAutoConnect{
+			ServerAddr: opts.AutoConnect.ServerAddr,
+			Password:   opts.AutoConnect.Password,
+			RoomID:     opts.AutoConnect.RoomID,
+		}
+	}
+
+	bridge := newLocalBridge(bridgeOptions{
+		ConfigPath:      cfgPath,
+		BotConfigPath:   botCfgPath,
+		Edition:         edition,
+		StartInBotMode:  opts.BotEdition,
+		APIAddrOverride: opts.APIAddrOverride,
+		AutoConnect:     autoConn,
+	})
+	bridgeAddr, err := bridge.Start()
+	if err != nil {
+		return fmt.Errorf("start local bridge failed: %w", err)
+	}
+	defer bridge.Stop()
+
+	mygo.Bind(DesktopBridge{addr: bridgeAddr})
+
+	targetURL := fmt.Sprintf("/?bridge=%s", url.QueryEscape(bridgeAddr))
+	if opts.DevURL != "" {
+		targetURL = fmt.Sprintf("%s/?bridge=%s", opts.DevURL, url.QueryEscape(bridgeAddr))
+	} else {
+		sub, err := fs.Sub(frontendDist, "frontend/dist")
+		if err != nil {
+			return fmt.Errorf("embed frontend dist failed: %w", err)
+		}
+		mygo.SetFrontend(sub)
+	}
+
+	mygo.App.WhenReady(func() {
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:           winTitle,
+			Width:           1280,
+			Height:          800,
+			MinWidth:        900,
+			MinHeight:       600,
+			BackgroundColor: "#0e1118",
+			URL:             targetURL,
+			Page: mygo.PageOptions{
+				BackgroundThrottling: mygo.ThrottlingOff,
+				Autoplay:             mygo.AutoplayAllow,
+			},
+		})
+		if win != nil {
+			bridge.SetWindow(win)
+			if page := win.Page(); page != nil {
+				page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
+					for _, perm := range req.Permissions {
+						if perm == mygo.PermissionMicrophone || perm == mygo.PermissionCamera {
+							return true
+						}
+					}
+					return true
+				})
+			}
+		} else {
+			log.Printf("warning: mygo.NewWindow returned nil")
+		}
+	})
+
+	return mygo.App.Run()
+}

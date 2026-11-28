@@ -117,6 +117,7 @@ export interface BotAutoConnectConfig {
 }
 
 export interface BotRuntimeStatus {
+  edition?: "desktop" | "bot" | "";
   active: boolean;
   manualTakeover: boolean;
   config: BotConfig;

@@ -64,8 +64,8 @@ flowchart TD
     end
 
     subgraph ClientApps["客户端应用层"]
-        DESKTOP["Desktop 客户端 (Type 2)\nMyGo WebUI + 本机回环 Bridge + Three.js\n(MC大厅 · 数据驱动动画 · 60Hz 动态骨 · VMC · 3D语音)"]
-        HEADLESS["Headless 机器人 (Type 0)\nsrc/client/headless (vrm-bot.exe)"]
+        DESKTOP["Desktop 客户端 (Type 2)\nsrc/client/cmd/desktop (vrm-client-desktop.exe)\n(MC大厅 · 数据驱动动画 · 60Hz 动态骨 · 3D语音)"]
+        HEADLESS["独立 AI Bot 客户端 (Type 0)\nsrc/client/cmd/bot (vrm-bot.exe)\n(独立配置文件 · 离屏视觉 · 无声卡语音 · HTTP/WS · MCP)"]
         XR["XR 客户端 (Type 1 — 协议兼容)\nAndroid / PICO"]
     end
 
@@ -121,8 +121,8 @@ flowchart TD
 ### 4.2 Desktop 客户端（`src/client/desktop` — MyGo WebUI + Three.js）
 * **本机回环 Bridge（`bridge.go`）**：
   * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）、窗口级 Bot 模式切换与 Go<->WebView 双向 RPC（`/bridge/bot/*`）以及连接/房间/座位/聊天/VRM 透传。
-* **桌面共用 AI Bot 托管层（`bot_api.go` + `bot_audio.go` + `bot_vmc.go` + `client/core/bot_config.go`）**：
-  * **配置隔离与窗口级开关**：Bot 独立持久化在 `bot_config.json`，`botActive` 为进程内存开关，多开时人类窗口保持 `Desktop (2)`，开启 Bot 模式的窗口自动以 `Headless (0)` 进房并启动仅回环 `Bearer` 鉴权网关（默认 `127.0.0.1:25600`）。
+* **独立 AI Bot 客户端层（`src/client/cmd/bot` + `bot_api.go` + `bot_audio.go` + `bot_vmc.go` + `client/core/bot_config.go`）**：
+  * **独立入口与配置隔离**：`bin/client/vrm-bot.exe` 独立编译自 `src/client/cmd/bot`，默认隔离读写 `bot_client_config.json` 与 `bot_config.json`，始终以 `Headless (0)` 进房并启动仅回环 `Bearer` 鉴权网关（默认 `127.0.0.1:25600`）；`bin/client/vrm-client-desktop.exe`（`src/client/cmd/desktop`）保持纯粹 `Desktop (2)` 人类客户端。
   * **HTTP REST + 流式 WebSocket + 内置 MCP（`/api/v1/bot/*`, `/mcp`）**：提供会话/座位/换装/寻路/动作/定时表情/VRMA/聊天/离屏视觉控制、订阅实时事件的 `/api/v1/bot/ws`，以及 `bot_mcp.go` 无状态 Streamable HTTP JSON-RPC 2.0 MCP Server（12 个高内聚 `vrm_bot_*` 工具，带 Annotations 与多模态视觉返回）。
   * **无声卡语音与 UDP VMC 透传**：`bot_audio.go` 直接从 Go 层解密 `MsgVoice` 并输出分轨 `voice_pcm` 与有界 VAD 分句（25s 硬切、上限 20 条/10 MB），按 20ms 精确切片发声且回推 RMS 驱动口型；`bot_vmc.go` 监听回环 UDP VMC 仅做报头校验并透传前端。
 * **WebView 前端核心模块（`frontend/src/`）**：
@@ -167,9 +167,11 @@ VRMLanServer/
     │       └── headless/               # 命令行无头服务端（vrm-server.exe）
     └── client/
         ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛缓存、多档案/模型/服务器、bot_config.go、LAN 发现）
-        ├── headless/                   # Headless AI / 压测机器人客户端（vrm-bot.exe）
-        └── desktop/                    # MyGo WebUI 桌面客户端 / 共用 Bot 入口（vrm-client-desktop.exe）
-            ├── main.go                 # MyGo 窗口、启动参数（-bot/-bot-config/-api-addr/-auto-*）与权限初始化
+        ├── cmd/
+        │   ├── desktop/                # 普通桌面端独立编译入口（vrm-client-desktop.exe）
+        │   └── bot/                    # 独立 AI Bot 编译入口（vrm-bot.exe）
+        └── desktop/                    # 共享 MyGo WebUI + Bridge + Three.js 引擎包（package desktop）
+            ├── app.go                  # MyGo 窗口初始化与共享启动函数 desktop.Run(LaunchOptions)
             ├── bridge.go               # 本机回环 HTTP + WS Bridge、双向 RPC 与原生文件选择
             ├── bot_api.go              # 回环鉴权 Bot REST + WS + 离屏视觉网关
             ├── bot_mcp.go              # 内置 Streamable HTTP JSON-RPC 2.0 MCP Server（POST /mcp）

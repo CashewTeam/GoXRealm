@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"context"
@@ -33,6 +33,7 @@ type botAutoConnect struct {
 type bridgeOptions struct {
 	ConfigPath      string
 	BotConfigPath   string
+	Edition         string // "", "desktop", or "bot"
 	StartInBotMode  bool
 	APIAddrOverride string
 	AutoConnect     *botAutoConnect
@@ -45,6 +46,7 @@ type rpcResponse struct {
 }
 
 type botRuntimeStatus struct {
+	Edition             string                `json:"edition,omitempty"`
 	Active              bool                  `json:"active"`
 	ManualTakeover      bool                  `json:"manualTakeover"`
 	Config              clientcore.BotConfig  `json:"config"`
@@ -60,6 +62,7 @@ type localBridge struct {
 	client     *clientcore.Client
 	configPath string
 	embedded   *embeddedServerHost
+	edition    string
 
 	winMu sync.Mutex
 	win   *mygo.Window
@@ -180,11 +183,20 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		botCfg.Normalize()
 	}
 
+	edition := strings.ToLower(strings.TrimSpace(opts.Edition))
+	startBot := opts.StartInBotMode
+	if edition == "bot" {
+		startBot = true
+	} else if edition == "desktop" {
+		startBot = false
+	}
+
 	b := &localBridge{
 		configPath:         configPath,
+		edition:            edition,
 		botConfigPath:      botConfigPath,
 		botConfig:          botCfg,
-		botActive:          opts.StartInBotMode,
+		botActive:          startBot,
 		botAPIAddrOverride: strings.TrimSpace(opts.APIAddrOverride),
 		autoConnect:        opts.AutoConnect,
 		rpcPending:         make(map[string]chan rpcResponse),
@@ -1391,6 +1403,7 @@ func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
 		autoCopy = &cp
 	}
 	return botRuntimeStatus{
+		Edition:             b.edition,
 		Active:              b.botActive,
 		ManualTakeover:      b.botManualTakeover,
 		Config:              b.botConfig,
@@ -1535,6 +1548,15 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	if b.edition == "desktop" && req.Active {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "当前为普通桌面端，请运行独立 Bot 客户端 vrm-bot.exe"})
+		return
+	}
+	if b.edition == "bot" && !req.Active {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "独立 Bot 端始终运行于 Bot 模式，不可关闭"})
 		return
 	}
 

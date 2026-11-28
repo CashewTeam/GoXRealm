@@ -24,10 +24,10 @@ Write-Host "==> Building bin/server/vrm-server-ui.exe (MyGo Native UI, no consol
 go build -ldflags="-H=windowsgui" -o (Join-Path $binServerDir "vrm-server-ui.exe") ./src/server/cmd/desktop
 
 Write-Host "==> Building bin/client/vrm-client-desktop.exe (MyGo WebUI, no console window)..." -ForegroundColor Cyan
-go build -ldflags="-H=windowsgui" -o (Join-Path $binClientDir "vrm-client-desktop.exe") ./src/client/desktop
+go build -ldflags="-H=windowsgui" -o (Join-Path $binClientDir "vrm-client-desktop.exe") ./src/client/cmd/desktop
 
-Write-Host "==> Building bin/client/vrm-bot.exe (Headless AI/Load-test client)..." -ForegroundColor Cyan
-go build -o (Join-Path $binClientDir "vrm-bot.exe") ./src/client/headless
+Write-Host "==> Building bin/client/vrm-bot.exe (Standalone AI Bot WebUI, no console window)..." -ForegroundColor Cyan
+go build -ldflags="-H=windowsgui" -o (Join-Path $binClientDir "vrm-bot.exe") ./src/client/cmd/bot
 Pop-Location
 
 Write-Host "==> Build complete:" -ForegroundColor Green

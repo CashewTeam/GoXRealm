@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"context"
@@ -233,6 +233,22 @@ func TestBotMCPToolCallsVisionEventsAndErrorGuidance(t *testing.T) {
 	pollText := pollResp.Result.Content[0].Text
 	if pollResp.Result.IsError || !strings.Contains(pollText, "Hello MCP!") || !strings.Contains(pollText, `"wavBase64"`) {
 		t.Fatalf("expected chat & wavBase64 in vrm_bot_poll_events: %s", pollText)
+	}
+
+	// 2b. vrm_bot_poll_events with topics=['chat'] & excludeSelf=true filters self chat and non-chat topics
+	b.botGateway.PublishEvent("chat", "chat", botChatRecord{
+		PlayerID: 1, Name: "BotSelf", Text: "Self echo hidden", IsSelf: true, RoomID: 1,
+	})
+	pollFilteredRec := postMCP(handler, tok, `{"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"vrm_bot_poll_events","arguments":{"sinceSeq":0,"topics":["chat"],"excludeSelf":true}}}`)
+	var pollFilteredResp struct {
+		Result mcpCallToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(pollFilteredRec.Body.Bytes(), &pollFilteredResp); err != nil {
+		t.Fatal(err)
+	}
+	filteredText := pollFilteredResp.Result.Content[0].Text
+	if pollFilteredResp.Result.IsError || !strings.Contains(filteredText, "Hello MCP!") || strings.Contains(filteredText, "Self echo hidden") || strings.Contains(filteredText, "voice_utterance") {
+		t.Fatalf("expected filtered chat only in vrm_bot_poll_events: %s", filteredText)
 	}
 
 	// 3. vrm_bot_vrma play + vrm_bot_move + vrm_bot_expression + vrm_bot_action

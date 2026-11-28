@@ -3,8 +3,8 @@
 VRMLanServer Desktop Bot / AI Agent Demo (Zero external dependencies — Python 3 stdlib only).
 
 Usage:
-  1. Launch vrm-client-desktop.exe with Bot mode enabled (Home toolbar toggle or `-bot`).
-  2. Connect to a room in the UI or pass `--server 127.0.0.1:25545`.
+  1. Launch standalone Bot client: bin/client/vrm-bot.exe (optionally pass `-server 127.0.0.1:25545`).
+  2. Connect to a room in the UI or pass `--server 127.0.0.1:25545` to this script.
   3. Run:
        python examples/bot_agent_demo.py
        python examples/bot_agent_demo.py --once   # inspect state + save first_person vision JPEG once

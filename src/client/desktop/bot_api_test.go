@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"context"
@@ -252,7 +252,7 @@ func TestBotAPIGatewayWebSocketAndRPCActions(t *testing.T) {
 	}
 	token := b.botAuthToken()
 
-	// 1. Connect /api/v1/bot/ws?topics=chat and verify topic filtering + ping/pong + move_input forwarding
+	// 1. Connect /api/v1/bot/ws?topics=chat and verify hello handshake + topic filtering + ping/pong + move_input forwarding
 	wsURL := "ws://" + boundAddr + "/api/v1/bot/ws?topics=chat&token=" + token
 	botConn, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
@@ -260,8 +260,11 @@ func TestBotAPIGatewayWebSocketAndRPCActions(t *testing.T) {
 	}
 	defer botConn.Close(websocket.StatusNormalClosure, "done")
 
-	// Give server accept loop a moment to register WS client
-	time.Sleep(30 * time.Millisecond)
+	_, helloMsg, err := botConn.Read(ctx)
+	if err != nil || !strings.Contains(string(helloMsg), `"type":"hello"`) {
+		t.Fatalf("expected initial hello frame, got %q (%v)", string(helloMsg), err)
+	}
+
 	b.botGateway.PublishEvent("players", "player_join", map[string]any{"playerId": 99})
 	b.botGateway.RecordChat(protocol.ChatBroadcastData{PlayerID: 99, Name: "Bob", Text: "Only chat should pass", Timestamp: 1})
 
@@ -500,5 +503,293 @@ func TestBotAPIGatewayVisionEndpoint(t *testing.T) {
 		recRaw.Header().Get("X-Vision-Mode") != "overview" ||
 		len(recRaw.Body.Bytes()) != len(fakeJPEG) {
 		t.Fatalf("vision raw jpeg failed: code=%d ct=%q len=%d", recRaw.Code, recRaw.Header().Get("Content-Type"), len(recRaw.Body.Bytes()))
+	}
+}
+
+func TestBotEventsFilterTopicsAndExcludeSelf(t *testing.T) {
+	tmp := t.TempDir()
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		StartInBotMode:  true,
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer b.Stop()
+
+	b.botGateway.PublishEvent("players", "player_join", map[string]any{"playerId": 2})
+	b.botGateway.PublishEvent("chat", "chat", botChatRecord{
+		PlayerID:  1,
+		Name:      "BotSelf",
+		Text:      "My own echo",
+		Timestamp: 1000,
+		IsSelf:    true,
+		RoomID:    3,
+		SeatIndex: 1,
+	})
+	b.botGateway.RecordChat(protocol.ChatBroadcastData{
+		PlayerID:  2,
+		Name:      "Alice",
+		Text:      "Hello Bot",
+		Timestamp: 1001,
+	})
+
+	handler := b.botGateway.Handler()
+	tok := b.botAuthToken()
+
+	// Filter topics=chat & excludeSelf=true -> only Alice's message returns
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/bot/events?sinceSeq=0&topics=chat&excludeSelf=true", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("events status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Events    []botEvent `json:"events"`
+		LastSeq   uint64     `json:"lastSeq"`
+		HasMore   bool       `json:"hasMore"`
+		Truncated bool       `json:"truncated"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Events) != 1 || resp.Events[0].Type != "chat" || resp.HasMore || resp.Truncated {
+		t.Fatalf("unexpected filtered events response: %+v", resp)
+	}
+	dataMap, _ := resp.Events[0].Data.(map[string]any)
+	if dataMap["text"] != "Hello Bot" || dataMap["isSelf"] != false {
+		t.Fatalf("unexpected chat record fields: %+v", dataMap)
+	}
+	if _, ok := dataMap["roomId"]; !ok {
+		t.Fatalf("expected roomId field on botChatRecord: %+v", dataMap)
+	}
+
+	// Invalid sinceSeq -> 400
+	recBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/v1/bot/events?sinceSeq=abc", nil)
+	reqBad.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid sinceSeq status = %d, want 400", recBad.Code)
+	}
+
+	// Fill past maxBotEventHistory to verify truncated=true
+	for i := 0; i < maxBotEventHistory+10; i++ {
+		b.botGateway.PublishEvent("players", "tick", map[string]any{"i": i})
+	}
+	recTrunc := httptest.NewRecorder()
+	reqTrunc := httptest.NewRequest(http.MethodGet, "/api/v1/bot/events?sinceSeq=1&topics=players", nil)
+	reqTrunc.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(recTrunc, reqTrunc)
+	var truncResp struct {
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.Unmarshal(recTrunc.Body.Bytes(), &truncResp); err != nil {
+		t.Fatal(err)
+	}
+	if !truncResp.Truncated {
+		t.Fatal("expected truncated=true when events older than ring buffer are requested")
+	}
+}
+
+func TestBotWSReplayExcludeSelfAndHello(t *testing.T) {
+	tmp := t.TempDir()
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		StartInBotMode:  true,
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer b.Stop()
+
+	boundAddr, err := b.botGateway.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := b.botAuthToken()
+
+	// 1. Reject invalid sinceSeq with 400 before WS upgrade
+	reqBad, _ := http.NewRequest(http.MethodGet, "http://"+boundAddr+"/api/v1/bot/ws?sinceSeq=notanumber", nil)
+	reqBad.Header.Set("Authorization", "Bearer "+tok)
+	badRes, err := (&http.Client{Timeout: 2 * time.Second}).Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid sinceSeq WS status = %d, want 400", badRes.StatusCode)
+	}
+
+	// 2. Seed pre-connect events: self chat + remote chat + player join
+	seqBefore := b.botGateway.PublishEvent("players", "player_join", map[string]any{"playerId": 2})
+	b.botGateway.PublishEvent("chat", "chat", botChatRecord{
+		PlayerID:  1,
+		Name:      "BotSelf",
+		Text:      "Self replay ignored",
+		Timestamp: 100,
+		IsSelf:    true,
+		RoomID:    1,
+	})
+	b.botGateway.RecordChat(protocol.ChatBroadcastData{
+		PlayerID:  2,
+		Name:      "Alice",
+		Text:      "Replay me",
+		Timestamp: 101,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws://" + boundAddr + "/api/v1/bot/ws?topics=chat&excludeSelf=true&sinceSeq=" + strconvItoa(seqBefore) + "&token=" + tok
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Expect hello first with replayed=1
+	_, rawHello, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var helloEnv struct {
+		Type string `json:"type"`
+		Data struct {
+			Replayed    int      `json:"replayed"`
+			Truncated   bool     `json:"truncated"`
+			ExcludeSelf bool     `json:"excludeSelf"`
+			Topics      []string `json:"topics"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawHello, &helloEnv); err != nil {
+		t.Fatal(err)
+	}
+	if helloEnv.Type != "hello" || helloEnv.Data.Replayed != 1 || helloEnv.Data.Truncated || !helloEnv.Data.ExcludeSelf {
+		t.Fatalf("unexpected hello envelope: %s", string(rawHello))
+	}
+
+	// Next frame must be Alice's replayed chat (self chat filtered)
+	_, rawReplay, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawReplay), "Replay me") || strings.Contains(string(rawReplay), "Self replay ignored") {
+		t.Fatalf("unexpected replayed event: %s", string(rawReplay))
+	}
+
+	// Live events: self chat ignored, remote chat delivered
+	b.botGateway.PublishEvent("chat", "chat", botChatRecord{
+		PlayerID:  1,
+		Name:      "BotSelf",
+		Text:      "Live self ignored",
+		Timestamp: 102,
+		IsSelf:    true,
+		RoomID:    1,
+	})
+	b.botGateway.RecordChat(protocol.ChatBroadcastData{
+		PlayerID:  2,
+		Name:      "Alice",
+		Text:      "Live remote delivered",
+		Timestamp: 103,
+	})
+
+	_, rawLive, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawLive), "Live remote delivered") {
+		t.Fatalf("expected live remote chat event, got: %s", string(rawLive))
+	}
+}
+
+func TestBotWSLaggedWarning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clientCh := make(chan *botWSClient, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := newBotWSClient(conn, []string{"chat"}, false)
+		// Fill sendCh completely before starting writeLoop, then push 3 more to trigger dropped counter.
+		for i := 0; i < cap(c.sendCh)+3; i++ {
+			c.sendJSON(map[string]any{"type": "chat", "i": i})
+		}
+		clientCh <- c
+		c.writeLoop(r.Context())
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	<-clientCh
+	_, rawFirst, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lagEnv struct {
+		Type string `json:"type"`
+		Data struct {
+			Dropped uint64 `json:"dropped"`
+			Hint    string `json:"hint"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawFirst, &lagEnv); err != nil {
+		t.Fatal(err)
+	}
+	if lagEnv.Type != "lagged" || lagEnv.Data.Dropped != 3 || !strings.Contains(lagEnv.Data.Hint, "/api/v1/bot/events") {
+		t.Fatalf("expected lagged frame with dropped=3, got: %s", string(rawFirst))
+	}
+}
+
+func TestDesktopAndBotEditionsIsolation(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Desktop edition: Bot inactive by default and toggle-on returns 403
+	desk := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		Edition:         "desktop",
+		StartInBotMode:  true, // Edition="desktop" enforces Bot inactive
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer desk.Stop()
+
+	deskSnap := desk.botStatusSnapshot()
+	if deskSnap.Active || deskSnap.Edition != "desktop" {
+		t.Fatalf("unexpected desktop edition snapshot: %+v", deskSnap)
+	}
+	recDesk := httptest.NewRecorder()
+	reqDesk := httptest.NewRequest(http.MethodPost, "/bridge/bot/toggle", strings.NewReader(`{"active":true}`))
+	desk.handleBotToggle(recDesk, reqDesk)
+	if recDesk.Code != http.StatusForbidden || desk.isBotActive() {
+		t.Fatalf("desktop toggle active=true status=%d active=%v, want 403 false", recDesk.Code, desk.isBotActive())
+	}
+
+	// 2. Standalone Bot edition: Bot active by default and toggle-off returns 400
+	bot := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "bot_client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		Edition:         "bot",
+		StartInBotMode:  false, // Edition="bot" enforces Bot active
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer bot.Stop()
+
+	botSnap := bot.botStatusSnapshot()
+	if !botSnap.Active || botSnap.Edition != "bot" {
+		t.Fatalf("unexpected bot edition snapshot: %+v", botSnap)
+	}
+	recBot := httptest.NewRecorder()
+	reqBot := httptest.NewRequest(http.MethodPost, "/bridge/bot/toggle", strings.NewReader(`{"active":false}`))
+	bot.handleBotToggle(recBot, reqBot)
+	if recBot.Code != http.StatusBadRequest || !bot.isBotActive() {
+		t.Fatalf("bot toggle active=false status=%d active=%v, want 400 true", recBot.Code, bot.isBotActive())
 	}
 }
