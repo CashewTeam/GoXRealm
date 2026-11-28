@@ -16,6 +16,8 @@ import {
   PlayerState,
   RoomInfo,
   RoomSwitchedData,
+  ServerPingResult,
+  ServerPingTarget,
   Transform,
   UploadAvatarResult,
   WelcomeData,
@@ -167,6 +169,69 @@ export class BridgeClient {
     const res = await fetch(`http://${this.bridgeAddr}/bridge/embedded-server/stop`, { method: "POST" });
     if (!res.ok) return null;
     return (await res.json()) as EmbeddedServerStatus;
+  }
+
+  public async saveEmbeddedServerConfig(cfg: EmbeddedServerConfig): Promise<EmbeddedServerStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/embedded-server/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as EmbeddedServerStatus;
+  }
+
+  public async addServer(srv: { name: string; host: string; port: number }): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/servers`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(srv),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(body.error || `添加服务器失败 (${res.status})`);
+    }
+    return body as ClientProfileStore;
+  }
+
+  public async updateServer(
+    id: string,
+    srv: { name: string; host: string; port: number }
+  ): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/servers/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(srv),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(body.error || `更新服务器失败 (${res.status})`);
+    }
+    return body as ClientProfileStore;
+  }
+
+  public async deleteServer(id: string): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/servers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
+  public async pingServers(targets: ServerPingTarget[]): Promise<ServerPingResult[]> {
+    if (!this.bridgeAddr || targets.length === 0) return [];
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/servers/ping`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targets }),
+    });
+    if (!res.ok) return [];
+    const body = await res.json();
+    return (body.results || []) as ServerPingResult[];
   }
 
   public async pickModels(): Promise<

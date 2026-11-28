@@ -77,6 +77,37 @@ func (m *SavedModel) Normalize() {
 	}
 }
 
+// SavedServer represents a bookmarked server entry in the Minecraft-style server manager.
+type SavedServer struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	LastSeen  int64  `json:"lastSeen,omitempty"`
+	CreatedAt int64  `json:"createdAt,omitempty"`
+}
+
+func (s *SavedServer) Normalize() {
+	s.ID = protocol.NormalizeUUID(s.ID)
+	if s.ID == "" {
+		s.ID = protocol.NewUUIDv4()
+	}
+	s.Host = strings.TrimSpace(s.Host)
+	if s.Host == "" {
+		s.Host = "127.0.0.1"
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		s.Port = 25545
+	}
+	s.Name = strings.TrimSpace(s.Name)
+	if s.Name == "" {
+		s.Name = fmt.Sprintf("%s:%d", s.Host, s.Port)
+	}
+	if s.CreatedAt == 0 {
+		s.CreatedAt = time.Now().UnixMilli()
+	}
+}
+
 // EmbeddedServerConfig holds settings for the client's built-in VRM server.
 type EmbeddedServerConfig struct {
 	ServerName         string  `json:"serverName"`
@@ -119,11 +150,12 @@ func (c *EmbeddedServerConfig) Normalize() {
 }
 
 // ClientProfileStore holds multiple saved player profiles, tracks the last selected active UUID,
-// manages the registered VRM model library, and persists optional embedded server configuration.
+// manages the registered VRM model library and saved servers, and persists optional embedded server configuration.
 type ClientProfileStore struct {
 	ActiveUUID     string                `json:"activeUuid"`
 	Profiles       []ClientProfile       `json:"profiles"`
 	Models         []SavedModel          `json:"models,omitempty"`
+	Servers        []SavedServer         `json:"servers,omitempty"`
 	EmbeddedServer *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
 }
 
@@ -241,6 +273,55 @@ func (s *ClientProfileStore) Normalize() {
 	} else {
 		s.EmbeddedServer.Normalize()
 	}
+
+	seenServers := make(map[string]struct{}, len(s.Servers))
+	cleanedServers := make([]SavedServer, 0, len(s.Servers))
+	for _, srv := range s.Servers {
+		srv.Normalize()
+		if _, dup := seenServers[srv.ID]; dup {
+			continue
+		}
+		seenServers[srv.ID] = struct{}{}
+		cleanedServers = append(cleanedServers, srv)
+	}
+	s.Servers = cleanedServers
+}
+
+func (s *ClientProfileStore) FindServerIndex(id string) int {
+	norm := protocol.NormalizeUUID(id)
+	if norm == "" {
+		return -1
+	}
+	for i := range s.Servers {
+		if s.Servers[i].ID == norm {
+			return i
+		}
+	}
+	return -1
+}
+
+// UpsertServer creates or updates a SavedServer entry in the store.
+func (s *ClientProfileStore) UpsertServer(srv SavedServer) SavedServer {
+	srv.Normalize()
+	if idx := s.FindServerIndex(srv.ID); idx >= 0 {
+		if s.Servers[idx].CreatedAt > 0 {
+			srv.CreatedAt = s.Servers[idx].CreatedAt
+		}
+		s.Servers[idx] = srv
+		return srv
+	}
+	s.Servers = append(s.Servers, srv)
+	return srv
+}
+
+// DeleteServer removes a SavedServer by ID.
+func (s *ClientProfileStore) DeleteServer(id string) bool {
+	idx := s.FindServerIndex(id)
+	if idx < 0 {
+		return false
+	}
+	s.Servers = append(s.Servers[:idx], s.Servers[idx+1:]...)
+	return true
 }
 
 func (s *ClientProfileStore) FindModelIndex(id string) int {
@@ -447,7 +528,13 @@ func LoadOrCreateProfileStore(path string) (ClientProfileStore, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			store := ClientProfileStore{}
+			store := ClientProfileStore{
+				Servers: []SavedServer{{
+					Name: "本地服务器",
+					Host: "127.0.0.1",
+					Port: 25545,
+				}},
+			}
 			store.Normalize()
 			if saveErr := SaveProfileStore(path, store); saveErr != nil {
 				return store, saveErr

@@ -1,12 +1,49 @@
 import "./style.css";
 import { BridgeClient } from "./bridge/BridgeClient";
-import { ClientProfile, ClientProfileStore, EmbeddedServerStatus } from "./bridge/protocol";
+import {
+  ClientProfile,
+  ClientProfileStore,
+  DiscoveryServer,
+  EmbeddedServerConfig,
+  EmbeddedServerStatus,
+  SavedServer,
+  ServerPingResult,
+} from "./bridge/protocol";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
 import { World } from "./scene/World";
 
 const canvasRoot = document.getElementById("canvas-root")!;
-const loginOverlay = document.getElementById("login-overlay")!;
-const loginForm = document.getElementById("login-form") as HTMLFormElement;
+
+// Home Hub Toolbar & Workspace
+const homeOverlay = document.getElementById("home-overlay")!;
+const homeProfileSelect = document.getElementById("home-profile-select") as HTMLSelectElement;
+const btnOpenProfileModal = document.getElementById("btn-open-profile-modal") as HTMLButtonElement;
+const btnOpenModelsModal = document.getElementById("btn-open-models-modal") as HTMLButtonElement;
+const homeEmbPill = document.getElementById("home-emb-pill")!;
+const homeEmbDot = document.getElementById("home-emb-dot")!;
+const homeEmbText = document.getElementById("home-emb-text")!;
+const btnHomeEmbToggle = document.getElementById("btn-home-emb-toggle") as HTMLButtonElement;
+const btnHomeEmbJoin = document.getElementById("btn-home-emb-join") as HTMLButtonElement;
+const btnOpenEmbModal = document.getElementById("btn-open-emb-modal") as HTMLButtonElement;
+
+const homeBanner = document.getElementById("home-banner")!;
+const homeBannerText = document.getElementById("home-banner-text")!;
+const btnHomeBannerClose = document.getElementById("btn-home-banner-close") as HTMLButtonElement;
+const savedServerCount = document.getElementById("saved-server-count")!;
+const btnServerAdd = document.getElementById("btn-server-add") as HTMLButtonElement;
+const btnDirectConnect = document.getElementById("btn-direct-connect") as HTMLButtonElement;
+const btnServersRefresh = document.getElementById("btn-servers-refresh") as HTMLButtonElement;
+const savedServerList = document.getElementById("saved-server-list")!;
+const lanScanStatus = document.getElementById("lan-scan-status")!;
+const inputLanPort = document.getElementById("input-lan-port") as HTMLInputElement;
+const btnLanRefresh = document.getElementById("btn-lan-refresh") as HTMLButtonElement;
+const lanServerList = document.getElementById("lan-server-list")!;
+const statusbarProfileInfo = document.getElementById("statusbar-profile-info")!;
+const statusbarEmbAddr = document.getElementById("statusbar-emb-addr") as HTMLButtonElement;
+
+// Profile Modal
+const profileModal = document.getElementById("profile-modal")!;
+const btnProfileClose = document.getElementById("btn-profile-close") as HTMLButtonElement;
 const selectProfile = document.getElementById("select-profile") as HTMLSelectElement;
 const btnProfileNew = document.getElementById("btn-profile-new") as HTMLButtonElement;
 const btnProfileDel = document.getElementById("btn-profile-del") as HTMLButtonElement;
@@ -15,32 +52,81 @@ const deleteConfirmBox = document.getElementById("delete-confirm-box")!;
 const deleteConfirmText = document.getElementById("delete-confirm-text")!;
 const btnDelCancel = document.getElementById("btn-del-cancel") as HTMLButtonElement;
 const btnDelConfirm = document.getElementById("btn-del-confirm") as HTMLButtonElement;
-
 const inputName = document.getElementById("input-name") as HTMLInputElement;
 const inputUuid = document.getElementById("input-uuid") as HTMLInputElement;
-const loginAvatarName = document.getElementById("login-avatar-name")!;
-const btnLoginModels = document.getElementById("btn-login-models") as HTMLButtonElement;
-const btnLoginVrm = document.getElementById("btn-login-vrm") as HTMLButtonElement;
-const btnLoginVrmClear = document.getElementById("btn-login-vrm-clear") as HTMLButtonElement;
-const fileLoginVrm = document.getElementById("file-login-vrm") as HTMLInputElement;
+const btnCopyUuid = document.getElementById("btn-copy-uuid") as HTMLButtonElement;
+const profileAvatarName = document.getElementById("profile-avatar-name")!;
+const btnProfileOpenModels = document.getElementById("btn-profile-open-models") as HTMLButtonElement;
+const btnProfileVrm = document.getElementById("btn-profile-vrm") as HTMLButtonElement;
+const btnProfileVrmClear = document.getElementById("btn-profile-vrm-clear") as HTMLButtonElement;
+const fileProfileVrm = document.getElementById("file-profile-vrm") as HTMLInputElement;
 
-const inputServer = document.getElementById("input-server") as HTMLInputElement;
-const inputPort = document.getElementById("input-port") as HTMLInputElement;
-const inputPassword = document.getElementById("input-password") as HTMLInputElement;
-const btnDiscover = document.getElementById("btn-discover") as HTMLButtonElement;
-const discoveredList = document.getElementById("discovered-list")!;
-const loginError = document.getElementById("login-error")!;
-const btnConnect = document.getElementById("btn-connect") as HTMLButtonElement;
-const embStatusText = document.getElementById("emb-status-text")!;
-const btnEmbToggle = document.getElementById("btn-emb-toggle") as HTMLButtonElement;
+// Server Edit Modal
+const serverEditModal = document.getElementById("server-edit-modal")!;
+const serverEditTitle = document.getElementById("server-edit-title")!;
+const serverEditForm = document.getElementById("server-edit-form") as HTMLFormElement;
+const srvEditName = document.getElementById("srv-edit-name") as HTMLInputElement;
+const srvEditHost = document.getElementById("srv-edit-host") as HTMLInputElement;
+const srvEditPort = document.getElementById("srv-edit-port") as HTMLInputElement;
+const srvEditError = document.getElementById("srv-edit-error")!;
+const btnSrvEditCancel = document.getElementById("btn-srv-edit-cancel") as HTMLButtonElement;
+const btnSrvEditCancel2 = document.getElementById("btn-srv-edit-cancel-2") as HTMLButtonElement;
+const btnSrvEditSave = document.getElementById("btn-srv-edit-save") as HTMLButtonElement;
+
+// Direct Connect Modal
+const directConnectModal = document.getElementById("direct-connect-modal")!;
+const directConnectForm = document.getElementById("direct-connect-form") as HTMLFormElement;
+const directHost = document.getElementById("direct-host") as HTMLInputElement;
+const directPort = document.getElementById("direct-port") as HTMLInputElement;
+const directPassword = document.getElementById("direct-password") as HTMLInputElement;
+const directError = document.getElementById("direct-error")!;
+const btnDirectCancel = document.getElementById("btn-direct-cancel") as HTMLButtonElement;
+const btnDirectCancel2 = document.getElementById("btn-direct-cancel-2") as HTMLButtonElement;
+const btnDirectSubmit = document.getElementById("btn-direct-submit") as HTMLButtonElement;
+
+// Embedded Server Modal
+const embeddedServerModal = document.getElementById("embedded-server-modal")!;
+const embModalStatusBox = document.getElementById("emb-modal-status-box")!;
+const embModalStatus = document.getElementById("emb-modal-status")!;
+const embModalCache = document.getElementById("emb-modal-cache")!;
+const btnEmbModalJoin = document.getElementById("btn-emb-modal-join") as HTMLButtonElement;
 const embName = document.getElementById("emb-name") as HTMLInputElement;
 const embPort = document.getElementById("emb-port") as HTMLInputElement;
 const embPassword = document.getElementById("emb-password") as HTMLInputElement;
-const embRunningRow = document.getElementById("emb-running-row")!;
-const embAddrLabel = document.getElementById("emb-addr-label")!;
-const btnEmbFill = document.getElementById("btn-emb-fill") as HTMLButtonElement;
+const embMaxPlayers = document.getElementById("emb-max-players") as HTMLInputElement;
+const embVoiceDist = document.getElementById("emb-voice-dist") as HTMLInputElement;
+const embLanDisc = document.getElementById("emb-lan-disc") as HTMLInputElement;
+const embLanWrap = document.getElementById("emb-lan-wrap")!;
+const embLanList = document.getElementById("emb-lan-list")!;
 const embError = document.getElementById("emb-error")!;
+const btnEmbSave = document.getElementById("btn-emb-save") as HTMLButtonElement;
+const btnEmbModalToggle = document.getElementById("btn-emb-modal-toggle") as HTMLButtonElement;
+const btnEmbClose = document.getElementById("btn-emb-close") as HTMLButtonElement;
 
+// Password & Confirm Modals
+const passwordModal = document.getElementById("password-modal")!;
+const pwdTargetLabel = document.getElementById("pwd-target-label")!;
+const passwordForm = document.getElementById("password-form") as HTMLFormElement;
+const pwdInput = document.getElementById("pwd-input") as HTMLInputElement;
+const pwdError = document.getElementById("pwd-error")!;
+const btnPwdCancel = document.getElementById("btn-pwd-cancel") as HTMLButtonElement;
+const btnPwdCancel2 = document.getElementById("btn-pwd-cancel-2") as HTMLButtonElement;
+const btnPwdSubmit = document.getElementById("btn-pwd-submit") as HTMLButtonElement;
+
+const confirmModal = document.getElementById("confirm-modal")!;
+const confirmModalText = document.getElementById("confirm-modal-text")!;
+const btnConfirmClose = document.getElementById("btn-confirm-close") as HTMLButtonElement;
+const btnConfirmCancel = document.getElementById("btn-confirm-cancel") as HTMLButtonElement;
+const btnConfirmOk = document.getElementById("btn-confirm-ok") as HTMLButtonElement;
+
+// Model Library Modal
+const modelLibraryModal = document.getElementById("model-library-modal")!;
+const btnModelAdd = document.getElementById("btn-model-add") as HTMLButtonElement;
+const btnModelClose = document.getElementById("btn-model-close") as HTMLButtonElement;
+const modelLibraryFeedback = document.getElementById("model-library-feedback")!;
+const modelLibraryList = document.getElementById("model-library-list")!;
+
+// In-World HUD
 const hud = document.getElementById("hud")!;
 const hudRoom = document.getElementById("hud-room")!;
 const hudEnc = document.getElementById("hud-enc")!;
@@ -59,11 +145,6 @@ const btnDisconnect = document.getElementById("btn-disconnect")!;
 const btnImportVrm = document.getElementById("btn-import-vrm") as HTMLButtonElement;
 const btnHudModels = document.getElementById("btn-hud-models") as HTMLButtonElement;
 const btnImportVrma = document.getElementById("btn-import-vrma") as HTMLButtonElement;
-const modelLibraryModal = document.getElementById("model-library-modal")!;
-const btnModelAdd = document.getElementById("btn-model-add") as HTMLButtonElement;
-const btnModelClose = document.getElementById("btn-model-close") as HTMLButtonElement;
-const modelLibraryFeedback = document.getElementById("model-library-feedback")!;
-const modelLibraryList = document.getElementById("model-library-list")!;
 const fileVrm = document.getElementById("file-vrm") as HTMLInputElement;
 const fileVrma = document.getElementById("file-vrma") as HTMLInputElement;
 const vrmaControls = document.getElementById("vrma-controls")!;
@@ -102,7 +183,7 @@ const chatLog = document.getElementById("chat-log")!;
 const chatForm = document.getElementById("chat-form") as HTMLFormElement;
 const chatInput = document.getElementById("chat-input") as HTMLInputElement;
 
-inputName.value = `Player-${Math.floor(100 + Math.random() * 900)}`;
+const DEFAULT_SERVER_PORT = 25545;
 
 let myPlayerId = 0;
 let profileStore: ClientProfileStore | null = null;
@@ -113,50 +194,67 @@ let lastLiveMicRms = 0;
 let lastLiveMicTx = false;
 const exprSliderEls = new Map<string, { input: HTMLInputElement; valSpan: HTMLSpanElement; dragging: boolean }>();
 
-const DEFAULT_SERVER_PORT = 25545;
+let selectedServerId: string | null = null;
+const serverPingMap = new Map<string, ServerPingResult>();
+let isPingingServers = false;
+let lanServers: DiscoveryServer[] = [];
+let editingServerId: string | null = null;
+let editingModelId: string | null = null;
+let lastEmbeddedStatus: EmbeddedServerStatus | null = null;
+let pendingPasswordTarget: { addr: string; label: string } | null = null;
+let pendingConfirmAction: (() => Promise<void>) | null = null;
+let isConnecting = false;
 
-function splitServerHostPort(raw: string): { host: string; port: string } {
+function normalizePort(raw: string | number): number {
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (Number.isInteger(n) && n >= 1 && n <= 65535) {
+    return n;
+  }
+  return DEFAULT_SERVER_PORT;
+}
+
+function splitHostPortInput(raw: string, fallbackPort = DEFAULT_SERVER_PORT): { host: string; port: number } {
   const s = raw.trim();
-  if (!s) return { host: "127.0.0.1", port: String(DEFAULT_SERVER_PORT) };
+  if (!s) return { host: "127.0.0.1", port: fallbackPort };
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) {
     try {
       const u = new URL(s);
-      const port = u.port || String(DEFAULT_SERVER_PORT);
-      return { host: `${u.protocol}//${u.hostname}`, port };
+      return {
+        host: `${u.protocol}//${u.hostname}`,
+        port: normalizePort(u.port || fallbackPort),
+      };
     } catch {
-      return { host: s, port: String(DEFAULT_SERVER_PORT) };
+      return { host: s, port: fallbackPort };
     }
   }
   const bracketMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(s);
   if (bracketMatch) {
-    return { host: `[${bracketMatch[1]}]`, port: bracketMatch[2] || String(DEFAULT_SERVER_PORT) };
+    return {
+      host: `[${bracketMatch[1]}]`,
+      port: normalizePort(bracketMatch[2] || fallbackPort),
+    };
   }
   const colonIdx = s.lastIndexOf(":");
   if (colonIdx > 0 && s.indexOf(":") === colonIdx) {
     const maybePort = s.slice(colonIdx + 1).trim();
     if (/^\d+$/.test(maybePort)) {
-      return { host: s.slice(0, colonIdx).trim() || "127.0.0.1", port: maybePort };
+      return {
+        host: s.slice(0, colonIdx).trim() || "127.0.0.1",
+        port: normalizePort(maybePort),
+      };
     }
   }
-  return { host: s, port: String(DEFAULT_SERVER_PORT) };
+  return { host: s, port: fallbackPort };
 }
 
-function getNormalizedPort(): string {
-  const n = Number(inputPort.value.trim());
-  if (Number.isInteger(n) && n >= 1 && n <= 65535) {
-    return String(n);
-  }
-  return String(DEFAULT_SERVER_PORT);
-}
-
-function composeServerAddr(): string {
-  const host = inputServer.value.trim();
+function composeHostPort(hostRaw: string, portRaw: number | string): string {
+  const host = hostRaw.trim();
+  const port = normalizePort(portRaw);
   if (!host) return "";
-  const port = getNormalizedPort();
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(host)) {
     try {
       const u = new URL(host);
-      u.port = port;
+      u.port = String(port);
       return u.toString().replace(/\/$/, "");
     } catch {
       return `${host}:${port}`;
@@ -166,10 +264,55 @@ function composeServerAddr(): string {
     return `${host}:${port}`;
   }
   if (host.includes(":") && !host.startsWith("[")) {
-    // Raw IPv6 address without brackets
     return `[${host}]:${port}`;
   }
   return `${host}:${port}`;
+}
+
+function wireAutoSplitHostPort(hostEl: HTMLInputElement, portEl: HTMLInputElement): void {
+  hostEl.addEventListener("input", () => {
+    const raw = hostEl.value.trim();
+    const match = /^([^:\s\/]+):(\d{1,5})$/.exec(raw);
+    if (match) {
+      const p = Number(match[2]);
+      if (p >= 1 && p <= 65535) {
+        hostEl.value = match[1];
+        portEl.value = String(p);
+      }
+    }
+  });
+}
+
+function showHomeBanner(msg: string, isError = false): void {
+  if (!msg) {
+    homeBanner.classList.add("hidden");
+    homeBanner.classList.remove("error");
+    homeBannerText.textContent = "";
+    return;
+  }
+  homeBannerText.textContent = msg;
+  homeBanner.classList.toggle("error", isError);
+  homeBanner.classList.remove("hidden");
+}
+
+function hideAllModals(): void {
+  profileModal.classList.add("hidden");
+  modelLibraryModal.classList.add("hidden");
+  serverEditModal.classList.add("hidden");
+  directConnectModal.classList.add("hidden");
+  embeddedServerModal.classList.add("hidden");
+  passwordModal.classList.add("hidden");
+  confirmModal.classList.add("hidden");
+  deleteConfirmBox.classList.add("hidden");
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function flashSavedBadge(msg = "已自动保存"): void {
@@ -181,51 +324,572 @@ function flashSavedBadge(msg = "已自动保存"): void {
   }, 1600);
 }
 
+function formatProfileModelLabel(p: ClientProfile): string {
+  if (p.hasCachedAvatar && (p.avatarAlias || p.avatarFileName)) {
+    return p.avatarAlias || p.avatarFileName || "已绑定模型";
+  }
+  return "默认占位体";
+}
+
 function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = false): void {
   profileStore = store;
+
+  // Sync both quick-switcher and modal profile dropdown
+  homeProfileSelect.innerHTML = "";
   selectProfile.innerHTML = "";
   for (const p of store.profiles) {
-    const opt = document.createElement("option");
-    opt.value = p.uuid;
-    opt.textContent = p.name;
-    selectProfile.appendChild(opt);
+    const quickOpt = document.createElement("option");
+    quickOpt.value = p.uuid;
+    quickOpt.textContent = `${p.name} · ${formatProfileModelLabel(p)}`;
+    homeProfileSelect.appendChild(quickOpt);
+
+    const modalOpt = document.createElement("option");
+    modalOpt.value = p.uuid;
+    modalOpt.textContent = p.name;
+    selectProfile.appendChild(modalOpt);
   }
+  homeProfileSelect.value = store.activeUuid;
   selectProfile.value = store.activeUuid;
 
   const active = store.profiles.find((p) => p.uuid === store.activeUuid) ?? store.profiles[0] ?? null;
   mySavedProfile = active;
-  if (!active) return;
+  if (active) {
+    if (!preserveTypingFocus || document.activeElement !== inputName) {
+      inputName.value = active.name;
+    }
+    inputUuid.value = active.uuid;
 
-  if (!preserveTypingFocus || document.activeElement !== inputName) {
-    inputName.value = active.name;
-  }
-  const { host, port } = splitServerHostPort(active.lastServerAddr);
-  if (!preserveTypingFocus || document.activeElement !== inputServer) {
-    inputServer.value = host;
-  }
-  if (!preserveTypingFocus || document.activeElement !== inputPort) {
-    inputPort.value = port;
-  }
-  inputUuid.value = active.uuid;
+    if (active.hasCachedAvatar && (active.avatarAlias || active.avatarFileName)) {
+      profileAvatarName.textContent =
+        active.avatarAlias && active.avatarAlias !== active.avatarFileName
+          ? `${active.avatarAlias} (${active.avatarFileName})`
+          : active.avatarAlias || active.avatarFileName!;
+      btnProfileVrmClear.classList.remove("hidden");
+    } else {
+      profileAvatarName.textContent = "默认占位体（未绑定 VRM）";
+      btnProfileVrmClear.classList.add("hidden");
+    }
 
-  if (active.hasCachedAvatar && (active.avatarAlias || active.avatarFileName)) {
-    loginAvatarName.textContent =
-      active.avatarAlias && active.avatarAlias !== active.avatarFileName
-        ? `${active.avatarAlias} (${active.avatarFileName})`
-        : active.avatarAlias || active.avatarFileName!;
-    btnLoginVrm.textContent = "更换模型";
-    btnLoginVrmClear.classList.remove("hidden");
-  } else {
-    loginAvatarName.textContent = "默认占位体（未选择 VRM）";
-    btnLoginVrm.textContent = "选择模型";
-    btnLoginVrmClear.classList.add("hidden");
+    const modelText = formatProfileModelLabel(active);
+    statusbarProfileInfo.textContent = `当前角色：${active.name} (${active.uuid.slice(0, 8)}) · 模型：${modelText} · X25519 + AES-256-GCM 零证书加密`;
   }
+
+  renderSavedServers();
   if (!modelLibraryModal.classList.contains("hidden")) {
     renderModelLibrary();
   }
 }
 
-let editingModelId: string | null = null;
+// =====================================================================
+// Saved Servers List + Health Ping
+// =====================================================================
+
+function renderSavedServers(): void {
+  const servers = profileStore?.servers ?? [];
+  savedServerCount.textContent = String(servers.length);
+  savedServerList.innerHTML = "";
+
+  if (servers.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "list-empty";
+    empty.textContent = "暂无收藏服务器，点击「+ 添加服务器」或从下方局域网世界收藏";
+    savedServerList.appendChild(empty);
+    return;
+  }
+
+  for (const s of servers) {
+    const ping = serverPingMap.get(s.id);
+    const row = document.createElement("div");
+    row.className = `server-row${selectedServerId === s.id ? " selected" : ""}`;
+    row.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest("button")) return;
+      selectedServerId = s.id;
+      renderSavedServers();
+    });
+    row.addEventListener("dblclick", (e) => {
+      if ((e.target as HTMLElement).closest("button")) return;
+      triggerServerJoin(s, ping);
+    });
+
+    const left = document.createElement("div");
+    left.className = "server-row-left";
+
+    const iconBox = document.createElement("div");
+    iconBox.className = `server-icon-box${ping?.online ? " online" : ""}`;
+    iconBox.textContent = ping?.online ? `${ping.rttMs}ms` : isPingingServers && !ping ? "..." : "OFF";
+
+    const info = document.createElement("div");
+    info.className = "server-main-info";
+
+    const nameLine = document.createElement("div");
+    nameLine.className = "server-name-line";
+
+    const dot = document.createElement("span");
+    dot.className = `status-dot ${ping ? (ping.online ? "online" : "offline") : isPingingServers ? "pending" : ""}`;
+    nameLine.appendChild(dot);
+
+    const title = document.createElement("span");
+    title.className = "server-title";
+    title.textContent = s.name;
+    nameLine.appendChild(title);
+
+    if (ping?.online && ping.passwordEnabled) {
+      const lock = document.createElement("span");
+      lock.className = "mac-tag lock";
+      lock.textContent = "🔒 密码";
+      nameLine.appendChild(lock);
+    }
+
+    const subLine = document.createElement("div");
+    subLine.className = "server-sub-line";
+    const addr = composeHostPort(s.host, s.port);
+    if (ping?.online) {
+      const srvNamePart = ping.serverName && ping.serverName !== s.name ? ` · ${ping.serverName}` : "";
+      const verPart = ping.version ? ` (${ping.version})` : "";
+      subLine.textContent = `${addr}${srvNamePart}${verPart}`;
+    } else if (ping && !ping.online) {
+      subLine.textContent = `${addr} · 未响应（离线或端口未开放）`;
+    } else {
+      subLine.textContent = addr;
+    }
+
+    info.appendChild(nameLine);
+    info.appendChild(subLine);
+    left.appendChild(iconBox);
+    left.appendChild(info);
+
+    const badges = document.createElement("div");
+    badges.className = "server-meta-badges";
+    if (ping?.online) {
+      const cnt = document.createElement("span");
+      cnt.className = "mac-tag online";
+      cnt.textContent = `${ping.onlinePlayers} 人在线`;
+      badges.appendChild(cnt);
+    } else if (ping && !ping.online) {
+      const off = document.createElement("span");
+      off.className = "mac-tag offline";
+      off.textContent = "离线";
+      badges.appendChild(off);
+    } else if (isPingingServers) {
+      const wait = document.createElement("span");
+      wait.className = "mac-tag";
+      wait.textContent = "探测中...";
+      badges.appendChild(wait);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "server-row-actions";
+
+    const btnJoin = document.createElement("button");
+    btnJoin.type = "button";
+    btnJoin.className = "mac-btn-primary";
+    btnJoin.textContent = "加入";
+    btnJoin.disabled = isConnecting;
+    btnJoin.addEventListener("click", () => triggerServerJoin(s, ping));
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "mac-btn";
+    btnEdit.textContent = "编辑";
+    btnEdit.addEventListener("click", () => openServerEditModal(s));
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "mac-btn-danger";
+    btnDel.textContent = "删除";
+    btnDel.addEventListener("click", () => {
+      openConfirmModal(`确定从收藏列表移除服务器「${s.name}」吗？`, async () => {
+        const updated = await bridge.deleteServer(s.id);
+        if (updated) {
+          serverPingMap.delete(s.id);
+          if (selectedServerId === s.id) selectedServerId = null;
+          renderProfileStore(updated);
+          showHomeBanner(`已移除收藏服务器「${s.name}」`);
+        }
+      });
+    });
+
+    actions.appendChild(btnJoin);
+    actions.appendChild(btnEdit);
+    actions.appendChild(btnDel);
+
+    row.appendChild(left);
+    row.appendChild(badges);
+    row.appendChild(actions);
+    savedServerList.appendChild(row);
+  }
+}
+
+async function pingAllSavedServers(): Promise<void> {
+  const servers = profileStore?.servers ?? [];
+  if (servers.length === 0) {
+    renderSavedServers();
+    return;
+  }
+  isPingingServers = true;
+  btnServersRefresh.disabled = true;
+  renderSavedServers();
+  try {
+    const results = await bridge.pingServers(
+      servers.map((s) => ({ id: s.id, host: s.host, port: s.port }))
+    );
+    for (const r of results) {
+      serverPingMap.set(r.id, r);
+    }
+  } finally {
+    isPingingServers = false;
+    btnServersRefresh.disabled = false;
+    renderSavedServers();
+  }
+}
+
+function triggerServerJoin(srv: SavedServer, ping?: ServerPingResult): void {
+  const addr = composeHostPort(srv.host, srv.port);
+  if (ping?.online && ping.passwordEnabled) {
+    openPasswordModal(addr, srv.name);
+    return;
+  }
+  void connectToServer(addr, "", srv.name);
+}
+
+// =====================================================================
+// LAN Worlds Discovery
+// =====================================================================
+
+function renderLanServers(): void {
+  lanServerList.innerHTML = "";
+  if (lanServers.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "list-empty";
+    empty.textContent = "未扫描到局域网服务端（请确认在同一网段且服务端已开启 UDP 发现）";
+    lanServerList.appendChild(empty);
+    return;
+  }
+
+  const savedKeys = new Set(
+    (profileStore?.servers ?? []).map((s) => composeHostPort(s.host, s.port).toLowerCase())
+  );
+
+  for (const s of lanServers) {
+    const addr = composeHostPort(s.host, s.port);
+    const alreadySaved = savedKeys.has(addr.toLowerCase());
+
+    const row = document.createElement("div");
+    row.className = "server-row";
+    row.addEventListener("dblclick", (e) => {
+      if ((e.target as HTMLElement).closest("button")) return;
+      if (s.passwordEnabled) {
+        openPasswordModal(addr, s.name);
+      } else {
+        void connectToServer(addr, "", s.name);
+      }
+    });
+
+    const left = document.createElement("div");
+    left.className = "server-row-left";
+
+    const iconBox = document.createElement("div");
+    iconBox.className = "server-icon-box online";
+    iconBox.textContent = "LAN";
+
+    const info = document.createElement("div");
+    info.className = "server-main-info";
+
+    const nameLine = document.createElement("div");
+    nameLine.className = "server-name-line";
+
+    const dot = document.createElement("span");
+    dot.className = "status-dot online";
+    nameLine.appendChild(dot);
+
+    const title = document.createElement("span");
+    title.className = "server-title";
+    title.textContent = s.name;
+    nameLine.appendChild(title);
+
+    if (s.passwordEnabled) {
+      const lock = document.createElement("span");
+      lock.className = "mac-tag lock";
+      lock.textContent = "🔒 密码";
+      nameLine.appendChild(lock);
+    }
+
+    const sub = document.createElement("div");
+    sub.className = "server-sub-line";
+    sub.textContent = `${addr} · ${s.version || "VRM Server"}`;
+
+    info.appendChild(nameLine);
+    info.appendChild(sub);
+    left.appendChild(iconBox);
+    left.appendChild(info);
+
+    const badges = document.createElement("div");
+    badges.className = "server-meta-badges";
+    const cnt = document.createElement("span");
+    cnt.className = "mac-tag online";
+    cnt.textContent = `${s.players}/${s.maxPlayers}`;
+    badges.appendChild(cnt);
+
+    const actions = document.createElement("div");
+    actions.className = "server-row-actions";
+
+    const btnJoin = document.createElement("button");
+    btnJoin.type = "button";
+    btnJoin.className = "mac-btn-primary";
+    btnJoin.textContent = "加入";
+    btnJoin.disabled = isConnecting;
+    btnJoin.addEventListener("click", () => {
+      if (s.passwordEnabled) {
+        openPasswordModal(addr, s.name);
+      } else {
+        void connectToServer(addr, "", s.name);
+      }
+    });
+
+    const btnFav = document.createElement("button");
+    btnFav.type = "button";
+    btnFav.className = "mac-btn";
+    btnFav.textContent = alreadySaved ? "已收藏" : "收藏";
+    btnFav.disabled = alreadySaved;
+    btnFav.addEventListener("click", async () => {
+      const updated = await bridge.addServer({ name: s.name, host: s.host, port: s.port });
+      if (updated) {
+        renderProfileStore(updated);
+        renderLanServers();
+        showHomeBanner(`已将「${s.name} (${addr})」添加到收藏服务器`);
+        void pingAllSavedServers();
+      }
+    });
+
+    actions.appendChild(btnJoin);
+    actions.appendChild(btnFav);
+
+    row.appendChild(left);
+    row.appendChild(badges);
+    row.appendChild(actions);
+    lanServerList.appendChild(row);
+  }
+}
+
+async function scanLanWorlds(): Promise<void> {
+  const scanPort = normalizePort(inputLanPort.value);
+  inputLanPort.value = String(scanPort);
+  btnLanRefresh.disabled = true;
+  lanScanStatus.textContent = `正在扫描 UDP :${scanPort}...`;
+
+  try {
+    const portsToScan = [scanPort];
+    if (lastEmbeddedStatus?.running && lastEmbeddedStatus.port && lastEmbeddedStatus.port !== scanPort) {
+      portsToScan.push(lastEmbeddedStatus.port);
+    }
+    const batches = await Promise.all(portsToScan.map((p) => bridge.discoverLanServers(p)));
+    const dedup = new Map<string, DiscoveryServer>();
+    for (const list of batches) {
+      for (const s of list) {
+        const key = composeHostPort(s.host, s.port).toLowerCase();
+        if (!dedup.has(key)) {
+          dedup.set(key, s);
+        }
+      }
+    }
+    lanServers = Array.from(dedup.values());
+    lanScanStatus.textContent = `发现 ${lanServers.length} 个局域网服务端`;
+    renderLanServers();
+  } catch {
+    lanScanStatus.textContent = "局域网扫描失败";
+  } finally {
+    btnLanRefresh.disabled = false;
+  }
+}
+
+// =====================================================================
+// Embedded Server Controls & Settings Modal
+// =====================================================================
+
+function readEmbeddedConfigFromInputs(): EmbeddedServerConfig {
+  const base = lastEmbeddedStatus?.config;
+  const maxP = Number(embMaxPlayers.value.trim());
+  const voiceDist = Number(embVoiceDist.value.trim());
+  return {
+    serverName: embName.value.trim() || "VRMLan Embedded",
+    port: normalizePort(embPort.value),
+    maxPlayers: Number.isInteger(maxP) && maxP >= 2 ? maxP : base?.maxPlayers ?? 32,
+    roomPassword: embPassword.value,
+    voiceMaxDistance: !Number.isNaN(voiceDist) && voiceDist >= 0 ? voiceDist : base?.voiceMaxDistance ?? 0,
+    enableLanDiscovery: embLanDisc.checked,
+    avatarCacheTtlDays: base?.avatarCacheTtlDays ?? 7,
+  };
+}
+
+function renderEmbeddedServerStatus(st: EmbeddedServerStatus | null, syncInputs = false): void {
+  lastEmbeddedStatus = st;
+  if (!st) return;
+
+  if (syncInputs) {
+    if (document.activeElement !== embName) embName.value = st.config.serverName;
+    if (document.activeElement !== embPort) embPort.value = String(st.config.port);
+    if (document.activeElement !== embMaxPlayers) embMaxPlayers.value = String(st.config.maxPlayers);
+    if (document.activeElement !== embPassword) embPassword.value = st.config.roomPassword ?? "";
+    if (document.activeElement !== embVoiceDist) embVoiceDist.value = String(st.config.voiceMaxDistance ?? 0);
+    embLanDisc.checked = st.config.enableLanDiscovery;
+  }
+
+  embName.disabled = st.running;
+  embPort.disabled = st.running;
+  embMaxPlayers.disabled = st.running;
+  embPassword.disabled = st.running;
+  embVoiceDist.disabled = st.running;
+  embLanDisc.disabled = st.running;
+  btnEmbSave.disabled = st.running;
+
+  if (st.running) {
+    homeEmbPill.classList.add("running");
+    homeEmbDot.className = "status-dot online";
+    homeEmbText.textContent = `内置服 :${st.port} · ${st.onlinePlayers} 人`;
+    btnHomeEmbToggle.textContent = "停止内置服";
+    btnHomeEmbToggle.classList.add("active");
+    btnHomeEmbJoin.classList.remove("hidden");
+
+    embModalStatusBox.classList.add("online");
+    embModalStatus.textContent = `运行中（监听端口 ${st.port} · 当前在线 ${st.onlinePlayers} 人）`;
+    embModalCache.textContent = `零重复缓存：共享本地明文 ${st.sharedPlainCount} 个 · 磁盘临时密文 ${st.diskCacheCount} 个`;
+    btnEmbModalToggle.textContent = "停止内置服务端";
+    btnEmbModalJoin.classList.remove("hidden");
+
+    const addrs = st.lanAddresses.length > 0 ? st.lanAddresses : [`127.0.0.1:${st.port}`];
+    statusbarEmbAddr.textContent = `内置服地址: ${addrs[0]}（点击复制）`;
+    statusbarEmbAddr.title = addrs.join("\n");
+    statusbarEmbAddr.classList.remove("hidden");
+
+    embLanList.innerHTML = "";
+    for (const addr of addrs) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "lan-chip-btn";
+      chip.textContent = addr;
+      chip.title = "点击复制联机地址";
+      chip.addEventListener("click", async () => {
+        if (await copyText(addr)) {
+          showHomeBanner(`已复制局域网联机地址：${addr}`);
+        }
+      });
+      embLanList.appendChild(chip);
+    }
+    embLanWrap.classList.remove("hidden");
+  } else {
+    homeEmbPill.classList.remove("running");
+    homeEmbDot.className = "status-dot";
+    homeEmbText.textContent = "内置服未运行";
+    btnHomeEmbToggle.textContent = "启动内置服";
+    btnHomeEmbToggle.classList.remove("active");
+    btnHomeEmbJoin.classList.add("hidden");
+
+    embModalStatusBox.classList.remove("online");
+    embModalStatus.textContent = "内置服务端未运行";
+    embModalCache.textContent = `已索引本地明文模型 ${st.sharedPlainCount} 个（启动后可直连共享，零重复落盘）`;
+    btnEmbModalToggle.textContent = "启动内置服务端";
+    btnEmbModalJoin.classList.add("hidden");
+    statusbarEmbAddr.classList.add("hidden");
+    embLanWrap.classList.add("hidden");
+  }
+
+  if (st.lastError) {
+    embError.textContent = st.lastError;
+    embError.classList.remove("hidden");
+  } else {
+    embError.classList.add("hidden");
+  }
+}
+
+async function refreshEmbeddedServerStatus(syncInputs = false): Promise<void> {
+  const st = await bridge.getEmbeddedServerStatus();
+  renderEmbeddedServerStatus(st, syncInputs);
+}
+
+async function toggleEmbeddedServer(): Promise<void> {
+  btnHomeEmbToggle.disabled = true;
+  btnEmbModalToggle.disabled = true;
+  embError.classList.add("hidden");
+  try {
+    if (lastEmbeddedStatus?.running) {
+      const st = await bridge.stopEmbeddedServer();
+      renderEmbeddedServerStatus(st, false);
+      showHomeBanner("已停止内置服务端");
+    } else {
+      const cfg = readEmbeddedConfigFromInputs();
+      const st = await bridge.startEmbeddedServer(cfg);
+      renderEmbeddedServerStatus(st, true);
+      showHomeBanner(`内置服务端已启动（端口 ${st.port}），局域网好友可自动扫描发现`);
+    }
+    void pingAllSavedServers();
+    void scanLanWorlds();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    embError.textContent = msg;
+    embError.classList.remove("hidden");
+    showHomeBanner(`内置服务端操作失败：${msg}`, true);
+  } finally {
+    btnHomeEmbToggle.disabled = false;
+    btnEmbModalToggle.disabled = false;
+  }
+}
+
+function joinEmbeddedServer(): void {
+  if (!lastEmbeddedStatus?.running) return;
+  const addr = `127.0.0.1:${lastEmbeddedStatus.port}`;
+  const pwd = lastEmbeddedStatus.config.roomPassword ?? "";
+  void connectToServer(addr, pwd, lastEmbeddedStatus.config.serverName);
+}
+
+// =====================================================================
+// Modals: Profile / Server Edit / Direct Connect / Password / Confirm / Model Library
+// =====================================================================
+
+function openServerEditModal(existing?: SavedServer): void {
+  editingServerId = existing?.id ?? null;
+  serverEditTitle.textContent = existing ? "编辑服务器" : "添加服务器";
+  srvEditName.value = existing?.name ?? "";
+  srvEditHost.value = existing?.host ?? "127.0.0.1";
+  srvEditPort.value = String(existing?.port ?? DEFAULT_SERVER_PORT);
+  srvEditError.classList.add("hidden");
+  serverEditModal.classList.remove("hidden");
+  window.setTimeout(() => {
+    srvEditName.focus();
+    if (!existing) srvEditName.select();
+  }, 0);
+}
+
+function openDirectConnectModal(): void {
+  if (mySavedProfile?.lastServerAddr) {
+    const parsed = splitHostPortInput(mySavedProfile.lastServerAddr);
+    directHost.value = parsed.host;
+    directPort.value = String(parsed.port);
+  }
+  directPassword.value = "";
+  directError.classList.add("hidden");
+  directConnectModal.classList.remove("hidden");
+  window.setTimeout(() => directHost.focus(), 0);
+}
+
+function openPasswordModal(addr: string, label: string, initialErr = ""): void {
+  pendingPasswordTarget = { addr, label };
+  pwdTargetLabel.textContent = `连接到「${label}」(${addr}) 需要验证房间密码`;
+  pwdInput.value = "";
+  if (initialErr) {
+    pwdError.textContent = initialErr;
+    pwdError.classList.remove("hidden");
+  } else {
+    pwdError.classList.add("hidden");
+  }
+  passwordModal.classList.remove("hidden");
+  window.setTimeout(() => pwdInput.focus(), 0);
+}
+
+function openConfirmModal(message: string, onConfirm: () => Promise<void>): void {
+  confirmModalText.textContent = message;
+  pendingConfirmAction = onConfirm;
+  confirmModal.classList.remove("hidden");
+}
 
 function showModelFeedback(msg: string): void {
   if (!msg) {
@@ -241,7 +905,7 @@ function renderModelLibrary(): void {
   const models = profileStore?.models ?? [];
   const activeModelId = mySavedProfile?.avatarModelId ?? "";
   const activeHash = mySavedProfile?.avatarPlainHash ?? "";
-  const inWorld = loginOverlay.classList.contains("hidden");
+  const inWorld = homeOverlay.classList.contains("hidden");
 
   modelLibraryList.innerHTML = "";
   if (models.length === 0) {
@@ -399,8 +1063,6 @@ function renderModelLibrary(): void {
     const btnRemove = document.createElement("button");
     btnRemove.type = "button";
     btnRemove.className = "btn-del";
-    btnRemove.style.padding = "4px 8px";
-    btnRemove.style.fontSize = "11px";
     btnRemove.textContent = "移除";
     btnRemove.title = "仅从模型库列表移除，不删除硬盘上的原文件";
     btnRemove.addEventListener("click", async () => {
@@ -427,62 +1089,92 @@ function openModelLibraryModal(): void {
   renderModelLibrary();
 }
 
-let lastEmbeddedStatus: EmbeddedServerStatus | null = null;
+// =====================================================================
+// Connection & Session Lifecycle
+// =====================================================================
 
-function renderEmbeddedServerStatus(st: EmbeddedServerStatus | null, syncInputs = false): void {
-  lastEmbeddedStatus = st;
-  if (!st) return;
-
-  if (syncInputs) {
-    if (document.activeElement !== embName) embName.value = st.config.serverName;
-    if (document.activeElement !== embPort) embPort.value = String(st.config.port);
-    if (document.activeElement !== embPassword) embPassword.value = st.config.roomPassword ?? "";
+async function connectToServer(
+  addr: string,
+  password: string,
+  displayLabel?: string,
+  errEl?: HTMLElement
+): Promise<boolean> {
+  if (isConnecting) return false;
+  const active = mySavedProfile;
+  const name = (active?.name || inputName.value || "Player").trim();
+  const uuid = (active?.uuid || inputUuid.value || "").trim();
+  if (!name || !addr) {
+    showHomeBanner("请先选择有效玩家角色与服务器地址", true);
+    return false;
   }
 
-  embName.disabled = st.running;
-  embPort.disabled = st.running;
-  embPassword.disabled = st.running;
+  isConnecting = true;
+  renderSavedServers();
+  showHomeBanner(`正在连接到 ${displayLabel || addr}...`);
+  try {
+    await voice.resumeAudioContext();
+    const welcome = await bridge.connect(addr, name, password, uuid);
+    myPlayerId = welcome.playerId;
+    chatLog.innerHTML = "";
+    resetAvatarHud();
+    resetVoiceHud();
+    world.setSessionActive(true, name, welcome.playerId);
 
-  if (st.running) {
-    btnEmbToggle.textContent = "停止服务端";
-    btnEmbToggle.classList.add("active");
-    embStatusText.classList.add("online");
-    embStatusText.textContent = `● 运行中 · 在线 ${st.onlinePlayers} 人 · 共享明文 ${st.sharedPlainCount} / 临时密文 ${st.diskCacheCount}`;
-    const addrText = st.lanAddresses.length > 0 ? st.lanAddresses[0] : `127.0.0.1:${st.port}`;
-    embAddrLabel.textContent = st.lanAddresses.length > 1 ? `${addrText} (+${st.lanAddresses.length - 1})` : addrText;
-    embAddrLabel.title = st.lanAddresses.join("\n");
-    embRunningRow.classList.remove("hidden");
-  } else {
-    btnEmbToggle.textContent = "启动服务端";
-    btnEmbToggle.classList.remove("active");
-    embStatusText.classList.remove("online");
-    embStatusText.textContent = `未运行 · 共享明文 ${st.sharedPlainCount} 个（零重复落盘）`;
-    embRunningRow.classList.add("hidden");
-  }
+    for (const p of welcome.players) {
+      const url = p.avatarHash
+        ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
+        : undefined;
+      world.upsertRemotePlayer(p, url);
+    }
 
-  if (st.lastError) {
-    embError.textContent = st.lastError;
-    embError.classList.remove("hidden");
-  } else {
-    embError.classList.add("hidden");
+    const shortUuid = (welcome.uuid || uuid).slice(0, 8);
+    hudRoom.textContent = `${welcome.room.name} #${welcome.room.roomId}`;
+    hudEnc.classList.toggle("hidden", !welcome.encrypted);
+    hudMe.textContent = shortUuid ? `${name} (${shortUuid})` : `${name} (#${welcome.playerId})`;
+    hudRtt.textContent = "-- ms";
+    updateOnlineCount();
+    appendSystemMessage(
+      `已进入 ${welcome.room.name} (${welcome.encrypted ? "X25519 + AES-256-GCM 加密中" : "明文模式"})`
+    );
+
+    hideAllModals();
+    showHomeBanner("");
+    homeOverlay.classList.add("hidden");
+    hud.classList.remove("hidden");
+    void refreshRoomsList(welcome.room.roomId);
+    void refreshMicDevices(true);
+    void autoRestoreSavedAvatar();
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    } else if (/password|密码/i.test(msg)) {
+      showHomeBanner("");
+      openPasswordModal(addr, displayLabel || addr, msg);
+    } else {
+      showHomeBanner(`连接失败：${msg}`, true);
+    }
+    return false;
+  } finally {
+    isConnecting = false;
+    renderSavedServers();
   }
 }
 
-async function refreshEmbeddedServerStatus(syncInputs = false): Promise<void> {
-  const st = await bridge.getEmbeddedServerStatus();
-  renderEmbeddedServerStatus(st, syncInputs);
-}
-
-async function loadSavedProfile(): Promise<void> {
+async function loadHomeData(): Promise<void> {
   const store = await bridge.getProfiles();
   if (store) {
     renderProfileStore(store);
   }
   await refreshEmbeddedServerStatus(true);
+  void pingAllSavedServers();
+  void scanLanWorlds();
 }
 
 window.setInterval(() => {
-  if (!loginOverlay.classList.contains("hidden") && lastEmbeddedStatus?.running) {
+  if (!homeOverlay.classList.contains("hidden") && lastEmbeddedStatus?.running) {
     void refreshEmbeddedServerStatus(false);
   }
 }, 2000);
@@ -496,12 +1188,8 @@ function scheduleProfileAutoSave(): void {
   autoSaveTimer = window.setTimeout(async () => {
     autoSaveTimer = null;
     const name = inputName.value.trim();
-    const lastServerAddr = composeServerAddr();
-    if (!name && !lastServerAddr) return;
-    const updated = await bridge.updateProfile(targetUuid, {
-      name: name || undefined,
-      lastServerAddr: lastServerAddr || undefined,
-    });
+    if (!name) return;
+    const updated = await bridge.updateProfile(targetUuid, { name });
     if (updated) {
       renderProfileStore(updated, true);
       flashSavedBadge("已自动保存");
@@ -623,7 +1311,6 @@ function rebuildExpressionDebugSliders(): void {
   addGroup(`预设表情 (${presets.length})`, presets);
   addGroup(`自定义表情 (${custom.length})`, custom);
 
-  // Sync current debug settings to the newly loaded VRM
   world.setLocalLipSyncEnabled(chkLipSyncEnable.checked);
   world.setLocalAutoBlinkEnabled(chkAutoBlinkEnable.checked);
   world.setLocalLipGain(Number(sliderLipGain.value));
@@ -656,7 +1343,6 @@ function updateExpressionDebugTelemetry(): void {
     dbgLipBar.style.width = "0%";
   }
 
-  // Reflect live animated expression weights (e.g. blink / aa lip-sync / VRMA) on sliders not being dragged
   for (const [name, entry] of exprSliderEls.entries()) {
     if (entry.dragging) continue;
     const v = world.getLocalExpressionValue(name);
@@ -690,20 +1376,20 @@ function resetVoiceHud(): void {
   voiceStatus.classList.remove("tx");
 }
 
-function showLogin(errText?: string): void {
+function showHome(errText?: string): void {
   myPlayerId = 0;
   resetVoiceHud();
   world.setSessionActive(false);
   resetAvatarHud();
+  hideAllModals();
   hud.classList.add("hidden");
-  loginOverlay.classList.remove("hidden");
-  void loadSavedProfile();
+  homeOverlay.classList.remove("hidden");
   if (errText) {
-    loginError.textContent = errText;
-    loginError.classList.remove("hidden");
+    showHomeBanner(errText, true);
   } else {
-    loginError.classList.add("hidden");
+    showHomeBanner("");
   }
+  void loadHomeData();
 }
 
 const bridge = new BridgeClient({
@@ -764,7 +1450,7 @@ const bridge = new BridgeClient({
     hudRtt.textContent = `${rttMs} ms`;
   },
   onDisconnected(reason) {
-    showLogin(`已与服务器断开连接: ${reason}`);
+    showHome(`已与服务器断开连接: ${reason}`);
   },
 });
 
@@ -824,8 +1510,39 @@ const world = new World(canvasRoot, {
   },
 });
 
-// Push-to-Talk key (V)
+// Push-to-Talk key (V) & global Escape modal dismissal
 window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (!confirmModal.classList.contains("hidden")) {
+      confirmModal.classList.add("hidden");
+      pendingConfirmAction = null;
+      return;
+    }
+    if (!passwordModal.classList.contains("hidden")) {
+      passwordModal.classList.add("hidden");
+      return;
+    }
+    if (!serverEditModal.classList.contains("hidden")) {
+      serverEditModal.classList.add("hidden");
+      return;
+    }
+    if (!directConnectModal.classList.contains("hidden")) {
+      directConnectModal.classList.add("hidden");
+      return;
+    }
+    if (!embeddedServerModal.classList.contains("hidden")) {
+      embeddedServerModal.classList.add("hidden");
+      return;
+    }
+    if (!modelLibraryModal.classList.contains("hidden")) {
+      modelLibraryModal.classList.add("hidden");
+      return;
+    }
+    if (!profileModal.classList.contains("hidden")) {
+      profileModal.classList.add("hidden");
+      return;
+    }
+  }
   if (e.code !== "KeyV" || e.repeat) return;
   const el = document.activeElement;
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return;
@@ -852,43 +1569,56 @@ async function refreshRoomsList(activeRoomId?: number): Promise<void> {
   selectRoom.value = currentVal;
 }
 
-btnDiscover.addEventListener("click", async () => {
-  btnDiscover.disabled = true;
-  btnDiscover.textContent = "扫描中...";
-  discoveredList.innerHTML = "";
-  const scanPort = Number(getNormalizedPort());
-  try {
-    const servers = await bridge.discoverLanServers(scanPort);
-    discoveredList.classList.remove("hidden");
-    if (servers.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "discovered-item";
-      empty.textContent = `未发现局域网服务端（扫描 UDP ${scanPort}）`;
-      discoveredList.appendChild(empty);
-    } else {
-      for (const s of servers) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "discovered-item";
-        const addr = `${s.host}:${s.port}`;
-        const lock = s.passwordEnabled ? " 🔒" : "";
-        btn.innerHTML = `<span>${s.name}${lock}</span><span>${addr} (${s.players}/${s.maxPlayers})</span>`;
-        btn.addEventListener("click", () => {
-          inputServer.value = s.host;
-          inputPort.value = String(s.port);
-          scheduleProfileAutoSave();
-        });
-        discoveredList.appendChild(btn);
-      }
-    }
-  } finally {
-    btnDiscover.disabled = false;
-    btnDiscover.textContent = "扫描";
+// =====================================================================
+// Event Bindings: Home Hub & Modals
+// =====================================================================
+
+void loadHomeData();
+
+btnHomeBannerClose.addEventListener("click", () => showHomeBanner(""));
+
+homeProfileSelect.addEventListener("change", async () => {
+  const updated = await bridge.selectProfile(homeProfileSelect.value);
+  if (updated) {
+    renderProfileStore(updated);
+    showHomeBanner(`已切换当前角色为「${updated.profiles.find((p) => p.uuid === updated.activeUuid)?.name ?? ""}」`);
   }
 });
 
-void loadSavedProfile();
+btnOpenProfileModal.addEventListener("click", () => {
+  deleteConfirmBox.classList.add("hidden");
+  profileModal.classList.remove("hidden");
+});
+btnProfileClose.addEventListener("click", () => profileModal.classList.add("hidden"));
+profileModal.addEventListener("click", (e) => {
+  if (e.target === profileModal) profileModal.classList.add("hidden");
+});
 
+btnOpenModelsModal.addEventListener("click", openModelLibraryModal);
+btnProfileOpenModels.addEventListener("click", openModelLibraryModal);
+btnHudModels.addEventListener("click", openModelLibraryModal);
+btnModelClose.addEventListener("click", () => modelLibraryModal.classList.add("hidden"));
+modelLibraryModal.addEventListener("click", (e) => {
+  if (e.target === modelLibraryModal) modelLibraryModal.classList.add("hidden");
+});
+
+btnModelAdd.addEventListener("click", async () => {
+  btnModelAdd.disabled = true;
+  showModelFeedback("");
+  try {
+    const res = await bridge.pickModels();
+    if (!res) return;
+    renderProfileStore(res);
+    if (!res.canceled) {
+      const warn = res.skipped?.length ? `（跳过：${res.skipped.join("；")}）` : "";
+      showModelFeedback(`已添加 ${res.addedCount ?? 0} 个模型到列表${warn}`);
+    }
+  } finally {
+    btnModelAdd.disabled = false;
+  }
+});
+
+// Profile Modal Actions
 selectProfile.addEventListener("change", async () => {
   deleteConfirmBox.classList.add("hidden");
   const updated = await bridge.selectProfile(selectProfile.value);
@@ -914,14 +1644,12 @@ btnProfileDel.addEventListener("click", () => {
   const count = profileStore?.profiles.length ?? 1;
   deleteConfirmText.textContent =
     count <= 1
-      ? `确定删除配置「${mySavedProfile.name}」吗？这是最后一个配置，删除后将自动新建一个空白配置。`
-      : `确定删除配置「${mySavedProfile.name}」吗？此操作不可撤销。`;
+      ? `确定删除角色「${mySavedProfile.name}」吗？这是最后一个角色，删除后将自动新建空白配置。`
+      : `确定删除角色「${mySavedProfile.name}」吗？此操作不可撤销。`;
   deleteConfirmBox.classList.remove("hidden");
 });
 
-btnDelCancel.addEventListener("click", () => {
-  deleteConfirmBox.classList.add("hidden");
-});
+btnDelCancel.addEventListener("click", () => deleteConfirmBox.classList.add("hidden"));
 
 btnDelConfirm.addEventListener("click", async () => {
   if (!mySavedProfile) return;
@@ -934,169 +1662,179 @@ btnDelConfirm.addEventListener("click", async () => {
 });
 
 inputName.addEventListener("input", scheduleProfileAutoSave);
-inputServer.addEventListener("input", () => {
-  // If user pastes "host:port" into the host field, automatically split port into #input-port
-  const raw = inputServer.value.trim();
-  const match = /^([^:\s\/]+):(\d{1,5})$/.exec(raw);
-  if (match) {
-    const p = Number(match[2]);
-    if (p >= 1 && p <= 65535) {
-      inputServer.value = match[1];
-      inputPort.value = String(p);
-    }
-  }
-  scheduleProfileAutoSave();
-});
-inputPort.addEventListener("input", scheduleProfileAutoSave);
 
-btnEmbToggle.addEventListener("click", async () => {
-  btnEmbToggle.disabled = true;
-  embError.classList.add("hidden");
-  try {
-    if (lastEmbeddedStatus?.running) {
-      const st = await bridge.stopEmbeddedServer();
-      renderEmbeddedServerStatus(st, false);
-    } else {
-      const rawPort = Number(embPort.value.trim());
-      const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 25545;
-      const baseCfg = lastEmbeddedStatus?.config ?? {
-        serverName: "VRMLan Embedded",
-        port: 25545,
-        maxPlayers: 32,
-        roomPassword: "",
-        voiceMaxDistance: 0,
-        enableLanDiscovery: true,
-        avatarCacheTtlDays: 7,
-      };
-      const st = await bridge.startEmbeddedServer({
-        ...baseCfg,
-        serverName: embName.value.trim() || "VRMLan Embedded",
-        port,
-        roomPassword: embPassword.value,
-      });
-      renderEmbeddedServerStatus(st, true);
-    }
-  } catch (err) {
-    embError.textContent = err instanceof Error ? err.message : String(err);
-    embError.classList.remove("hidden");
-  } finally {
-    btnEmbToggle.disabled = false;
+btnCopyUuid.addEventListener("click", async () => {
+  if (await copyText(inputUuid.value)) {
+    flashSavedBadge("UUID 已复制");
   }
 });
 
-btnEmbFill.addEventListener("click", () => {
-  if (!lastEmbeddedStatus?.running) return;
-  inputServer.value = "127.0.0.1";
-  inputPort.value = String(lastEmbeddedStatus.port);
-  inputPassword.value = embPassword.value;
-  scheduleProfileAutoSave();
-});
-
-btnLoginVrm.addEventListener("click", () => fileLoginVrm.click());
-btnLoginModels.addEventListener("click", openModelLibraryModal);
-btnHudModels.addEventListener("click", openModelLibraryModal);
-btnModelClose.addEventListener("click", () => modelLibraryModal.classList.add("hidden"));
-modelLibraryModal.addEventListener("click", (e) => {
-  if (e.target === modelLibraryModal) {
-    modelLibraryModal.classList.add("hidden");
-  }
-});
-btnModelAdd.addEventListener("click", async () => {
-  btnModelAdd.disabled = true;
-  showModelFeedback("");
-  try {
-    const res = await bridge.pickModels();
-    if (!res) return;
-    renderProfileStore(res);
-    if (!res.canceled) {
-      const warn = res.skipped?.length ? `（跳过：${res.skipped.join("；")}）` : "";
-      showModelFeedback(`已添加 ${res.addedCount ?? 0} 个模型到列表${warn}`);
-    }
-  } finally {
-    btnModelAdd.disabled = false;
-  }
-});
-fileLoginVrm.addEventListener("change", async () => {
-  const file = fileLoginVrm.files?.[0];
-  fileLoginVrm.value = "";
+btnProfileVrm.addEventListener("click", () => fileProfileVrm.click());
+fileProfileVrm.addEventListener("change", async () => {
+  const file = fileProfileVrm.files?.[0];
+  fileProfileVrm.value = "";
   if (!file || !mySavedProfile) return;
 
-  btnLoginVrm.disabled = true;
-  loginAvatarName.textContent = `保存中：${file.name}...`;
-  loginError.classList.add("hidden");
+  btnProfileVrm.disabled = true;
+  profileAvatarName.textContent = `导入中：${file.name}...`;
   try {
     const buffer = await file.arrayBuffer();
     const updated = await bridge.saveProfileAvatar(mySavedProfile.uuid, buffer, file.name);
     if (updated) {
       renderProfileStore(updated);
-      flashSavedBadge("模型已自动保存");
+      flashSavedBadge("模型已绑定并保存");
     }
   } catch (err) {
-    loginError.textContent = err instanceof Error ? err.message : String(err);
-    loginError.classList.remove("hidden");
-    await loadSavedProfile();
+    showHomeBanner(err instanceof Error ? err.message : String(err), true);
+    await loadHomeData();
   } finally {
-    btnLoginVrm.disabled = false;
+    btnProfileVrm.disabled = false;
   }
 });
 
-btnLoginVrmClear.addEventListener("click", async () => {
+btnProfileVrmClear.addEventListener("click", async () => {
   if (!mySavedProfile) return;
   const updated = await bridge.clearProfileAvatar(mySavedProfile.uuid);
   if (updated) {
     renderProfileStore(updated);
-    flashSavedBadge("已清除模型");
+    flashSavedBadge("已解除绑定");
   }
 });
 
-loginForm.addEventListener("submit", async (e) => {
+// Server Add / Edit & Direct Connect
+wireAutoSplitHostPort(srvEditHost, srvEditPort);
+wireAutoSplitHostPort(directHost, directPort);
+
+btnServerAdd.addEventListener("click", () => openServerEditModal());
+btnSrvEditCancel.addEventListener("click", () => serverEditModal.classList.add("hidden"));
+btnSrvEditCancel2.addEventListener("click", () => serverEditModal.classList.add("hidden"));
+serverEditModal.addEventListener("click", (e) => {
+  if (e.target === serverEditModal) serverEditModal.classList.add("hidden");
+});
+
+serverEditForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = inputName.value.trim();
-  const serverAddr = composeServerAddr();
-  const password = inputPassword.value;
-  const uuid = inputUuid.value.trim();
-  if (!name || !serverAddr) return;
-
-  btnConnect.disabled = true;
-  loginError.classList.add("hidden");
+  const parsed = splitHostPortInput(srvEditHost.value, normalizePort(srvEditPort.value));
+  const payload = {
+    name: srvEditName.value.trim() || composeHostPort(parsed.host, parsed.port),
+    host: parsed.host,
+    port: parsed.port,
+  };
+  btnSrvEditSave.disabled = true;
+  srvEditError.classList.add("hidden");
   try {
-    await voice.resumeAudioContext();
-    const welcome = await bridge.connect(serverAddr, name, password, uuid);
-    myPlayerId = welcome.playerId;
-    chatLog.innerHTML = "";
-    resetAvatarHud();
-    resetVoiceHud();
-    world.setSessionActive(true, name, welcome.playerId);
-
-    for (const p of welcome.players) {
-      const url = p.avatarHash
-        ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
-        : undefined;
-      world.upsertRemotePlayer(p, url);
+    const updated = editingServerId
+      ? await bridge.updateServer(editingServerId, payload)
+      : await bridge.addServer(payload);
+    if (updated) {
+      renderProfileStore(updated);
+      serverEditModal.classList.add("hidden");
+      void pingAllSavedServers();
     }
-
-    const shortUuid = (welcome.uuid || uuid).slice(0, 8);
-    hudRoom.textContent = `${welcome.room.name} #${welcome.room.roomId}`;
-    hudEnc.classList.toggle("hidden", !welcome.encrypted);
-    hudMe.textContent = shortUuid ? `${name} (${shortUuid})` : `${name} (#${welcome.playerId})`;
-    hudRtt.textContent = "-- ms";
-    updateOnlineCount();
-    appendSystemMessage(
-      `已进入 ${welcome.room.name} (${welcome.encrypted ? "X25519 + AES-256-GCM 加密中" : "明文模式"})`
-    );
-
-    loginOverlay.classList.add("hidden");
-    hud.classList.remove("hidden");
-    void refreshRoomsList(welcome.room.roomId);
-    void refreshMicDevices(true);
-    void autoRestoreSavedAvatar();
   } catch (err) {
-    loginError.textContent = err instanceof Error ? err.message : String(err);
-    loginError.classList.remove("hidden");
+    srvEditError.textContent = err instanceof Error ? err.message : String(err);
+    srvEditError.classList.remove("hidden");
   } finally {
-    btnConnect.disabled = false;
+    btnSrvEditSave.disabled = false;
   }
 });
+
+btnDirectConnect.addEventListener("click", openDirectConnectModal);
+btnDirectCancel.addEventListener("click", () => directConnectModal.classList.add("hidden"));
+btnDirectCancel2.addEventListener("click", () => directConnectModal.classList.add("hidden"));
+directConnectModal.addEventListener("click", (e) => {
+  if (e.target === directConnectModal) directConnectModal.classList.add("hidden");
+});
+
+directConnectForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const parsed = splitHostPortInput(directHost.value, normalizePort(directPort.value));
+  const addr = composeHostPort(parsed.host, parsed.port);
+  directError.classList.add("hidden");
+  btnDirectSubmit.disabled = true;
+  try {
+    await connectToServer(addr, directPassword.value, addr, directError);
+  } finally {
+    btnDirectSubmit.disabled = false;
+  }
+});
+
+btnServersRefresh.addEventListener("click", () => void pingAllSavedServers());
+btnLanRefresh.addEventListener("click", () => void scanLanWorlds());
+
+// Password Modal
+btnPwdCancel.addEventListener("click", () => passwordModal.classList.add("hidden"));
+btnPwdCancel2.addEventListener("click", () => passwordModal.classList.add("hidden"));
+passwordModal.addEventListener("click", (e) => {
+  if (e.target === passwordModal) passwordModal.classList.add("hidden");
+});
+
+passwordForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!pendingPasswordTarget) return;
+  pwdError.classList.add("hidden");
+  btnPwdSubmit.disabled = true;
+  try {
+    await connectToServer(pendingPasswordTarget.addr, pwdInput.value, pendingPasswordTarget.label, pwdError);
+  } finally {
+    btnPwdSubmit.disabled = false;
+  }
+});
+
+// Confirm Delete Modal
+const closeConfirm = () => {
+  confirmModal.classList.add("hidden");
+  pendingConfirmAction = null;
+};
+btnConfirmClose.addEventListener("click", closeConfirm);
+btnConfirmCancel.addEventListener("click", closeConfirm);
+confirmModal.addEventListener("click", (e) => {
+  if (e.target === confirmModal) closeConfirm();
+});
+btnConfirmOk.addEventListener("click", async () => {
+  const fn = pendingConfirmAction;
+  closeConfirm();
+  if (fn) await fn();
+});
+
+// Embedded Server Controls
+btnOpenEmbModal.addEventListener("click", () => {
+  void refreshEmbeddedServerStatus(true);
+  embeddedServerModal.classList.remove("hidden");
+});
+btnEmbClose.addEventListener("click", () => embeddedServerModal.classList.add("hidden"));
+embeddedServerModal.addEventListener("click", (e) => {
+  if (e.target === embeddedServerModal) embeddedServerModal.classList.add("hidden");
+});
+
+btnHomeEmbToggle.addEventListener("click", () => void toggleEmbeddedServer());
+btnEmbModalToggle.addEventListener("click", () => void toggleEmbeddedServer());
+btnHomeEmbJoin.addEventListener("click", joinEmbeddedServer);
+btnEmbModalJoin.addEventListener("click", joinEmbeddedServer);
+
+statusbarEmbAddr.addEventListener("click", async () => {
+  if (!lastEmbeddedStatus?.running) return;
+  const addr = lastEmbeddedStatus.lanAddresses[0] ?? `127.0.0.1:${lastEmbeddedStatus.port}`;
+  if (await copyText(addr)) {
+    showHomeBanner(`已复制局域网联机地址：${addr}`);
+  }
+});
+
+btnEmbSave.addEventListener("click", async () => {
+  btnEmbSave.disabled = true;
+  embError.classList.add("hidden");
+  try {
+    const st = await bridge.saveEmbeddedServerConfig(readEmbeddedConfigFromInputs());
+    renderEmbeddedServerStatus(st, true);
+    showHomeBanner("已保存内置服务端配置");
+  } finally {
+    btnEmbSave.disabled = Boolean(lastEmbeddedStatus?.running);
+  }
+});
+
+// =====================================================================
+// In-World HUD Event Bindings
+// =====================================================================
 
 async function autoRestoreSavedAvatar(): Promise<void> {
   if (!mySavedProfile?.hasCachedAvatar || !mySavedProfile.avatarPlainHash) {
@@ -1129,12 +1867,10 @@ selectRoom.addEventListener("change", () => {
   }
 });
 
-btnRoomRefresh.addEventListener("click", () => {
-  void refreshRoomsList();
-});
+btnRoomRefresh.addEventListener("click", () => void refreshRoomsList());
 
 btnRoomCreate.addEventListener("click", () => {
-  const roomName = window.prompt("输入新房间名称：", `${inputName.value.trim()}的房间`);
+  const roomName = window.prompt("输入新房间名称：", `${mySavedProfile?.name || "Player"}的房间`);
   if (roomName && roomName.trim()) {
     void bridge.createRoom(roomName.trim());
   }
@@ -1142,7 +1878,7 @@ btnRoomCreate.addEventListener("click", () => {
 
 btnDisconnect.addEventListener("click", () => {
   bridge.disconnect();
-  showLogin();
+  showHome();
 });
 
 btnImportVrm.addEventListener("click", () => fileVrm.click());
@@ -1332,9 +2068,7 @@ selectMicDevice.addEventListener("change", async () => {
   }
 });
 
-btnMicRefresh.addEventListener("click", () => {
-  void refreshMicDevices(true);
-});
+btnMicRefresh.addEventListener("click", () => void refreshMicDevices(true));
 
 btnMicMute.addEventListener("click", () => {
   const nextMuted = !voice.isMuted;

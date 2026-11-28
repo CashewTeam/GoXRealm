@@ -695,3 +695,56 @@ func TestModelLibraryCRUDAndNeverDeletesSourceFile(t *testing.T) {
 		t.Fatalf("CRITICAL: original VRM file on disk must NOT be deleted when removing from library: %v", statErr)
 	}
 }
+
+func TestSavedServerListPersistence(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "client_config.json")
+
+	// Fresh config should seed 1 default local server entry
+	store, err := clientcore.LoadOrCreateProfileStore(cfgPath)
+	if err != nil || len(store.Servers) != 1 || store.Servers[0].Host != "127.0.0.1" || store.Servers[0].Port != 25545 {
+		t.Fatalf("expected seeded default server, got %+v err=%v", store.Servers, err)
+	}
+	defaultID := store.Servers[0].ID
+
+	// Add a second server
+	added := store.UpsertServer(clientcore.SavedServer{
+		Name: "宿舍联机服",
+		Host: "192.168.1.88",
+		Port: 26666,
+	})
+	if added.ID == "" || added.ID == defaultID || len(store.Servers) != 2 {
+		t.Fatalf("add server failed: added=%+v servers=%+v", added, store.Servers)
+	}
+
+	// Edit the second server
+	edited := store.UpsertServer(clientcore.SavedServer{
+		ID:   added.ID,
+		Name: "VR 活动室",
+		Host: "192.168.1.99",
+		Port: 25545,
+	})
+	if edited.Name != "VR 活动室" || edited.Host != "192.168.1.99" || edited.Port != 25545 {
+		t.Fatalf("edit server failed: %+v", edited)
+	}
+	if err := clientcore.SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("save server list: %v", err)
+	}
+
+	// Reload and confirm persistence
+	reloaded, err := clientcore.LoadOrCreateProfileStore(cfgPath)
+	if err != nil || len(reloaded.Servers) != 2 || reloaded.Servers[1].Name != "VR 活动室" || reloaded.Servers[1].Host != "192.168.1.99" {
+		t.Fatalf("reload server list mismatch: %+v err=%v", reloaded.Servers, err)
+	}
+
+	// Delete both servers -> must remain empty after reload (not forced back)
+	if !reloaded.DeleteServer(defaultID) || !reloaded.DeleteServer(added.ID) || len(reloaded.Servers) != 0 {
+		t.Fatalf("delete servers failed: %+v", reloaded.Servers)
+	}
+	if err := clientcore.SaveProfileStore(cfgPath, reloaded); err != nil {
+		t.Fatalf("save empty server list: %v", err)
+	}
+	reloadedEmpty, err := clientcore.LoadOrCreateProfileStore(cfgPath)
+	if err != nil || len(reloadedEmpty.Servers) != 0 {
+		t.Fatalf("expected empty server list to persist, got %+v err=%v", reloadedEmpty.Servers, err)
+	}
+}

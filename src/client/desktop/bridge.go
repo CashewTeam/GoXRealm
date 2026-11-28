@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -229,6 +230,12 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/models/{id}/select", b.handleModelSelect)
 	mux.HandleFunc("DELETE /bridge/models/{id}", b.handleModelRemove)
 
+	mux.HandleFunc("GET /bridge/servers", b.handleServersGet)
+	mux.HandleFunc("POST /bridge/servers", b.handleServerCreate)
+	mux.HandleFunc("PUT /bridge/servers/{id}", b.handleServerUpdate)
+	mux.HandleFunc("DELETE /bridge/servers/{id}", b.handleServerDelete)
+	mux.HandleFunc("POST /bridge/servers/ping", b.handleServersPing)
+
 	mux.HandleFunc("GET /bridge/embedded-server/status", b.handleEmbeddedServerStatus)
 	mux.HandleFunc("PUT /bridge/embedded-server/config", b.handleEmbeddedServerConfig)
 	mux.HandleFunc("POST /bridge/embedded-server/start", b.handleEmbeddedServerStart)
@@ -423,10 +430,15 @@ func (b *localBridge) buildStoreResponseLocked(store clientcore.ClientProfileSto
 			UpdatedAt:       p.UpdatedAt,
 		})
 	}
+	servers := store.Servers
+	if servers == nil {
+		servers = []clientcore.SavedServer{}
+	}
 	return map[string]any{
 		"activeUuid": b.activeUUID,
 		"profiles":   views,
 		"models":     modelViews,
+		"servers":    servers,
 	}
 }
 
@@ -868,6 +880,199 @@ func (b *localBridge) handleModelSelect(w http.ResponseWriter, r *http.Request) 
 	resp["alias"] = m.Alias
 	resp["fileName"] = m.FileName
 	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleServersGet(w http.ResponseWriter, r *http.Request) {
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleServerCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+		Host string `json:"host"`
+		Port int    `json:"port"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if strings.TrimSpace(req.Host) == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器地址不能为空"})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	saved := store.UpsertServer(clientcore.SavedServer{
+		Name: req.Name,
+		Host: req.Host,
+		Port: req.Port,
+	})
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	resp["server"] = saved
+	writeBridgeJSON(w, http.StatusCreated, resp)
+}
+
+func (b *localBridge) handleServerUpdate(w http.ResponseWriter, r *http.Request) {
+	id := protocol.NormalizeUUID(r.PathValue("id"))
+	var req struct {
+		Name string `json:"name"`
+		Host string `json:"host"`
+		Port int    `json:"port"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if strings.TrimSpace(req.Host) == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器地址不能为空"})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if store.FindServerIndex(id) < 0 {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "server not found"})
+		return
+	}
+	saved := store.UpsertServer(clientcore.SavedServer{
+		ID:   id,
+		Name: req.Name,
+		Host: req.Host,
+		Port: req.Port,
+	})
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	resp["server"] = saved
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleServerDelete(w http.ResponseWriter, r *http.Request) {
+	id := protocol.NormalizeUUID(r.PathValue("id"))
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if !store.DeleteServer(id) {
+		b.cfgMu.Unlock()
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "server not found"})
+		return
+	}
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+type serverPingTarget struct {
+	ID   string `json:"id"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+type serverPingResult struct {
+	ID              string `json:"id"`
+	Online          bool   `json:"online"`
+	RTTMs           int64  `json:"rttMs"`
+	ServerName      string `json:"serverName,omitempty"`
+	Version         string `json:"version,omitempty"`
+	PasswordEnabled bool   `json:"passwordEnabled"`
+	OnlinePlayers   int    `json:"onlinePlayers"`
+	Error           string `json:"error,omitempty"`
+}
+
+func buildHealthURL(host string, port int) string {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		trimmed = "127.0.0.1"
+	}
+	if port < 1 || port > 65535 {
+		port = 25545
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			if u.Port() == "" {
+				u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(port))
+			}
+			u.Path = "/api/v1/health"
+			u.RawQuery = ""
+			return u.String()
+		}
+	}
+	cleanHost := strings.Trim(trimmed, "[]")
+	return "http://" + net.JoinHostPort(cleanHost, strconv.Itoa(port)) + "/api/v1/health"
+}
+
+func (b *localBridge) handleServersPing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Targets []serverPingTarget `json:"targets"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	results := make([]serverPingResult, len(req.Targets))
+	httpClient := &http.Client{Timeout: 1500 * time.Millisecond}
+
+	var wg sync.WaitGroup
+	for i, target := range req.Targets {
+		wg.Add(1)
+		go func(idx int, t serverPingTarget) {
+			defer wg.Done()
+			res := serverPingResult{ID: t.ID}
+			targetURL := buildHealthURL(t.Host, t.Port)
+			pCtx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+			defer cancel()
+
+			httpReq, err := http.NewRequestWithContext(pCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				res.Error = err.Error()
+				results[idx] = res
+				return
+			}
+			start := time.Now()
+			httpResp, err := httpClient.Do(httpReq)
+			if err != nil {
+				res.Error = err.Error()
+				results[idx] = res
+				return
+			}
+			defer httpResp.Body.Close()
+
+			rtt := time.Since(start).Milliseconds()
+			if rtt < 1 {
+				rtt = 1
+			}
+			if httpResp.StatusCode != http.StatusOK {
+				res.Error = fmt.Sprintf("HTTP %d", httpResp.StatusCode)
+				results[idx] = res
+				return
+			}
+			var health protocol.HealthResponse
+			if err := json.NewDecoder(io.LimitReader(httpResp.Body, 64*1024)).Decode(&health); err != nil {
+				res.Error = "invalid health json"
+				results[idx] = res
+				return
+			}
+			res.Online = true
+			res.RTTMs = rtt
+			res.ServerName = health.ServerName
+			res.Version = health.Version
+			res.PasswordEnabled = health.PasswordEnabled
+			res.OnlinePlayers = health.OnlinePlayers
+			results[idx] = res
+		}(i, target)
+	}
+	wg.Wait()
+
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
 func (b *localBridge) handleEmbeddedServerStatus(w http.ResponseWriter, r *http.Request) {

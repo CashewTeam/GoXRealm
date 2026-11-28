@@ -37,10 +37,37 @@ export interface ClientProfile {
   updatedAt?: number;
 }
 
+export interface SavedServer {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  lastSeen?: number;
+  createdAt?: number;
+}
+
+export interface ServerPingTarget {
+  id: string;
+  host: string;
+  port: number;
+}
+
+export interface ServerPingResult {
+  id: string;
+  online: boolean;
+  rttMs: number;
+  serverName?: string;
+  version?: string;
+  passwordEnabled: boolean;
+  onlinePlayers: number;
+  error?: string;
+}
+
 export interface ClientProfileStore {
   activeUuid: string;
   profiles: ClientProfile[];
   models?: SavedModel[];
+  servers?: SavedServer[];
   embeddedServer?: EmbeddedServerConfig;
 }
 

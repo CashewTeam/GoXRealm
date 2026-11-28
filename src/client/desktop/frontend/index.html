@@ -3,105 +3,95 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>VRMLanClient - Desktop Prototype</title>
+    <title>VRMLanClient</title>
   </head>
   <body>
     <div id="canvas-root"></div>
 
-    <!-- Login Overlay -->
-    <div id="login-overlay" class="overlay">
-      <div class="login-card">
-        <div class="brand">
-          <div class="brand-badge">VRM</div>
-          <div>
-            <h1>VRMLanClient</h1>
-            <p>VRM/VMC 姿态 · 3D 语音 · 零证书加密联机</p>
+    <!-- Home Hub Overlay (Minecraft-style Server Manager + macOS Desktop Chrome) -->
+    <div id="home-overlay" class="home-overlay">
+      <!-- Top macOS Unified Toolbar -->
+      <header class="mac-toolbar">
+        <div class="toolbar-left">
+          <div class="mac-brand">
+            <div class="mac-brand-icon">VRM</div>
+            <span class="mac-brand-title">VRMLanClient</span>
           </div>
+
+          <div class="toolbar-divider"></div>
+
+          <div class="profile-switcher" title="快速切换当前登录玩家角色">
+            <span class="profile-dot"></span>
+            <select id="home-profile-select" class="mac-select switcher-select"></select>
+          </div>
+          <button id="btn-open-profile-modal" type="button" class="mac-btn">角色配置</button>
+          <button id="btn-open-models-modal" type="button" class="mac-btn">模型库</button>
         </div>
 
-        <form id="login-form">
-          <div class="field">
-            <div class="field-header">
-              <span>已保存的玩家配置</span>
-              <span id="profile-save-badge" class="save-badge">自动保存已开启</span>
-            </div>
-            <div class="input-row">
-              <select id="select-profile" class="profile-select" title="选择已保存的玩家配置"></select>
-              <button id="btn-profile-new" type="button" class="btn-scan" title="新建玩家配置">+ 新建</button>
-              <button id="btn-profile-del" type="button" class="btn-del" title="删除当前配置">删除</button>
-            </div>
+        <div class="toolbar-right">
+          <div id="home-emb-pill" class="emb-pill">
+            <span id="home-emb-dot" class="status-dot"></span>
+            <span id="home-emb-text">内置服未运行</span>
           </div>
+          <button id="btn-home-emb-toggle" type="button" class="mac-btn">启动内置服</button>
+          <button id="btn-home-emb-join" type="button" class="mac-btn-primary hidden">加入本机</button>
+          <button id="btn-open-emb-modal" type="button" class="mac-btn" title="配置内置服务端">服务端设置</button>
+        </div>
+      </header>
 
-          <div id="delete-confirm-box" class="confirm-box hidden">
-            <div id="delete-confirm-text" class="confirm-text">确定删除该配置吗？</div>
-            <div class="confirm-actions">
-              <button id="btn-del-cancel" type="button" class="btn-tool subtle">取消</button>
-              <button id="btn-del-confirm" type="button" class="btn-del-solid">确认删除</button>
-            </div>
-          </div>
-
-          <label class="field">
-            <span>玩家昵称（修改自动保存）</span>
-            <input id="input-name" type="text" placeholder="输入你的昵称" maxlength="24" required />
-          </label>
-
-          <label class="field">
-            <span>玩家 UUID（服务端唯一标识）</span>
-            <input id="input-uuid" type="text" class="mono-input" readonly />
-          </label>
-
-          <div class="field">
-            <span>当前角色模型（自动保存）</span>
-            <div class="profile-avatar-row">
-              <div id="login-avatar-name" class="profile-avatar-name">默认占位体（未选择 VRM）</div>
-              <button id="btn-login-models" type="button" class="btn-scan">模型库</button>
-              <button id="btn-login-vrm" type="button" class="btn-scan">选择模型</button>
-              <button id="btn-login-vrm-clear" type="button" class="btn-icon hidden" title="清除已选模型">×</button>
-              <input id="file-login-vrm" type="file" accept=".vrm" class="hidden" />
-            </div>
-          </div>
-
-          <div class="field">
-            <span>服务器地址与端口</span>
-            <div class="input-row server-addr-row">
-              <input id="input-server" type="text" value="127.0.0.1" placeholder="127.0.0.1" title="服务器 IP 或域名" required />
-              <input id="input-port" type="number" class="port-input" value="25545" min="1" max="65535" placeholder="25545" title="服务器端口号" required />
-              <button id="btn-discover" type="button" class="btn-scan" title="扫描局域网服务器">扫描</button>
-            </div>
-          </div>
-          <div id="discovered-list" class="discovered-list hidden"></div>
-          <label class="field">
-            <span>房间密码（可选）</span>
-            <input id="input-password" type="password" placeholder="无密码请留空" maxlength="64" />
-          </label>
-          <div id="login-error" class="error-msg hidden"></div>
-          <button id="btn-connect" type="submit" class="btn-primary">连接并进入大厅 0</button>
-        </form>
-
-        <div class="login-hint">
-          提示：连接后自动启用 X25519 + AES-256-GCM 零证书加密保护模型、聊天与语音。
+      <!-- Main Content Workspace -->
+      <main class="home-main">
+        <div id="home-banner" class="home-banner hidden">
+          <span id="home-banner-text"></span>
+          <button id="btn-home-banner-close" type="button" class="mac-icon-btn small" title="关闭提示">×</button>
         </div>
 
-        <div class="embedded-card">
-          <div class="embedded-header">
-            <div>
-              <strong>内置服务端（快速开房）</strong>
-              <div id="emb-status-text" class="emb-sub">未运行 · 共享客户端明文缓存，零重复落盘</div>
+        <div class="home-scroll">
+          <!-- Section 1: Saved Servers -->
+          <section class="mac-section">
+            <div class="section-header">
+              <div class="section-title-group">
+                <h2>收藏服务器</h2>
+                <span id="saved-server-count" class="count-badge">0</span>
+              </div>
+              <div class="section-actions">
+                <button id="btn-server-add" type="button" class="mac-btn-primary">+ 添加服务器</button>
+                <button id="btn-direct-connect" type="button" class="mac-btn">直接连接</button>
+                <button id="btn-servers-refresh" type="button" class="mac-btn">刷新状态</button>
+              </div>
             </div>
-            <button id="btn-emb-toggle" type="button" class="btn-scan">启动服务端</button>
-          </div>
-          <div class="embedded-fields">
-            <input id="emb-name" type="text" placeholder="服务名" value="VRMLan Embedded" title="内置服务端名称" />
-            <input id="emb-port" type="number" class="port-input" min="1" max="65535" value="25545" title="内置服务端端口" />
-            <input id="emb-password" type="password" placeholder="房间密码（可选）" title="内置服务端密码" />
-          </div>
-          <div id="emb-running-row" class="embedded-running hidden">
-            <span id="emb-addr-label" class="emb-addr">127.0.0.1:25545</span>
-            <button id="btn-emb-fill" type="button" class="btn-mini">填入登录栏</button>
-          </div>
-          <div id="emb-error" class="error-msg hidden"></div>
+            <div id="saved-server-list" class="mac-list-card">
+              <div class="list-empty">暂无收藏服务器，点击「+ 添加服务器」添加常用联机地址</div>
+            </div>
+          </section>
+
+          <!-- Section 2: LAN Worlds -->
+          <section class="mac-section">
+            <div class="section-header">
+              <div class="section-title-group">
+                <h2>局域网世界</h2>
+                <span id="lan-scan-status" class="section-sub">准备就绪</span>
+              </div>
+              <div class="section-actions">
+                <label class="port-scan-label" title="UDP 局域网广播探测端口">
+                  <span>扫描端口</span>
+                  <input id="input-lan-port" type="number" class="mac-input mac-port-input" min="1" max="65535" value="25545" />
+                </label>
+                <button id="btn-lan-refresh" type="button" class="mac-btn">扫描局域网</button>
+              </div>
+            </div>
+            <div id="lan-server-list" class="mac-list-card">
+              <div class="list-empty">正在扫描局域网中的 VRM 服务端...</div>
+            </div>
+          </section>
         </div>
-      </div>
+      </main>
+
+      <!-- Bottom macOS Status Bar -->
+      <footer class="mac-statusbar">
+        <span id="statusbar-profile-info">正在加载玩家角色...</span>
+        <button id="statusbar-emb-addr" type="button" class="statusbar-copy hidden" title="点击复制本机局域网联机地址"></button>
+      </footer>
     </div>
 
     <!-- In-World HUD -->
@@ -110,7 +100,7 @@
       <div id="pointer-hint" class="pointer-hint">点击画面锁定鼠标自由转视角 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称</div>
 
       <div class="hud-top-left">
-        <div class="pill">
+        <div class="hud-pill">
           <span class="dot"></span>
           <strong id="hud-room">Public Lobby #0</strong>
           <span id="hud-enc" class="enc-badge hidden">🔒 E2E</span>
@@ -128,7 +118,7 @@
           <button id="btn-room-refresh" type="button" class="btn-icon" title="刷新房间列表">↻</button>
           <button id="btn-room-create" type="button" class="btn-icon" title="新建房间">+</button>
         </div>
-        <button id="btn-disconnect" class="btn-danger">断开连接</button>
+        <button id="btn-disconnect" class="btn-danger">返回主页</button>
       </div>
 
       <div class="hud-top-right">
@@ -242,7 +232,66 @@
       </div>
     </div>
 
-    <!-- Model Library Modal (accessible from Home & In-World HUD) -->
+    <!-- Modal 1: Independent Role / Profile Configuration Page -->
+    <div id="profile-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-sheet-md">
+        <div class="modal-header">
+          <div>
+            <h2>角色配置管理</h2>
+            <p class="modal-sub">管理多套玩家身份（UUID、昵称与默认 VRM 模型），主页顶部支持一键快切</p>
+          </div>
+          <div class="modal-header-actions">
+            <span id="profile-save-badge" class="save-badge">自动保存已开启</span>
+            <button id="btn-profile-close" type="button" class="btn-icon" title="关闭角色配置">×</button>
+          </div>
+        </div>
+
+        <div class="sheet-body">
+          <div class="field">
+            <span class="field-label">已保存的角色档案</span>
+            <div class="input-row">
+              <select id="select-profile" class="mac-select flex-1"></select>
+              <button id="btn-profile-new" type="button" class="mac-btn">+ 新建</button>
+              <button id="btn-profile-del" type="button" class="mac-btn-danger">删除</button>
+            </div>
+          </div>
+
+          <div id="delete-confirm-box" class="confirm-box hidden">
+            <div id="delete-confirm-text" class="confirm-text">确定删除该角色配置吗？</div>
+            <div class="confirm-actions">
+              <button id="btn-del-cancel" type="button" class="mac-btn">取消</button>
+              <button id="btn-del-confirm" type="button" class="btn-del-solid">确认删除</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">玩家昵称（修改自动保存）</span>
+            <input id="input-name" type="text" class="mac-input" placeholder="输入你的昵称" maxlength="24" required />
+          </label>
+
+          <div class="field">
+            <span class="field-label">玩家 UUID（服务端唯一身份标识）</span>
+            <div class="input-row">
+              <input id="input-uuid" type="text" class="mac-input mono-input flex-1" readonly />
+              <button id="btn-copy-uuid" type="button" class="mac-btn">复制</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">默认绑定 VRM 模型（进房自动恢复）</span>
+            <div class="profile-avatar-row">
+              <div id="profile-avatar-name" class="profile-avatar-name">默认占位体（未绑定 VRM）</div>
+              <button id="btn-profile-open-models" type="button" class="mac-btn-primary">从模型库选择</button>
+              <button id="btn-profile-vrm" type="button" class="mac-btn">直接导入</button>
+              <button id="btn-profile-vrm-clear" type="button" class="btn-icon hidden" title="解除绑定模型">×</button>
+              <input id="file-profile-vrm" type="file" accept=".vrm" class="hidden" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal 2: VRM Model Library Management (accessible from Home, Profile Modal, and In-World HUD) -->
     <div id="model-library-modal" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="modal-header">
@@ -251,13 +300,190 @@
             <p class="modal-sub">通过原路径索引模型；从列表移除仅删除记录，绝不删除磁盘原文件</p>
           </div>
           <div class="modal-header-actions">
-            <button id="btn-model-add" type="button" class="btn-scan">+ 添加模型</button>
+            <button id="btn-model-add" type="button" class="mac-btn-primary">+ 添加模型</button>
             <button id="btn-model-close" type="button" class="btn-icon" title="关闭模型库">×</button>
           </div>
         </div>
         <div id="model-library-feedback" class="modal-feedback hidden"></div>
         <div id="model-library-list" class="model-library-list">
           <div class="expr-empty">暂无已保存的模型，点击右上角「+ 添加模型」从本机选择 .vrm 文件</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal 3: Add / Edit Saved Server -->
+    <div id="server-edit-modal" class="modal-backdrop hidden">
+      <form id="server-edit-form" class="modal-card modal-sheet-sm">
+        <div class="modal-header">
+          <div>
+            <h2 id="server-edit-title">添加服务器</h2>
+            <p class="modal-sub">收藏常用的局域网或远程 VRM 联机服务端</p>
+          </div>
+          <button id="btn-srv-edit-cancel" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+        <div class="sheet-body">
+          <label class="field">
+            <span class="field-label">服务器名称</span>
+            <input id="srv-edit-name" type="text" class="mac-input" placeholder="例如：宿舍 VRM 联机服" maxlength="40" />
+          </label>
+          <div class="field-grid-2">
+            <label class="field">
+              <span class="field-label">服务器地址（IP 或域名）</span>
+              <input id="srv-edit-host" type="text" class="mac-input" placeholder="127.0.0.1" required />
+            </label>
+            <label class="field">
+              <span class="field-label">端口</span>
+              <input id="srv-edit-port" type="number" class="mac-input mac-port-field" min="1" max="65535" value="25545" required />
+            </label>
+          </div>
+          <div id="srv-edit-error" class="error-msg hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-srv-edit-cancel-2" type="button" class="mac-btn">取消</button>
+          <button id="btn-srv-edit-save" type="submit" class="mac-btn-primary">保存服务器</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Modal 4: Direct Connect -->
+    <div id="direct-connect-modal" class="modal-backdrop hidden">
+      <form id="direct-connect-form" class="modal-card modal-sheet-sm">
+        <div class="modal-header">
+          <div>
+            <h2>直接连接</h2>
+            <p class="modal-sub">输入地址直接加入服务器（不写入收藏列表）</p>
+          </div>
+          <button id="btn-direct-cancel" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+        <div class="sheet-body">
+          <div class="field-grid-2">
+            <label class="field">
+              <span class="field-label">服务器地址（支持粘贴 host:port）</span>
+              <input id="direct-host" type="text" class="mac-input" value="127.0.0.1" placeholder="127.0.0.1" required />
+            </label>
+            <label class="field">
+              <span class="field-label">端口</span>
+              <input id="direct-port" type="number" class="mac-input mac-port-field" min="1" max="65535" value="25545" required />
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">房间密码（可选）</span>
+            <input id="direct-password" type="password" class="mac-input" placeholder="无密码请留空" maxlength="64" />
+          </label>
+          <div id="direct-error" class="error-msg hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-direct-cancel-2" type="button" class="mac-btn">取消</button>
+          <button id="btn-direct-submit" type="submit" class="mac-btn-primary">立即加入</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Modal 5: Embedded Server Settings & Status -->
+    <div id="embedded-server-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-sheet-md">
+        <div class="modal-header">
+          <div>
+            <h2>内置服务端设置</h2>
+            <p class="modal-sub">随客户端同进程运行，直接复用本地明文与模型库（零重复密文缓存）</p>
+          </div>
+          <button id="btn-emb-close" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+
+        <div class="sheet-body">
+          <div id="emb-modal-status-box" class="emb-status-banner">
+            <div>
+              <strong id="emb-modal-status">未运行</strong>
+              <div id="emb-modal-cache" class="emb-cache-sub">共享明文 0 个 · 磁盘临时密文 0 个</div>
+            </div>
+            <button id="btn-emb-modal-join" type="button" class="mac-btn-primary hidden">快速加入本机</button>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span class="field-label">服务器显示名称</span>
+              <input id="emb-name" type="text" class="mac-input" value="VRMLan Embedded" maxlength="40" />
+            </label>
+            <label class="field">
+              <span class="field-label">监听端口</span>
+              <input id="emb-port" type="number" class="mac-input mac-port-field" min="1" max="65535" value="25545" />
+            </label>
+          </div>
+
+          <div class="field-grid-3">
+            <label class="field">
+              <span class="field-label">房间密码（可选）</span>
+              <input id="emb-password" type="password" class="mac-input" placeholder="留空表示无密码" maxlength="64" />
+            </label>
+            <label class="field">
+              <span class="field-label">最大人数</span>
+              <input id="emb-max-players" type="number" class="mac-input" min="2" max="128" value="32" />
+            </label>
+            <label class="field">
+              <span class="field-label">3D 语音范围 (m, 0=无限)</span>
+              <input id="emb-voice-dist" type="number" class="mac-input" min="0" max="500" step="1" value="0" />
+            </label>
+          </div>
+
+          <label class="mac-checkbox-row">
+            <input id="emb-lan-disc" type="checkbox" checked />
+            <span>启用 UDP 局域网广播发现（同一局域网其他客户端可自动扫描到本房间）</span>
+          </label>
+
+          <div id="emb-lan-wrap" class="field hidden">
+            <span class="field-label">局域网联机地址（点击复制分享给好友）</span>
+            <div id="emb-lan-list" class="emb-lan-chips"></div>
+          </div>
+
+          <div id="emb-error" class="error-msg hidden"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btn-emb-save" type="button" class="mac-btn">保存设置</button>
+          <button id="btn-emb-modal-toggle" type="button" class="mac-btn-primary">启动内置服务端</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal 6: Room Password Prompt -->
+    <div id="password-modal" class="modal-backdrop hidden">
+      <form id="password-form" class="modal-card modal-sheet-sm">
+        <div class="modal-header">
+          <div>
+            <h2>需要房间密码</h2>
+            <p id="pwd-target-label" class="modal-sub">请输入密码以加入服务器</p>
+          </div>
+          <button id="btn-pwd-cancel" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+        <div class="sheet-body">
+          <label class="field">
+            <span class="field-label">房间密码</span>
+            <input id="pwd-input" type="password" class="mac-input" placeholder="输入房间密码" maxlength="64" required />
+          </label>
+          <div id="pwd-error" class="error-msg hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-pwd-cancel-2" type="button" class="mac-btn">取消</button>
+          <button id="btn-pwd-submit" type="submit" class="mac-btn-primary">验证并加入</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Modal 7: Confirm Delete Prompt -->
+    <div id="confirm-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-sheet-sm">
+        <div class="modal-header">
+          <div>
+            <h2>确认操作</h2>
+          </div>
+          <button id="btn-confirm-close" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+        <div class="sheet-body">
+          <p id="confirm-modal-text" class="confirm-body-text">确定执行该操作吗？</p>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-confirm-cancel" type="button" class="mac-btn">取消</button>
+          <button id="btn-confirm-ok" type="button" class="btn-del-solid">确认删除</button>
         </div>
       </div>
     </div>
