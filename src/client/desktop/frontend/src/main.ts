@@ -12,7 +12,7 @@ import {
 } from "./bridge/protocol";
 import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
-import { World } from "./scene/World";
+import { CameraMode, World } from "./scene/World";
 
 const canvasRoot = document.getElementById("canvas-root")!;
 
@@ -131,11 +131,16 @@ const modelLibraryList = document.getElementById("model-library-list")!;
 
 // In-World HUD
 const hud = document.getElementById("hud")!;
+const hudTopCenter = document.getElementById("hud-top-center")!;
 const hudRoom = document.getElementById("hud-room")!;
-const hudEnc = document.getElementById("hud-enc")!;
-const hudMe = document.getElementById("hud-me")!;
 const hudCount = document.getElementById("hud-count")!;
 const hudRtt = document.getElementById("hud-rtt")!;
+const hudTopRight = document.getElementById("hud-top-right")!;
+const hudBottomRight = document.getElementById("hud-bottom-right")!;
+const playerListOverlay = document.getElementById("player-list-overlay")!;
+const playerListTitle = document.getElementById("player-list-title")!;
+const playerListSub = document.getElementById("player-list-sub")!;
+const playerListBody = document.getElementById("player-list-body")!;
 const hudCameraMode = document.getElementById("hud-camera-mode")!;
 const hudCoords = document.getElementById("hud-coords")!;
 const crosshair = document.getElementById("crosshair")!;
@@ -143,7 +148,6 @@ const pointerHint = document.getElementById("pointer-hint")!;
 const selectRoom = document.getElementById("select-room") as HTMLSelectElement;
 const btnRoomRefresh = document.getElementById("btn-room-refresh") as HTMLButtonElement;
 const btnRoomCreate = document.getElementById("btn-room-create") as HTMLButtonElement;
-const btnResetSeat = document.getElementById("btn-reset-seat") as HTMLButtonElement;
 const btnDisconnect = document.getElementById("btn-disconnect")!;
 
 const btnLayoutRound = document.getElementById("btn-layout-round") as HTMLButtonElement;
@@ -221,12 +225,38 @@ let pendingPasswordTarget: { addr: string; label: string } | null = null;
 let pendingConfirmAction: (() => Promise<void>) | null = null;
 let isConnecting = false;
 
+interface RoomPlayerEntry {
+  playerId: number;
+  uuid: string;
+  name: string;
+  clientType: number;
+  seatIndex: number;
+  isAdmin: boolean;
+}
+
+const CAMERA_MODE_STORAGE_KEY = "vrm_camera_mode";
+function readStoredCameraMode(): CameraMode {
+  try {
+    return window.localStorage.getItem(CAMERA_MODE_STORAGE_KEY) === "first" ? "first" : "third";
+  } catch {
+    return "third";
+  }
+}
+
 let currentRoomInfo: RoomInfo = { roomId: 0, name: "Public Lobby", layoutType: 0, maxPlayers: 7 };
 let mySeatIndex = 1;
 let myIsAdmin = false;
 let myDisplayName = "";
-let myShortUuid = "";
-const playerSeatMap = new Map<number, { seatIndex: number; name: string }>();
+let myFullUuid = "";
+let hudMenuOpen = false;
+let tabListOpen = false;
+let savedCameraMode: CameraMode = readStoredCameraMode();
+const playerSeatMap = new Map<number, RoomPlayerEntry>();
+
+function syncCameraModeUi(mode: CameraMode): void {
+  hudCameraMode.textContent =
+    mode === "first" ? "视角：第一人称 (按 F5 切换)" : "视角：第三人称 (按 F5 切换)";
+}
 
 function normalizePort(raw: string | number): number {
   const n = typeof raw === "number" ? raw : Number(String(raw).trim());
@@ -357,6 +387,15 @@ function formatProfileModelLabel(p: ClientProfile): string {
 
 function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = false): void {
   profileStore = store;
+  if (store.cameraMode === "first" || store.cameraMode === "third") {
+    savedCameraMode = store.cameraMode;
+    try {
+      window.localStorage.setItem(CAMERA_MODE_STORAGE_KEY, savedCameraMode);
+    } catch {
+      // Ignore storage errors.
+    }
+    syncCameraModeUi(savedCameraMode);
+  }
 
   // Sync both quick-switcher and modal profile dropdown
   homeProfileSelect.innerHTML = "";
@@ -1109,7 +1148,7 @@ function renderModelLibrary(): void {
 }
 
 function openModelLibraryModal(): void {
-  world.exitPointerLock();
+  world.exitOperationMode();
   editingModelId = null;
   showModelFeedback("");
   modelLibraryModal.classList.remove("hidden");
@@ -1120,14 +1159,98 @@ function openModelLibraryModal(): void {
 // Seating & Room Layout HUD Helpers
 // =====================================================================
 
+function clientTypeLabel(t: number): string {
+  switch (t) {
+    case 1:
+      return "XR";
+    case 2:
+      return "Desktop";
+    default:
+      return "Bot";
+  }
+}
+
+function setHudMenuOpen(open: boolean): void {
+  hudMenuOpen = open;
+  hudTopCenter.classList.toggle("hud-open", open);
+  hudTopRight.classList.toggle("hud-open", open);
+  hudBottomRight.classList.toggle("hud-open", open);
+  chatForm.classList.toggle("hud-open", open);
+
+  if (!open) {
+    exprDebugPanel.classList.remove("hud-open");
+    btnExprDebugToggle.classList.remove("active");
+    if (document.activeElement === chatInput) {
+      chatInput.blur();
+    }
+  }
+  pointerHint.textContent = open
+    ? "菜单已展开 · 按 ESC 或点击画面进入操作 · 按 Tab 查看玩家列表"
+    : "按 ESC 打开菜单 · 按 Tab 查看玩家列表 · 点击画面锁定视角 · 按 F5 切换视角";
+}
+
+function renderPlayerListOverlay(): void {
+  const layoutLabel = getRoomLayoutLabel(currentRoomInfo.layoutType);
+  const maxPlayers = Math.max(1, currentRoomInfo.maxPlayers ?? 7);
+
+  const list: Array<RoomPlayerEntry & { isSelf: boolean }> = [
+    {
+      playerId: myPlayerId,
+      uuid: myFullUuid,
+      name: myDisplayName || "Me",
+      clientType: 2,
+      seatIndex: mySeatIndex,
+      isAdmin: myIsAdmin,
+      isSelf: true,
+    },
+    ...Array.from(playerSeatMap.values()).map((p) => ({ ...p, isSelf: false })),
+  ];
+  list.sort((a, b) => (a.seatIndex - b.seatIndex) || (a.playerId - b.playerId));
+
+  playerListTitle.textContent = `${currentRoomInfo.name} #${currentRoomInfo.roomId} · ${layoutLabel}`;
+  playerListSub.textContent = `在线 ${list.length} / ${maxPlayers} 人`;
+  playerListBody.innerHTML = "";
+
+  for (const p of list) {
+    const row = document.createElement("div");
+    row.className = `player-list-row${p.isSelf ? " me" : ""}`;
+
+    const left = document.createElement("div");
+    left.className = "player-list-left";
+
+    const seatChip = document.createElement("span");
+    seatChip.className = "player-seat-chip";
+    seatChip.textContent = p.seatIndex > 0 ? `#${p.seatIndex}` : "-";
+    left.appendChild(seatChip);
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "player-list-name";
+    nameEl.textContent = p.isSelf ? `${p.name} (我)` : p.name;
+    left.appendChild(nameEl);
+
+    if (p.isAdmin) {
+      const admChip = document.createElement("span");
+      admChip.className = "player-admin-chip";
+      admChip.textContent = "管理员";
+      left.appendChild(admChip);
+    }
+
+    const right = document.createElement("div");
+    right.className = "player-list-right";
+    const shortId = p.uuid ? p.uuid.slice(0, 8) : `#${p.playerId}`;
+    right.textContent = `${shortId} · ${clientTypeLabel(p.clientType)}`;
+
+    row.appendChild(left);
+    row.appendChild(right);
+    playerListBody.appendChild(row);
+  }
+}
+
 function renderSeatingHUD(): void {
   const layout = normalizeRoomLayout(currentRoomInfo.layoutType);
-  const layoutLabel = getRoomLayoutLabel(layout);
   const maxSeats = Math.max(1, currentRoomInfo.maxPlayers ?? 7);
 
-  hudRoom.textContent = `${currentRoomInfo.name} #${currentRoomInfo.roomId} · ${layoutLabel} · 座位 #${mySeatIndex}`;
-  const idBase = myShortUuid ? `${myDisplayName} (${myShortUuid})` : `${myDisplayName} (#${myPlayerId})`;
-  hudMe.textContent = myIsAdmin ? `${idBase} · 管理员` : idBase;
+  hudRoom.textContent = `${currentRoomInfo.name} #${currentRoomInfo.roomId}`;
   btnLayoutRound.classList.toggle("active", layout === 0);
   btnLayoutSide.classList.toggle("active", layout === 1);
   btnLayoutRound.disabled = !myIsAdmin;
@@ -1171,6 +1294,9 @@ function renderSeatingHUD(): void {
   }
 
   world.setRoomSeatingGuides(layout, totalShown, mySeatIndex, occupiedByOthers);
+  if (tabListOpen) {
+    renderPlayerListOverlay();
+  }
 }
 
 function triggerResetToSeat(): void {
@@ -1209,6 +1335,8 @@ async function connectToServer(
     resetAvatarHud();
     resetVoiceHud();
     world.setSessionActive(true, name, welcome.playerId);
+    world.setCameraMode(savedCameraMode, false);
+    syncCameraModeUi(savedCameraMode);
 
     currentRoomInfo = welcome.room;
     mySeatIndex = welcome.seatIndex || 1;
@@ -1220,14 +1348,18 @@ async function connectToServer(
         ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
         : undefined;
       world.upsertRemotePlayer(p, url);
-      if (p.seatIndex) {
-        playerSeatMap.set(p.playerId, { seatIndex: p.seatIndex, name: p.name });
-      }
+      playerSeatMap.set(p.playerId, {
+        playerId: p.playerId,
+        uuid: p.uuid || "",
+        name: p.name,
+        clientType: p.clientType,
+        seatIndex: p.seatIndex || 0,
+        isAdmin: Boolean(p.isAdmin),
+      });
     }
 
     myDisplayName = name;
-    myShortUuid = (welcome.uuid || uuid).slice(0, 8);
-    hudEnc.classList.toggle("hidden", !welcome.encrypted);
+    myFullUuid = welcome.uuid || uuid;
     hudRtt.textContent = "-- ms";
     updateOnlineCount();
 
@@ -1242,6 +1374,13 @@ async function connectToServer(
     showHomeBanner("");
     homeOverlay.classList.add("hidden");
     hud.classList.remove("hidden");
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setHudMenuOpen(false);
+    tabListOpen = false;
+    playerListOverlay.classList.remove("hud-open");
+    void world.enterOperationMode();
     void refreshRoomsList(welcome.room.roomId);
     void refreshMicDevices(true);
     void autoRestoreSavedAvatar();
@@ -1335,7 +1474,7 @@ function resetAvatarHud(): void {
   vmcStatus.textContent = "VMC：等待导入 VRM";
   vrmaControls.classList.add("hidden");
   btnVrmaPause.textContent = "暂停动画";
-  exprDebugPanel.classList.add("hidden");
+  exprDebugPanel.classList.remove("hud-open");
   btnExprDebugToggle.classList.remove("active");
   rebuildExpressionDebugSliders();
 }
@@ -1418,7 +1557,7 @@ function rebuildExpressionDebugSliders(): void {
 }
 
 function updateExpressionDebugTelemetry(): void {
-  if (exprDebugPanel.classList.contains("hidden")) return;
+  if (!exprDebugPanel.classList.contains("hud-open")) return;
 
   if (!voice.isMicActive) {
     dbgMicState.textContent = "未开麦";
@@ -1480,6 +1619,10 @@ function resetVoiceHud(): void {
 function showHome(errText?: string): void {
   myPlayerId = 0;
   myIsAdmin = false;
+  document.body.classList.remove("operation-mode");
+  setHudMenuOpen(false);
+  tabListOpen = false;
+  playerListOverlay.classList.remove("hud-open");
   resetVoiceHud();
   world.setSessionActive(false);
   resetAvatarHud();
@@ -1500,10 +1643,15 @@ const bridge = new BridgeClient({
       ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
       : undefined;
     world.upsertRemotePlayer(p, url);
-    if (p.seatIndex) {
-      playerSeatMap.set(p.playerId, { seatIndex: p.seatIndex, name: p.name });
-      renderSeatingHUD();
-    }
+    playerSeatMap.set(p.playerId, {
+      playerId: p.playerId,
+      uuid: p.uuid || "",
+      name: p.name,
+      clientType: p.clientType,
+      seatIndex: p.seatIndex || 0,
+      isAdmin: Boolean(p.isAdmin),
+    });
+    renderSeatingHUD();
     updateOnlineCount();
     appendSystemMessage(`${p.name} (#${p.playerId}) 加入了房间${p.seatIndex ? ` · 座位 #${p.seatIndex}` : ""}`);
   },
@@ -1533,9 +1681,14 @@ const bridge = new BridgeClient({
         ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
         : undefined;
       world.upsertRemotePlayer(p, url);
-      if (p.seatIndex) {
-        playerSeatMap.set(p.playerId, { seatIndex: p.seatIndex, name: p.name });
-      }
+      playerSeatMap.set(p.playerId, {
+        playerId: p.playerId,
+        uuid: p.uuid || "",
+        name: p.name,
+        clientType: p.clientType,
+        seatIndex: p.seatIndex || 0,
+        isAdmin: Boolean(p.isAdmin),
+      });
     }
     updateOnlineCount();
     world.applySeatPose(mySeatIndex, ev.spawnTransform, true);
@@ -1557,7 +1710,14 @@ const bridge = new BridgeClient({
       return;
     }
     const prev = playerSeatMap.get(ev.playerId);
-    playerSeatMap.set(ev.playerId, { seatIndex: ev.seatIndex, name: prev?.name || `玩家 #${ev.playerId}` });
+    playerSeatMap.set(ev.playerId, {
+      playerId: ev.playerId,
+      uuid: prev?.uuid || "",
+      name: prev?.name || `玩家 #${ev.playerId}`,
+      clientType: prev?.clientType ?? 2,
+      seatIndex: ev.seatIndex,
+      isAdmin: prev?.isAdmin ?? false,
+    });
     world.snapRemoteToSeat(ev.playerId, ev.transform);
     renderSeatingHUD();
     appendSystemMessage(`${prev?.name || `玩家 #${ev.playerId}`} 调整到了座位 #${ev.seatIndex}`);
@@ -1571,7 +1731,14 @@ const bridge = new BridgeClient({
         world.applySeatPose(s.seatIndex, s.transform, true);
       } else {
         const prev = playerSeatMap.get(s.playerId);
-        playerSeatMap.set(s.playerId, { seatIndex: s.seatIndex, name: prev?.name || `玩家 #${s.playerId}` });
+        playerSeatMap.set(s.playerId, {
+          playerId: s.playerId,
+          uuid: prev?.uuid || "",
+          name: prev?.name || `玩家 #${s.playerId}`,
+          clientType: prev?.clientType ?? 2,
+          seatIndex: s.seatIndex,
+          isAdmin: prev?.isAdmin ?? false,
+        });
         world.snapRemoteToSeat(s.playerId, s.transform);
       }
     }
@@ -1586,6 +1753,11 @@ const bridge = new BridgeClient({
       return;
     }
     const info = playerSeatMap.get(ev.playerId);
+    if (info) {
+      info.isAdmin = ev.isAdmin;
+      playerSeatMap.set(ev.playerId, info);
+      if (tabListOpen) renderPlayerListOverlay();
+    }
     const label = info?.name || `玩家 #${ev.playerId}`;
     appendSystemMessage(ev.isAdmin ? `${label} 已被设为管理员` : `${label} 已被取消管理员`);
   },
@@ -1661,18 +1833,42 @@ const world = new World(canvasRoot, {
     hudCoords.textContent = `Pos: ${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}`;
   },
   onCameraModeChange(mode) {
-    hudCameraMode.textContent =
-      mode === "first" ? "视角：第一人称 (按 F5 切换)" : "视角：第三人称 (按 F5 切换)";
+    syncCameraModeUi(mode);
+    savedCameraMode = mode;
+    try {
+      window.localStorage.setItem(CAMERA_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage errors.
+    }
+    void bridge.saveCameraMode(mode);
   },
-  onPointerLockChange(locked) {
-    crosshair.classList.toggle("hidden", !locked);
-    pointerHint.textContent = locked
-      ? "视角已锁定 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称"
-      : "点击画面锁定鼠标自由转视角 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称";
+  onCanvasInteract() {
+    if (homeOverlay.classList.contains("hidden") && hudMenuOpen) {
+      setHudMenuOpen(false);
+    }
+  },
+  onPointerLockChange(operating) {
+    document.body.classList.toggle("operation-mode", operating);
+    crosshair.classList.toggle("hidden", !operating);
+    pointerHint.classList.toggle("hint-hidden", operating);
+    if (homeOverlay.classList.contains("hidden")) {
+      if (operating) {
+        setHudMenuOpen(false);
+      } else {
+        const noModal =
+          modelLibraryModal.classList.contains("hidden") &&
+          roomCreateModal.classList.contains("hidden") &&
+          profileModal.classList.contains("hidden") &&
+          confirmModal.classList.contains("hidden");
+        if (noModal) {
+          setHudMenuOpen(true);
+        }
+      }
+    }
   },
 });
 
-// Push-to-Talk key (V) & global Escape modal dismissal
+// Push-to-Talk (V), R seat reset, Tab player list & global Escape HUD menu/modals
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!confirmModal.classList.contains("hidden")) {
@@ -1708,17 +1904,48 @@ window.addEventListener("keydown", (e) => {
       roomCreateModal.classList.add("hidden");
       return;
     }
+    if (homeOverlay.classList.contains("hidden")) {
+      e.preventDefault();
+      if (e.repeat || performance.now() - world.lastUnlockTimestamp < 200) {
+        return;
+      }
+      const ae = document.activeElement;
+      if (ae instanceof HTMLElement && ae !== document.body) {
+        ae.blur();
+      }
+      if (world.isOperationActive) {
+        world.exitOperationMode();
+        return;
+      }
+      setHudMenuOpen(false);
+      void world.enterOperationMode(undefined, true);
+      return;
+    }
   }
+
   const el = document.activeElement;
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
     return;
   }
+
+  const inWorld = homeOverlay.classList.contains("hidden");
+  const noModal =
+    modelLibraryModal.classList.contains("hidden") &&
+    roomCreateModal.classList.contains("hidden") &&
+    profileModal.classList.contains("hidden");
+
+  if (e.code === "Tab" && inWorld && noModal) {
+    e.preventDefault();
+    if (!tabListOpen) {
+      tabListOpen = true;
+      renderPlayerListOverlay();
+      playerListOverlay.classList.add("hud-open");
+    }
+    return;
+  }
+
   if (e.code === "KeyR" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (
-      homeOverlay.classList.contains("hidden") &&
-      modelLibraryModal.classList.contains("hidden") &&
-      roomCreateModal.classList.contains("hidden")
-    ) {
+    if (inWorld && noModal) {
       triggerResetToSeat();
     }
     return;
@@ -1727,11 +1954,24 @@ window.addEventListener("keydown", (e) => {
   voice.setPttPressed(true);
 });
 window.addEventListener("keyup", (e) => {
+  if (e.code === "Tab") {
+    if (tabListOpen) {
+      tabListOpen = false;
+      playerListOverlay.classList.remove("hud-open");
+    }
+    return;
+  }
   if (e.code === "KeyV") {
     voice.setPttPressed(false);
   }
 });
-window.addEventListener("blur", () => voice.setPttPressed(false));
+window.addEventListener("blur", () => {
+  voice.setPttPressed(false);
+  if (tabListOpen) {
+    tabListOpen = false;
+    playerListOverlay.classList.remove("hud-open");
+  }
+});
 
 async function refreshRoomsList(activeRoomId?: number): Promise<void> {
   const rooms = await bridge.fetchRooms();
@@ -2048,7 +2288,7 @@ selectRoom.addEventListener("change", () => {
 btnRoomRefresh.addEventListener("click", () => void refreshRoomsList());
 
 btnRoomCreate.addEventListener("click", () => {
-  world.exitPointerLock();
+  world.exitOperationMode();
   roomCreateName.value = `${mySavedProfile?.name || "Player"}的房间`;
   roomCreateLayout.value = String(normalizeRoomLayout(currentRoomInfo.layoutType));
   roomCreateModal.classList.remove("hidden");
@@ -2072,7 +2312,6 @@ roomCreateForm.addEventListener("submit", async (e) => {
   await bridge.createRoom(roomName, layout);
 });
 
-btnResetSeat.addEventListener("click", triggerResetToSeat);
 btnResetSeatPanel.addEventListener("click", triggerResetToSeat);
 btnLayoutRound.addEventListener("click", () => {
   if (!myIsAdmin) return;
@@ -2158,8 +2397,8 @@ btnVrmaStop.addEventListener("click", () => {
 });
 
 btnExprDebugToggle.addEventListener("click", () => {
-  const willShow = exprDebugPanel.classList.contains("hidden");
-  exprDebugPanel.classList.toggle("hidden", !willShow);
+  const willShow = !exprDebugPanel.classList.contains("hud-open");
+  exprDebugPanel.classList.toggle("hud-open", willShow);
   btnExprDebugToggle.classList.toggle("active", willShow);
   if (willShow) {
     rebuildExpressionDebugSliders();
@@ -2168,7 +2407,7 @@ btnExprDebugToggle.addEventListener("click", () => {
 });
 
 btnExprClose.addEventListener("click", () => {
-  exprDebugPanel.classList.add("hidden");
+  exprDebugPanel.classList.remove("hud-open");
   btnExprDebugToggle.classList.remove("active");
 });
 

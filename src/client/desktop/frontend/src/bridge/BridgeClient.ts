@@ -113,6 +113,17 @@ export class BridgeClient {
     return (await res.json()) as ClientProfileStore;
   }
 
+  public async saveCameraMode(cameraMode: "third" | "first"): Promise<ClientProfileStore | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cameraMode }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ClientProfileStore;
+  }
+
   public async deleteProfile(uuid: string): Promise<ClientProfileStore | null> {
     if (!this.bridgeAddr) return null;
     const res = await fetch(`http://${this.bridgeAddr}/bridge/profiles/${encodeURIComponent(uuid)}`, {

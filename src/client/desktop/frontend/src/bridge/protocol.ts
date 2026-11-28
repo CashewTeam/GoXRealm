@@ -69,6 +69,7 @@ export interface ClientProfileStore {
   models?: SavedModel[];
   servers?: SavedServer[];
   embeddedServer?: EmbeddedServerConfig;
+  cameraMode?: "third" | "first";
 }
 
 export interface EmbeddedServerConfig {

@@ -227,6 +227,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/profiles/select", b.handleProfileSelect)
 	mux.HandleFunc("POST /bridge/profiles/create", b.handleProfileCreate)
 	mux.HandleFunc("PUT /bridge/profiles/{uuid}", b.handleProfileUpdate)
+	mux.HandleFunc("PUT /bridge/preferences", b.handlePreferencesUpdate)
 	mux.HandleFunc("DELETE /bridge/profiles/{uuid}", b.handleProfileDelete)
 	mux.HandleFunc("POST /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarSave)
 	mux.HandleFunc("DELETE /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarClear)
@@ -450,6 +451,7 @@ func (b *localBridge) buildStoreResponseLocked(store clientcore.ClientProfileSto
 		"profiles":   views,
 		"models":     modelViews,
 		"servers":    servers,
+		"cameraMode": clientcore.NormalizeCameraMode(store.CameraMode),
 	}
 }
 
@@ -527,6 +529,26 @@ func (b *localBridge) handleProfileUpdate(w http.ResponseWriter, r *http.Request
 		p.LastServerAddr = strings.TrimSpace(*req.LastServerAddr)
 	}
 	store.UpsertProfile(p)
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	resp := b.buildStoreResponseLocked(store)
+	b.cfgMu.Unlock()
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handlePreferencesUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CameraMode *string `json:"cameraMode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if req.CameraMode != nil {
+		store.CameraMode = clientcore.NormalizeCameraMode(*req.CameraMode)
+	}
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()

@@ -97,37 +97,48 @@
     <!-- In-World HUD -->
     <div id="hud" class="hud hidden">
       <div id="crosshair" class="crosshair hidden"></div>
-      <div id="pointer-hint" class="pointer-hint">点击画面锁定鼠标自由转视角 · 按 ESC 释放鼠标 · 按 F5 切换第一/第三人称</div>
+      <div id="pointer-hint" class="pointer-hint">按 ESC 打开菜单 · 按 Tab 查看玩家列表 · 点击画面锁定视角 · 按 F5 切换视角</div>
 
       <div class="hud-top-left">
-        <div class="hud-pill">
-          <span class="dot"></span>
-          <strong id="hud-room">Public Lobby #0</strong>
-          <span id="hud-enc" class="enc-badge hidden">🔒 E2E</span>
-          <span class="sep">|</span>
-          <span id="hud-me">ID -</span>
-          <span class="sep">|</span>
+        <div class="hud-stats-card">
+          <span id="hud-coords" class="coords-inline">Pos: 0.00, 0.00, 0.00</span>
+        </div>
+        <div class="hud-stats-card">
           <span id="hud-count">在线 1</span>
           <span class="sep">|</span>
           <span id="hud-rtt">-- ms</span>
         </div>
-        <div class="room-switcher">
-          <select id="select-room" title="切换房间">
-            <option value="0">#0 Public Lobby</option>
-          </select>
-          <button id="btn-room-refresh" type="button" class="btn-icon" title="刷新房间列表">↻</button>
-          <button id="btn-room-create" type="button" class="btn-icon" title="新建房间">+</button>
+      </div>
+
+      <!-- ESC Menu Top-Center Room Name + Return Home -->
+      <div id="hud-top-center" class="hud-top-center hud-anim-top">
+        <div class="hud-room-card">
+          <strong id="hud-room">Public Lobby #0</strong>
         </div>
-        <button id="btn-reset-seat" type="button" class="btn-hud-action" title="回到当前座位坐标与初始朝向 (快捷键 R)">重置视角 (R)</button>
         <button id="btn-disconnect" class="btn-danger">返回主页</button>
       </div>
 
-      <div class="hud-top-right">
-        <div class="controls-card">
-          <div><kbd>WASD</kbd> 移动 · <kbd>Shift</kbd> 疾跑 · <kbd>Space</kbd> 跳跃 · <kbd>V</kbd> 按键说话</div>
-          <div><kbd>点击画面</kbd> 锁定视角 · <kbd>ESC</kbd> 释放鼠标 · <kbd>F5</kbd> 视角 · <kbd>R</kbd> 回座</div>
-          <div id="hud-camera-mode" class="cam-mode">视角：第三人称 (按 F5 切换)</div>
-          <div id="hud-coords" class="coords">Pos: 0.00, 0.00, 0.00</div>
+      <!-- Tab Key Player List Overlay -->
+      <div id="player-list-overlay" class="player-list-overlay hud-anim-top">
+        <div class="player-list-header">
+          <strong id="player-list-title">房间玩家列表</strong>
+          <span id="player-list-sub" class="player-list-sub">1 / 7 人</span>
+        </div>
+        <div id="player-list-body" class="player-list-body"></div>
+      </div>
+
+      <div id="hud-top-right" class="hud-top-right hud-anim hud-anim-right">
+        <div class="room-panel">
+          <div class="panel-title-row">
+            <span>房间管理</span>
+          </div>
+          <div class="room-panel-row">
+            <select id="select-room" title="切换房间">
+              <option value="0">#0 Public Lobby</option>
+            </select>
+            <button id="btn-room-refresh" type="button" class="btn-icon" title="刷新房间列表">↻</button>
+            <button id="btn-room-create" type="button" class="btn-icon" title="新建房间">+</button>
+          </div>
         </div>
 
         <div class="seating-panel">
@@ -194,7 +205,7 @@
       </div>
 
       <!-- Expression & Lip-Sync Debug Panel (hidden by default) -->
-      <div id="expr-debug-panel" class="expr-debug-panel hidden">
+      <div id="expr-debug-panel" class="expr-debug-panel hud-anim hud-anim-left">
         <div class="expr-header">
           <strong>表情组 &amp; 口型调试</strong>
           <div class="expr-header-actions">
@@ -241,10 +252,18 @@
 
       <div class="hud-bottom-left">
         <div id="chat-log" class="chat-log"></div>
-        <form id="chat-form" class="chat-form">
+        <form id="chat-form" class="chat-form hud-anim-chat">
           <input id="chat-input" type="text" placeholder="输入聊天消息并按 Enter 发送..." maxlength="200" />
           <button type="submit">发送</button>
         </form>
+      </div>
+
+      <div id="hud-bottom-right" class="hud-bottom-right hud-anim hud-anim-bottom-right">
+        <div class="controls-card">
+          <div><kbd>WASD</kbd> 移动 · <kbd>Shift</kbd> 疾跑 · <kbd>Space</kbd> 跳跃 · <kbd>V</kbd> 说话</div>
+          <div><kbd>ESC</kbd> 开关菜单 · <kbd>Tab</kbd> 玩家列表 · <kbd>F5</kbd> 视角 · <kbd>R</kbd> 回座</div>
+          <div id="hud-camera-mode" class="cam-mode">视角：第三人称 (按 F5 切换)</div>
+        </div>
       </div>
     </div>
 

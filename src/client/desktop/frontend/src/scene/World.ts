@@ -211,9 +211,21 @@ export class World {
   private camPitch = 0.25;
   private camDist = 4.2;
   private isPointerLocked = false;
+  private operationActive = false;
+  private lastPointerLockExitAt = 0;
+  private lastPointerLockEnterAt = 0;
+  private pendingAutoLock = false;
+  private autoLockRetryTimer: number | null = null;
+  private lockAttemptInFlight = false;
+  private waitingForEscapeLock = false;
+  private escapeLockTimer: number | null = null;
   private isRightDragging = false;
   private lastMouseX = 0;
   private lastMouseY = 0;
+  private hasLastMouse = false;
+  private trackedMouseX = 0;
+  private trackedMouseY = 0;
+  private hasTrackedMouse = false;
   private tempEyePos = new THREE.Vector3();
   private tempLookAt = new THREE.Vector3();
 
@@ -225,6 +237,7 @@ export class World {
   private onCoordsUpdate?: (pos: THREE.Vector3) => void;
   private onCameraModeChange?: (mode: CameraMode) => void;
   private onPointerLockChange?: (locked: boolean) => void;
+  private onCanvasInteract?: () => void;
 
   constructor(
     container: HTMLElement,
@@ -235,6 +248,7 @@ export class World {
       onCoordsUpdate?: (pos: THREE.Vector3) => void;
       onCameraModeChange?: (mode: CameraMode) => void;
       onPointerLockChange?: (locked: boolean) => void;
+      onCanvasInteract?: () => void;
     }
   ) {
     this.container = container;
@@ -244,6 +258,7 @@ export class World {
     this.onCoordsUpdate = opts.onCoordsUpdate;
     this.onCameraModeChange = opts.onCameraModeChange;
     this.onPointerLockChange = opts.onPointerLockChange;
+    this.onCanvasInteract = opts.onCanvasInteract;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x111722);
@@ -322,8 +337,7 @@ export class World {
   public setSessionActive(active: boolean, localName?: string, localPlayerId?: number): void {
     this.inputEnabled = active;
     if (!active) {
-      this.exitPointerLock();
-      this.setCameraMode("third");
+      this.exitOperationMode();
       this.clearSeatGuides();
     }
     this.clearLocalAvatar();
@@ -551,13 +565,42 @@ export class World {
     return this.cameraMode;
   }
 
+  public get pointerLocked(): boolean {
+    return this.isPointerLocked;
+  }
+
+  public get isOperationActive(): boolean {
+    return this.operationActive || this.isPointerLocked;
+  }
+
+  public get lastUnlockTimestamp(): number {
+    return this.lastPointerLockExitAt;
+  }
+
+  public get isPendingPointerLock(): boolean {
+    return this.pendingAutoLock;
+  }
+
+  public cancelPendingPointerLock(): void {
+    this.pendingAutoLock = false;
+    this.waitingForEscapeLock = false;
+    if (this.autoLockRetryTimer !== null) {
+      window.clearTimeout(this.autoLockRetryTimer);
+      this.autoLockRetryTimer = null;
+    }
+    if (this.escapeLockTimer !== null) {
+      window.clearTimeout(this.escapeLockTimer);
+      this.escapeLockTimer = null;
+    }
+  }
+
   public toggleCameraMode(): CameraMode {
     const next: CameraMode = this.cameraMode === "third" ? "first" : "third";
     this.setCameraMode(next);
     return next;
   }
 
-  public setCameraMode(mode: CameraMode): void {
+  public setCameraMode(mode: CameraMode, notify = true): void {
     this.cameraMode = mode;
     if (mode === "third") {
       this.camPitch = THREE.MathUtils.clamp(this.camPitch, -0.25, 1.25);
@@ -565,10 +608,158 @@ export class World {
       this.camPitch = THREE.MathUtils.clamp(this.camPitch, -1.35, 1.35);
     }
     this.applyCameraLayers();
-    this.onCameraModeChange?.(mode);
+    if (notify) {
+      this.onCameraModeChange?.(mode);
+    }
+  }
+
+  private scheduleCooldownRetry(deferOnFailure: boolean): void {
+    if (!deferOnFailure) return;
+    this.pendingAutoLock = true;
+    if (this.autoLockRetryTimer !== null) return;
+    const sinceExit = performance.now() - this.lastPointerLockExitAt;
+    // Chromium/WebView2 enforces a ~1.25s security cooldown after Escape unlocks pointer lock.
+    if (sinceExit >= 0 && sinceExit < 1450) {
+      const delay = sinceExit < 1270 ? Math.max(80, Math.ceil(1285 - sinceExit)) : 120;
+      this.autoLockRetryTimer = window.setTimeout(() => {
+        this.autoLockRetryTimer = null;
+        if (this.inputEnabled && this.operationActive && this.pendingAutoLock && !this.isPointerLocked) {
+          void this.requestPointerLock({ deferOnFailure: true });
+        }
+      }, delay);
+    }
+  }
+
+  public enterOperationMode(seedPos?: { x: number; y: number }, waitForEscapeRelease = false): Promise<boolean> {
+    if (!this.inputEnabled) {
+      return Promise.resolve(false);
+    }
+    const wasActive = this.operationActive || this.isPointerLocked;
+    this.operationActive = true;
+    if (seedPos) {
+      this.lastMouseX = seedPos.x;
+      this.lastMouseY = seedPos.y;
+      this.hasLastMouse = true;
+    } else if (this.hasTrackedMouse) {
+      this.lastMouseX = this.trackedMouseX;
+      this.lastMouseY = this.trackedMouseY;
+      this.hasLastMouse = true;
+    } else {
+      this.hasLastMouse = false;
+    }
+    if (!wasActive) {
+      this.onPointerLockChange?.(true);
+    }
+    if (waitForEscapeRelease) {
+      this.waitingForEscapeLock = true;
+      this.pendingAutoLock = true;
+      if (this.escapeLockTimer !== null) {
+        window.clearTimeout(this.escapeLockTimer);
+      }
+      // Fallback in case keyup("Escape") is missed while switching focus.
+      this.escapeLockTimer = window.setTimeout(() => {
+        this.escapeLockTimer = null;
+        this.waitingForEscapeLock = false;
+        if (this.inputEnabled && this.operationActive && !this.isPointerLocked) {
+          void this.requestPointerLock({ deferOnFailure: true });
+        }
+      }, 260);
+      return Promise.resolve(false);
+    }
+    return this.requestPointerLock({ deferOnFailure: true });
+  }
+
+  public exitOperationMode(): void {
+    const wasActive = this.operationActive || this.isPointerLocked;
+    this.operationActive = false;
+    this.hasLastMouse = false;
+    this.keys.clear();
+    this.cancelPendingPointerLock();
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock();
+      return;
+    }
+    if (wasActive) {
+      this.onPointerLockChange?.(false);
+    }
+  }
+
+  public requestPointerLock(opts?: { deferOnFailure?: boolean }): Promise<boolean> {
+    if (!this.inputEnabled) {
+      return Promise.resolve(false);
+    }
+    const dom = this.renderer.domElement;
+    if (document.pointerLockElement === dom) {
+      this.cancelPendingPointerLock();
+      this.isPointerLocked = true;
+      this.lockAttemptInFlight = false;
+      return Promise.resolve(true);
+    }
+
+    const deferOnFailure = opts?.deferOnFailure !== false;
+    const ae = document.activeElement;
+    if (ae instanceof HTMLElement && ae !== dom) {
+      ae.blur();
+    }
+    try {
+      dom.focus({ preventScroll: true });
+    } catch {
+      // Ignore focus errors if element is not yet focusable.
+    }
+
+    const reqFn = dom.requestPointerLock as (() => Promise<void> | void) | undefined;
+    if (!reqFn) {
+      return Promise.resolve(false);
+    }
+
+    this.lockAttemptInFlight = true;
+    try {
+      const ret = reqFn.call(dom);
+      if (ret && typeof (ret as Promise<void>).then === "function") {
+        return (ret as Promise<void>).then(
+          () => {
+            this.lockAttemptInFlight = false;
+            const locked = document.pointerLockElement === dom;
+            if (locked) {
+              if (!this.operationActive) {
+                document.exitPointerLock?.();
+              } else {
+                this.cancelPendingPointerLock();
+              }
+            } else {
+              this.scheduleCooldownRetry(deferOnFailure);
+            }
+            return locked;
+          },
+          () => {
+            this.lockAttemptInFlight = false;
+            this.scheduleCooldownRetry(deferOnFailure);
+            return false;
+          }
+        );
+      }
+
+      return new Promise<boolean>((resolve) => {
+        window.setTimeout(() => {
+          this.lockAttemptInFlight = false;
+          const locked = document.pointerLockElement === dom;
+          if (locked) {
+            this.cancelPendingPointerLock();
+          } else {
+            this.scheduleCooldownRetry(deferOnFailure);
+          }
+          resolve(locked);
+        }, 0);
+      });
+    } catch {
+      this.lockAttemptInFlight = false;
+      this.scheduleCooldownRetry(deferOnFailure);
+      return Promise.resolve(false);
+    }
   }
 
   public exitPointerLock(): void {
+    this.cancelPendingPointerLock();
     if (document.pointerLockElement === this.renderer.domElement) {
       document.exitPointerLock();
     }
@@ -907,43 +1098,97 @@ export class World {
         }
         return;
       }
-      if (e.code === "Escape") {
-        this.exitPointerLock();
-        return;
-      }
-      if (this.isTypingInInput()) return;
+      if (e.code === "Escape" || this.isTypingInInput()) return;
       this.keys.add(e.code);
+      if (
+        this.inputEnabled &&
+        this.operationActive &&
+        this.pendingAutoLock &&
+        !this.isPointerLocked &&
+        !this.lockAttemptInFlight &&
+        e.code !== "Tab" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        void this.requestPointerLock({ deferOnFailure: true });
+      }
     });
     window.addEventListener("keyup", (e) => {
       this.keys.delete(e.code);
+      if (e.code === "Escape" && this.waitingForEscapeLock) {
+        this.waitingForEscapeLock = false;
+        if (this.escapeLockTimer !== null) {
+          window.clearTimeout(this.escapeLockTimer);
+        }
+        // Wait 1 frame after Escape keyup so Chromium never treats the same Escape press as a lock-exit gesture.
+        this.escapeLockTimer = window.setTimeout(() => {
+          this.escapeLockTimer = null;
+          if (this.inputEnabled && this.operationActive && !this.isPointerLocked) {
+            void this.requestPointerLock({ deferOnFailure: true });
+          }
+        }, 20);
+      }
     });
     window.addEventListener("blur", () => {
       this.keys.clear();
       this.isRightDragging = false;
+      this.exitOperationMode();
     });
 
     const dom = this.renderer.domElement;
+    dom.tabIndex = -1;
     dom.addEventListener("contextmenu", (e) => e.preventDefault());
 
-    // Game-style mouse look: clicking the 3D viewport locks the cursor; ESC releases it.
+    // Game-style mouse look: clicking the 3D viewport immediately enters operation mode (0ms) and locks cursor; ESC releases it.
     dom.addEventListener("mousedown", (e) => {
       if (!this.inputEnabled) return;
       void this.voiceManager?.resumeAudioContext();
       if (e.button === 0 && document.pointerLockElement !== dom) {
-        dom.requestPointerLock?.();
+        this.onCanvasInteract?.();
+        void this.enterOperationMode({ x: e.clientX, y: e.clientY });
       } else if (e.button === 2) {
         this.isRightDragging = true;
         this.lastMouseX = e.clientX;
         this.lastMouseY = e.clientY;
+        this.hasLastMouse = true;
+      }
+    });
+
+    dom.addEventListener("click", (e) => {
+      if (!this.inputEnabled || e.button !== 0 || document.pointerLockElement === dom) return;
+      this.onCanvasInteract?.();
+      if (!this.lockAttemptInFlight) {
+        void this.enterOperationMode({ x: e.clientX, y: e.clientY });
       }
     });
 
     document.addEventListener("pointerlockchange", () => {
+      const wasLocked = this.isPointerLocked;
+      const wasOperating = this.operationActive || wasLocked;
       this.isPointerLocked = document.pointerLockElement === dom;
-      if (!this.isPointerLocked) {
+      this.lockAttemptInFlight = false;
+      if (this.isPointerLocked) {
+        this.lastPointerLockEnterAt = performance.now();
+        this.cancelPendingPointerLock();
+        this.operationActive = true;
+        if (!wasOperating) {
+          this.onPointerLockChange?.(true);
+        }
+      } else {
         this.keys.clear();
+        if (wasLocked) {
+          this.lastPointerLockExitAt = performance.now();
+          this.operationActive = false;
+          this.hasLastMouse = false;
+          this.cancelPendingPointerLock();
+          this.onPointerLockChange?.(false);
+        }
       }
-      this.onPointerLockChange?.(this.isPointerLocked);
+    });
+
+    document.addEventListener("pointerlockerror", () => {
+      this.lockAttemptInFlight = false;
     });
 
     window.addEventListener("mouseup", () => {
@@ -951,14 +1196,29 @@ export class World {
     });
 
     window.addEventListener("mousemove", (e) => {
+      this.trackedMouseX = e.clientX;
+      this.trackedMouseY = e.clientY;
+      this.hasTrackedMouse = true;
+
       if (!this.inputEnabled) return;
       let dx = 0;
       let dy = 0;
       if (this.isPointerLocked) {
         dx = e.movementX;
         dy = e.movementY;
-        // Filter occasional Chromium/WebView2 pointer-lock jump spikes
-        if (Math.abs(dx) > 300 || Math.abs(dy) > 300) return;
+        // Filter occasional Chromium/WebView2 pointer-lock jump spikes (tighter right on lock upgrade)
+        const maxDelta = performance.now() - this.lastPointerLockEnterAt < 80 ? 150 : 300;
+        if (Math.abs(dx) > maxDelta || Math.abs(dy) > maxDelta) return;
+      } else if (this.operationActive) {
+        // Instant 0ms camera look while Chromium's post-Escape pointer-lock cooldown completes in background
+        if (this.hasLastMouse) {
+          dx = e.clientX - this.lastMouseX;
+          dy = e.clientY - this.lastMouseY;
+        }
+        this.lastMouseX = e.clientX;
+        this.lastMouseY = e.clientY;
+        this.hasLastMouse = true;
+        if (Math.abs(dx) > 250 || Math.abs(dy) > 250) return;
       } else if (this.isRightDragging) {
         dx = e.clientX - this.lastMouseX;
         dy = e.clientY - this.lastMouseY;

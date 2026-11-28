@@ -152,6 +152,14 @@ func (c *EmbeddedServerConfig) Normalize() {
 	}
 }
 
+// NormalizeCameraMode normalizes persisted camera perspective preferences ("first" or "third").
+func NormalizeCameraMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "first") {
+		return "first"
+	}
+	return "third"
+}
+
 // ClientProfileStore holds multiple saved player profiles, tracks the last selected active UUID,
 // manages the registered VRM model library and saved servers, and persists optional embedded server configuration.
 type ClientProfileStore struct {
@@ -160,6 +168,7 @@ type ClientProfileStore struct {
 	Models         []SavedModel          `json:"models,omitempty"`
 	Servers        []SavedServer         `json:"servers,omitempty"`
 	EmbeddedServer *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
+	CameraMode     string                `json:"cameraMode,omitempty"`
 }
 
 func DefaultClientProfile() ClientProfile {
@@ -288,6 +297,7 @@ func (s *ClientProfileStore) Normalize() {
 		cleanedServers = append(cleanedServers, srv)
 	}
 	s.Servers = cleanedServers
+	s.CameraMode = NormalizeCameraMode(s.CameraMode)
 }
 
 func (s *ClientProfileStore) FindServerIndex(id string) int {
