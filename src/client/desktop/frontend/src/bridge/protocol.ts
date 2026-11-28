@@ -128,6 +128,38 @@ export interface BotASRStatus {
   totalCount: number;
 }
 
+export interface BotVoiceTranscript {
+  utteranceId: string;
+  playerId: number;
+  name: string;
+  text: string;
+  durationMs: number;
+  roomId: number;
+  seatIndex?: number;
+  isSelf: boolean;
+  startedAt: number;
+  endedAt: number;
+}
+
+export interface BotVoicePartial {
+  playerId: number;
+  name: string;
+  text: string;
+  segment: number;
+  roomId: number;
+  seatIndex?: number;
+  isSelf: boolean;
+  timestamp: number;
+}
+
+export interface BotAsrRmsEvent {
+  playerId: number;
+  name: string;
+  rms: number;
+  threshold: number;
+  voiced: boolean;
+}
+
 export interface BotAutoConnectConfig {
   serverAddr: string;
   password?: string;

@@ -1,8 +1,11 @@
 import "./style.css";
 import { BridgeClient } from "./bridge/BridgeClient";
 import {
+  BotAsrRmsEvent,
   BotConfig,
   BotRuntimeStatus,
+  BotVoicePartial,
+  BotVoiceTranscript,
   ClientProfile,
   ClientProfileStore,
   DiscoveryServer,
@@ -205,6 +208,16 @@ const botHudDot = document.getElementById("bot-hud-dot")!;
 const botHudText = document.getElementById("bot-hud-text")!;
 const btnBotTakeover = document.getElementById("btn-bot-takeover") as HTMLButtonElement;
 const btnBotDisconnect = document.getElementById("btn-bot-disconnect") as HTMLButtonElement;
+const botAsrPanel = document.getElementById("bot-asr-panel")!;
+const botAsrDot = document.getElementById("bot-asr-dot")!;
+const botAsrBadge = document.getElementById("bot-asr-badge")!;
+const btnBotAsrClear = document.getElementById("btn-bot-asr-clear") as HTMLButtonElement;
+const btnBotAsrCollapse = document.getElementById("btn-bot-asr-collapse") as HTMLButtonElement;
+const botAsrLogList = document.getElementById("bot-asr-log-list")!;
+const botAsrEmpty = document.getElementById("bot-asr-empty")!;
+const botAsrLiveList = document.getElementById("bot-asr-live-list")!;
+const botAsrRmsLabel = document.getElementById("bot-asr-rms-label")!;
+const botAsrRmsBar = document.getElementById("bot-asr-rms-bar")!;
 
 const btnImportVrm = document.getElementById("btn-import-vrm") as HTMLButtonElement;
 const btnHudModels = document.getElementById("btn-hud-models") as HTMLButtonElement;
@@ -1290,9 +1303,9 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     botAsrEnabled.checked = Boolean(st.config.asrEnabled);
     botAsrBinPath.value = st.config.asrBinPath ?? "assets/asr/sherpa-onnx-online-websocket-server.exe";
     botAsrModelDir.value = st.config.asrModelDir ?? "assets/asr/streaming-zipformer-zh-en";
-    botAsrVadThreshold.value = String(st.config.asrVadThreshold ?? 0.035);
-    botAsrMinSpeechMs.value = String(st.config.asrMinSpeechMs ?? 300);
-    botAsrVadMs.value = String(st.config.asrVadSilenceMs ?? 700);
+    botAsrVadThreshold.value = String(st.config.asrVadThreshold ?? 0.020);
+    botAsrMinSpeechMs.value = String(st.config.asrMinSpeechMs ?? 200);
+    botAsrVadMs.value = String(st.config.asrVadSilenceMs ?? 1000);
     botAsrThreads.value = String(st.config.asrNumThreads ?? 2);
     botAsrWsUrl.value = st.config.asrWsUrl ?? "";
   }
@@ -1321,6 +1334,7 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     botHudBar.classList.add("hidden");
   }
   btnBotDisconnect.classList.toggle("hidden", !active);
+  syncBotAsrPanelStatus(st);
 
   world.setBotModeOptions({
     backgroundTick: active,
@@ -1347,9 +1361,9 @@ function readBotConfigFromInputs(): Partial<BotConfig> {
     asrEnabled: botAsrEnabled.checked,
     asrBinPath: botAsrBinPath.value.trim() || "assets/asr/sherpa-onnx-online-websocket-server.exe",
     asrModelDir: botAsrModelDir.value.trim() || "assets/asr/streaming-zipformer-zh-en",
-    asrVadThreshold: Number.isFinite(vadThreshold) ? vadThreshold : 0.035,
-    asrMinSpeechMs: Number.isFinite(minSpeechMs) ? minSpeechMs : 300,
-    asrVadSilenceMs: Number.isFinite(vadMs) ? vadMs : 700,
+    asrVadThreshold: Number.isFinite(vadThreshold) ? vadThreshold : 0.020,
+    asrMinSpeechMs: Number.isFinite(minSpeechMs) ? minSpeechMs : 200,
+    asrVadSilenceMs: Number.isFinite(vadMs) ? vadMs : 1000,
     asrNumThreads: Number.isFinite(threads) ? threads : 2,
     asrWsUrl: botAsrWsUrl.value.trim(),
   };
@@ -1428,6 +1442,7 @@ function setHudMenuOpen(open: boolean): void {
   chatForm.classList.toggle("hud-open", open || chatInputOpen);
   botHudBar.classList.toggle("menu-offset", open);
   btnBotDisconnect.classList.toggle("menu-hidden", open);
+  botAsrPanel.classList.toggle("menu-hidden", open);
 
   if (!open) {
     exprDebugPanel.classList.remove("hud-open");
@@ -1703,6 +1718,194 @@ function formatTime(ts?: number): string {
   return d.toTimeString().slice(0, 8);
 }
 
+const MAX_ASR_LOG_LINES = 80;
+const asrLivePartials = new Map<number, { name: string; text: string; updatedAt: number; timer: number }>();
+let asrLocalCount = 0;
+let asrRmsResetTimer: number | null = null;
+
+function resetAsrRmsMeter(): void {
+  if (asrRmsResetTimer !== null) {
+    window.clearTimeout(asrRmsResetTimer);
+    asrRmsResetTimer = null;
+  }
+  const thresh = botStatus?.config?.asrVadThreshold ?? 0.020;
+  botAsrRmsLabel.textContent = `待机 · 阈值 ${thresh.toFixed(3)}`;
+  botAsrRmsLabel.classList.remove("voiced");
+  botAsrRmsBar.style.width = "0%";
+  botAsrRmsBar.classList.remove("voiced");
+}
+
+function updateAsrRmsMeter(ev: BotAsrRmsEvent): void {
+  const thresh = ev.threshold > 0 ? ev.threshold : (botStatus?.config?.asrVadThreshold ?? 0.020);
+  const who = ev.name || `Player #${ev.playerId}`;
+  botAsrRmsLabel.textContent = `${who} RMS ${ev.rms.toFixed(3)} / ${thresh.toFixed(3)}`;
+  botAsrRmsLabel.classList.toggle("voiced", ev.voiced);
+  const pct = Math.min(100, Math.round(ev.rms * 550));
+  botAsrRmsBar.style.width = `${pct}%`;
+  botAsrRmsBar.classList.toggle("voiced", ev.voiced);
+
+  if (asrRmsResetTimer !== null) {
+    window.clearTimeout(asrRmsResetTimer);
+  }
+  asrRmsResetTimer = window.setTimeout(() => {
+    asrRmsResetTimer = null;
+    resetAsrRmsMeter();
+  }, 1500);
+}
+
+function syncBotAsrPanelStatus(st: BotRuntimeStatus | null): void {
+  const active = Boolean(st?.active);
+  botAsrPanel.classList.toggle("hidden", !active);
+  if (!active) return;
+
+  const asr = st?.asr;
+  botAsrBadge.classList.remove("error");
+  botAsrBadge.removeAttribute("title");
+  if (asrRmsResetTimer === null) {
+    resetAsrRmsMeter();
+  }
+
+  if (!asr?.enabled) {
+    asrLocalCount = 0;
+    botAsrDot.className = "status-dot offline";
+    botAsrBadge.textContent = "未启用";
+    botAsrEmpty.textContent = "请在主页「Bot 与 MCP 设置」开启本地流式 ASR";
+    return;
+  }
+  asrLocalCount = Math.max(asrLocalCount, asr.totalCount ?? 0);
+  if (asr.lastError) {
+    botAsrDot.className = "status-dot offline";
+    botAsrBadge.classList.add("error");
+    botAsrBadge.textContent = "异常";
+    botAsrBadge.title = asr.lastError;
+    botAsrEmpty.textContent = `ASR 异常: ${asr.lastError}`;
+    return;
+  }
+  if (asr.running) {
+    botAsrDot.className = "status-dot online";
+    botAsrBadge.textContent = `流式 · ${asrLocalCount} 条`;
+    botAsrEmpty.textContent = "等待玩家语音转写...";
+    return;
+  }
+  botAsrDot.className = "status-dot pending";
+  botAsrBadge.textContent = "待机";
+  botAsrEmpty.textContent = "ASR 正在准备中...";
+}
+
+function renderAsrLivePartials(): void {
+  botAsrLiveList.innerHTML = "";
+  if (asrLivePartials.size === 0) {
+    botAsrLiveList.classList.add("hidden");
+    return;
+  }
+  const entries = Array.from(asrLivePartials.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  for (const [, entry] of entries) {
+    const line = document.createElement("div");
+    line.className = "asr-live-line";
+    const tag = document.createElement("span");
+    tag.className = "asr-live-tag";
+    tag.textContent = "识别中";
+    const strong = document.createElement("strong");
+    strong.textContent = `${entry.name}: `;
+    line.appendChild(tag);
+    line.appendChild(strong);
+    line.appendChild(document.createTextNode(entry.text));
+    botAsrLiveList.appendChild(line);
+  }
+  botAsrLiveList.classList.remove("hidden");
+}
+
+function clearAsrLivePartials(): void {
+  for (const entry of asrLivePartials.values()) {
+    window.clearTimeout(entry.timer);
+  }
+  asrLivePartials.clear();
+  renderAsrLivePartials();
+}
+
+function upsertAsrPartial(p: BotVoicePartial): void {
+  const text = (p.text || "").trim();
+  if (!text) return;
+  const prev = asrLivePartials.get(p.playerId);
+  if (prev) {
+    window.clearTimeout(prev.timer);
+  }
+  const timer = window.setTimeout(() => {
+    asrLivePartials.delete(p.playerId);
+    renderAsrLivePartials();
+  }, 5000);
+  asrLivePartials.set(p.playerId, {
+    name: p.name || `Player #${p.playerId}`,
+    text,
+    updatedAt: p.timestamp || Date.now(),
+    timer,
+  });
+  renderAsrLivePartials();
+}
+
+function appendAsrTranscript(tr: BotVoiceTranscript): void {
+  const prev = asrLivePartials.get(tr.playerId);
+  if (prev) {
+    window.clearTimeout(prev.timer);
+    asrLivePartials.delete(tr.playerId);
+    renderAsrLivePartials();
+  }
+  const text = (tr.text || "").trim();
+  if (!text) return;
+
+  const nearBottom =
+    botAsrLogList.scrollHeight - botAsrLogList.clientHeight - botAsrLogList.scrollTop < 24;
+
+  botAsrEmpty.classList.add("hidden");
+  const row = document.createElement("div");
+  row.className = "asr-log-line";
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "chat-time";
+  timeSpan.textContent = formatTime(tr.endedAt || tr.startedAt);
+  const strong = document.createElement("strong");
+  strong.textContent = `${tr.name || `Player #${tr.playerId}`}: `;
+  row.appendChild(timeSpan);
+  row.appendChild(strong);
+  row.appendChild(document.createTextNode(text));
+
+  if (tr.durationMs > 0) {
+    const dur = document.createElement("span");
+    dur.className = "asr-log-dur";
+    dur.textContent = `(${(tr.durationMs / 1000).toFixed(1)}s)`;
+    row.appendChild(dur);
+  }
+  botAsrLogList.appendChild(row);
+
+  while (botAsrLogList.children.length > MAX_ASR_LOG_LINES + 1) {
+    const first = botAsrLogList.firstElementChild;
+    if (!first || first === botAsrEmpty) {
+      const next = botAsrEmpty.nextElementSibling;
+      if (next) next.remove();
+      else break;
+    } else {
+      first.remove();
+    }
+  }
+
+  asrLocalCount += 1;
+  if (botStatus?.asr?.running && !botStatus.asr.lastError) {
+    botAsrBadge.textContent = `流式 · ${asrLocalCount} 条`;
+  }
+  if (nearBottom) {
+    botAsrLogList.scrollTop = botAsrLogList.scrollHeight;
+  }
+}
+
+function clearAsrLog(): void {
+  clearAsrLivePartials();
+  for (const child of Array.from(botAsrLogList.children)) {
+    if (child !== botAsrEmpty) {
+      child.remove();
+    }
+  }
+  botAsrEmpty.classList.remove("hidden");
+}
+
 function appendSystemMessage(text: string): void {
   const div = document.createElement("div");
   div.className = "chat-line sys";
@@ -1882,6 +2085,8 @@ function showHome(errText?: string): void {
   myIsAdmin = false;
   document.body.classList.remove("operation-mode");
   setHudMenuOpen(false);
+  clearAsrLivePartials();
+  resetAsrRmsMeter();
   tabListOpen = false;
   playerListOverlay.classList.remove("hud-open");
   resetVoiceHud();
@@ -2067,6 +2272,15 @@ const bridge = new BridgeClient({
   },
   onBotExternalVmc(oscBytes) {
     world.applyLocalExternalVmc(oscBytes);
+  },
+  onBotAsrTranscript(tr) {
+    appendAsrTranscript(tr);
+  },
+  onBotAsrPartial(p) {
+    upsertAsrPartial(p);
+  },
+  onBotAsrRms(ev) {
+    updateAsrRmsMeter(ev);
   },
 });
 
@@ -3112,4 +3326,13 @@ btnBotTakeover.addEventListener("click", async () => {
     }
     appendSystemMessage(nextTakeover ? "已进入人工接管（可自由走动或按鼠标操作）" : "已恢复 AI Bot 托管控制");
   }
+});
+
+btnBotAsrClear.addEventListener("click", () => {
+  clearAsrLog();
+});
+
+btnBotAsrCollapse.addEventListener("click", () => {
+  const collapsed = botAsrPanel.classList.toggle("collapsed");
+  btnBotAsrCollapse.textContent = collapsed ? "展开" : "收起";
 });

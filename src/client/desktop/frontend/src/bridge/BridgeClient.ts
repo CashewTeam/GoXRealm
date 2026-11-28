@@ -1,7 +1,10 @@
 import {
   AvatarUpdatedData,
+  BotAsrRmsEvent,
   BotConfig,
   BotRuntimeStatus,
+  BotVoicePartial,
+  BotVoiceTranscript,
   ChatBroadcastData,
   ClientProfileStore,
   decodeBinaryFrame,
@@ -49,6 +52,9 @@ export interface BridgeHandlers {
   onBotMoveInput?: (input: Record<string, unknown>) => void;
   onBotVoiceRms?: (rms: number, speaking: boolean) => void;
   onBotExternalVmc?: (oscBytes: Uint8Array) => void;
+  onBotAsrTranscript?: (tr: BotVoiceTranscript) => void;
+  onBotAsrPartial?: (p: BotVoicePartial) => void;
+  onBotAsrRms?: (ev: BotAsrRmsEvent) => void;
 }
 
 export type BridgeRpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -799,6 +805,15 @@ export class BridgeClient {
             this.handlers.onBotVoiceRms?.(rms, speaking);
             break;
           }
+          case "bot_asr_transcript":
+            this.handlers.onBotAsrTranscript?.(env.data as BotVoiceTranscript);
+            break;
+          case "bot_asr_partial":
+            this.handlers.onBotAsrPartial?.(env.data as BotVoicePartial);
+            break;
+          case "bot_asr_rms":
+            this.handlers.onBotAsrRms?.(env.data as BotAsrRmsEvent);
+            break;
         }
       } catch {
         // Ignore malformed text frames.

@@ -282,6 +282,33 @@
           <div id="hud-camera-mode" class="cam-mode">视角：第三人称 (按 F5 切换)</div>
         </div>
       </div>
+
+      <!-- Bot Mode Bottom-Right Live ASR Log Panel -->
+      <div id="bot-asr-panel" class="bot-asr-panel hidden">
+        <div class="bot-asr-header">
+          <div class="bot-asr-title-wrap">
+            <span id="bot-asr-dot" class="status-dot offline"></span>
+            <strong>ASR 实时日志</strong>
+            <span id="bot-asr-badge" class="bot-asr-badge">未启用</span>
+          </div>
+          <div class="bot-asr-actions">
+            <button id="btn-bot-asr-clear" type="button" class="btn-mini">清空</button>
+            <button id="btn-bot-asr-collapse" type="button" class="btn-mini">收起</button>
+          </div>
+        </div>
+        <div class="bot-asr-body">
+          <div class="bot-asr-meter-row">
+            <span id="bot-asr-rms-label" class="bot-asr-rms-label">待机 · 阈值 0.020</span>
+            <div class="bot-asr-rms-track">
+              <div id="bot-asr-rms-bar" class="bot-asr-rms-bar"></div>
+            </div>
+          </div>
+          <div id="bot-asr-log-list" class="bot-asr-log-list">
+            <div id="bot-asr-empty" class="asr-log-empty">等待语音转写...</div>
+          </div>
+          <div id="bot-asr-live-list" class="bot-asr-live-list hidden"></div>
+        </div>
+      </div>
     </div>
 
     <!-- Modal 1: Independent Role / Profile Configuration Page -->
@@ -664,15 +691,15 @@
           <div class="field-row">
             <label class="field flex-1">
               <span class="field-label">VAD 音量阈值 (RMS)</span>
-              <input id="bot-asr-vad-threshold" type="number" class="mac-input" min="0.005" max="0.5" step="0.005" value="0.035" />
+              <input id="bot-asr-vad-threshold" type="number" class="mac-input" min="0.005" max="0.5" step="0.005" value="0.020" />
             </label>
             <label class="field flex-1">
               <span class="field-label">最短有效语音 (ms)</span>
-              <input id="bot-asr-min-speech-ms" type="number" class="mac-input" min="100" max="2000" step="50" value="300" />
+              <input id="bot-asr-min-speech-ms" type="number" class="mac-input" min="100" max="2000" step="50" value="200" />
             </label>
             <label class="field flex-1">
               <span class="field-label">VAD 断句静音 (ms)</span>
-              <input id="bot-asr-vad-ms" type="number" class="mac-input" min="250" max="3000" step="50" value="700" />
+              <input id="bot-asr-vad-ms" type="number" class="mac-input" min="250" max="3000" step="50" value="1000" />
             </label>
             <label class="field flex-1">
               <span class="field-label">识别线程</span>

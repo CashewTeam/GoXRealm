@@ -32,6 +32,7 @@ const (
 	asrSyntheticTick       = 100 * time.Millisecond
 	asrPartialThrottle     = 150 * time.Millisecond
 	asrMinSyntheticSilence = 2600 // ms floor to satisfy sherpa-onnx endpoint rules
+	asrVoicedHangoverCount = 10   // 200ms inter-syllable hangover for RMS gate
 )
 
 type botASRStatus struct {
@@ -136,14 +137,20 @@ func encodePCM16ToFloat32LE(pcm16LE []byte) []byte {
 	return out
 }
 
-// isMeaningfulTranscript rejects empty strings and pure punctuation/whitespace hallucinations.
-func isMeaningfulTranscript(text string) bool {
+// meaningfulRuneCount counts Unicode letters and numbers in text.
+func meaningfulRuneCount(text string) int {
+	n := 0
 	for _, r := range strings.TrimSpace(text) {
 		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
+}
+
+// isMeaningfulTranscript rejects empty strings and pure punctuation/whitespace hallucinations.
+func isMeaningfulTranscript(text string) bool {
+	return meaningfulRuneCount(text) > 0
 }
 
 type onlineASRPlayerSession struct {
@@ -162,6 +169,7 @@ type onlineASRPlayerSession struct {
 	connected          bool
 	closing            bool
 	preRoll            [][]byte
+	voicedHangover     int
 	segActive          bool
 	segVoicedMs        int
 	segTotalMs         int
@@ -182,17 +190,18 @@ type botASRManager struct {
 
 	lifeMu sync.Mutex
 
-	statusMu     sync.RWMutex
-	enabled      bool
-	running      bool
-	managed      bool
-	endpoint     string
-	modelFile    string
-	lastError    string
-	vadThreshold float64
-	minSpeechMs  int
-	vadSilenceMs int
-	totalCnt     atomic.Uint64
+	statusMu       sync.RWMutex
+	onStatusChange func()
+	enabled        bool
+	running        bool
+	managed        bool
+	endpoint       string
+	modelFile      string
+	lastError      string
+	vadThreshold   float64
+	minSpeechMs    int
+	vadSilenceMs   int
+	totalCnt       atomic.Uint64
 
 	stopCh chan struct{}
 	cmd    *exec.Cmd
@@ -207,11 +216,23 @@ func newBotASRManager(onTranscript func(botVoiceTranscript), onPartial func(botV
 	return &botASRManager{
 		onTranscript: onTranscript,
 		onPartial:    onPartial,
-		vadThreshold: 0.035,
-		minSpeechMs:  300,
-		vadSilenceMs: 700,
+		vadThreshold: 0.020,
+		minSpeechMs:  200,
+		vadSilenceMs: 1000,
 		sessions:     make(map[uint32]*onlineASRPlayerSession),
 	}
+}
+
+func (m *botASRManager) Threshold() float64 {
+	m.statusMu.RLock()
+	defer m.statusMu.RUnlock()
+	return m.vadThreshold
+}
+
+func (m *botASRManager) SetOnStatusChange(fn func()) {
+	m.statusMu.Lock()
+	m.onStatusChange = fn
+	m.statusMu.Unlock()
 }
 
 func (m *botASRManager) setErrorState(enabled bool, msg string) {
@@ -226,8 +247,15 @@ func (m *botASRManager) setErrorState(enabled bool, msg string) {
 
 func (m *botASRManager) setRuntimeError(msg string) {
 	m.statusMu.Lock()
-	m.lastError = msg
+	changed := m.lastError != msg
+	if changed {
+		m.lastError = msg
+	}
+	cb := m.onStatusChange
 	m.statusMu.Unlock()
+	if changed && cb != nil {
+		cb()
+	}
 }
 
 func (m *botASRManager) Status() botASRStatus {
@@ -455,6 +483,8 @@ func (m *botASRManager) startLocked(cfg clientcore.BotConfig) error {
 		default:
 		}
 		m.statusMu.Lock()
+		changed := false
+		var cb func()
 		if m.running && m.managed && m.endpoint == endpoint {
 			m.running = false
 			if waitErr != nil {
@@ -462,8 +492,13 @@ func (m *botASRManager) startLocked(cfg clientcore.BotConfig) error {
 			} else {
 				m.lastError = "sherpa-onnx 流式 Sidecar 已退出"
 			}
+			changed = true
+			cb = m.onStatusChange
 		}
 		m.statusMu.Unlock()
+		if changed && cb != nil {
+			cb()
+		}
 	}()
 	return nil
 }
@@ -518,7 +553,7 @@ func (m *botASRManager) IngestVoiceFrame(playerID uint32, name string, roomID ui
 	}
 
 	now := time.Now()
-	voiced := rms >= vadThreshold
+	frameAboveThreshold := rms >= vadThreshold
 
 	m.sessionsMu.Lock()
 	if m.closing || m.stopCh == nil {
@@ -558,7 +593,8 @@ func (m *botASRManager) IngestVoiceFrame(playerID uint32, name string, roomID ui
 		if len(sess.preRoll) > asrPreRollMaxFrames {
 			sess.preRoll = append([][]byte(nil), sess.preRoll[len(sess.preRoll)-asrPreRollMaxFrames:]...)
 		}
-		if voiced {
+		if frameAboveThreshold {
+			sess.voicedHangover = asrVoicedHangoverCount
 			sess.connecting = true
 			sess.segActive = true
 			sess.segVoicedMs = frameMs
@@ -577,10 +613,21 @@ func (m *botASRManager) IngestVoiceFrame(playerID uint32, name string, roomID ui
 			sess.doneCh = doneCh
 			shouldDial = true
 			m.wg.Add(1)
+		} else {
+			sess.voicedHangover = 0
 		}
 	} else {
 		sess.lastFrameAt = now
 		sess.syntheticSilenceMs = 0
+		voiced := frameAboveThreshold
+		if frameAboveThreshold {
+			sess.voicedHangover = asrVoicedHangoverCount
+		} else if sess.voicedHangover > 0 {
+			sess.voicedHangover--
+			if rms >= vadThreshold*0.45 {
+				voiced = true
+			}
+		}
 		if voiced {
 			if !sess.segActive {
 				sess.segActive = true
@@ -700,8 +747,22 @@ func (s *onlineASRPlayerSession) runConnection(preRoll [][]byte, sendCh chan []b
 		}
 	}
 
+	readCtx, readCancel := context.WithCancel(context.Background())
+	defer readCancel()
 	readerDone := make(chan struct{})
-	go s.readLoop(conn, readerDone)
+	go s.readLoop(readCtx, conn, readerDone)
+
+	finishAndWaitReader := func() {
+		_ = s.sendDone(conn)
+		select {
+		case <-readerDone:
+			return
+		case <-time.After(1 * time.Second):
+			readCancel()
+			_ = conn.Close(websocket.StatusNormalClosure, "Done")
+			<-readerDone
+		}
+	}
 
 	// 100ms of 16kHz float32 zero-silence injected when client-side VAD stops sending MsgVoice packets.
 	silenceChunk := make([]byte, (botVoiceSampleRate/10)*4)
@@ -711,12 +772,10 @@ func (s *onlineASRPlayerSession) runConnection(preRoll [][]byte, sendCh chan []b
 	for {
 		select {
 		case <-s.stopCh:
-			_ = s.sendDone(conn)
-			<-readerDone
+			finishAndWaitReader()
 			return
 		case <-doneCh:
-			_ = s.sendDone(conn)
-			<-readerDone
+			finishAndWaitReader()
 			return
 		case <-readerDone:
 			return
@@ -765,8 +824,7 @@ func (s *onlineASRPlayerSession) runConnection(preRoll [][]byte, sendCh chan []b
 				}
 			}
 			if needIdleEnd {
-				_ = s.sendDone(conn)
-				<-readerDone
+				finishAndWaitReader()
 				return
 			}
 		}
@@ -779,20 +837,25 @@ func (s *onlineASRPlayerSession) sendDone(conn *websocket.Conn) error {
 	return conn.Write(wctx, websocket.MessageText, []byte("Done"))
 }
 
-func (s *onlineASRPlayerSession) readLoop(conn *websocket.Conn, readerDone chan struct{}) {
+func (s *onlineASRPlayerSession) readLoop(ctx context.Context, conn *websocket.Conn, readerDone chan struct{}) {
 	defer close(readerDone)
 	for {
-		mt, data, err := conn.Read(context.Background())
+		mt, data, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
 		if mt != websocket.MessageText {
 			continue
 		}
+		rawText := strings.TrimSpace(string(data))
+		if rawText == "Done!" {
+			return
+		}
 		var payload struct {
 			Text    string `json:"text"`
 			Segment int    `json:"segment"`
 			IsFinal bool   `json:"is_final"`
+			IsEOF   bool   `json:"is_eof"`
 		}
 		if json.Unmarshal(data, &payload) != nil {
 			continue
@@ -804,7 +867,13 @@ func (s *onlineASRPlayerSession) readLoop(conn *websocket.Conn, readerDone chan 
 			}
 			now := time.Now()
 			s.mu.Lock()
-			shouldEmit := s.segActive && text != s.lastPartialText && now.Sub(s.lastPartialAt) >= asrPartialThrottle
+			if !s.segActive {
+				s.segActive = true
+				if s.segStartedAt <= 0 {
+					s.segStartedAt = now.UnixMilli()
+				}
+			}
+			shouldEmit := text != s.lastPartialText && now.Sub(s.lastPartialAt) >= asrPartialThrottle
 			name := s.name
 			roomID := s.roomID
 			seatIdx := s.seatIndex
@@ -829,6 +898,9 @@ func (s *onlineASRPlayerSession) readLoop(conn *websocket.Conn, readerDone chan 
 					Timestamp: now.UnixMilli(),
 				})
 			}
+			if payload.IsEOF {
+				return
+			}
 			continue
 		}
 
@@ -851,33 +923,37 @@ func (s *onlineASRPlayerSession) readLoop(conn *websocket.Conn, readerDone chan 
 		s.mu.Unlock()
 
 		s.mgr.setRuntimeError("")
-		if voicedMs < minSpeechMs || !isMeaningfulTranscript(text) {
-			continue
+		runes := meaningfulRuneCount(text)
+		accepted := runes > 0 && (voicedMs >= minSpeechMs || (voicedMs >= 80 && runes >= 2))
+		if accepted {
+			if name == "" {
+				name = fmt.Sprintf("Player #%d", s.playerID)
+			}
+			if startedAt <= 0 {
+				startedAt = nowMs - int64(totalMs)
+			}
+			durMs := totalMs
+			if durMs < voicedMs {
+				durMs = voicedMs
+			}
+			s.mgr.totalCnt.Add(1)
+			if s.mgr.onTranscript != nil {
+				s.mgr.onTranscript(botVoiceTranscript{
+					UtteranceID: fmt.Sprintf("stream-%d-%d-%d", s.playerID, payload.Segment, nowMs),
+					PlayerID:    s.playerID,
+					Name:        name,
+					Text:        text,
+					DurationMs:  durMs,
+					RoomID:      roomID,
+					SeatIndex:   seatIdx,
+					IsSelf:      false,
+					StartedAt:   startedAt,
+					EndedAt:     nowMs,
+				})
+			}
 		}
-		if name == "" {
-			name = fmt.Sprintf("Player #%d", s.playerID)
-		}
-		if startedAt <= 0 {
-			startedAt = nowMs - int64(totalMs)
-		}
-		durMs := totalMs
-		if durMs < voicedMs {
-			durMs = voicedMs
-		}
-		s.mgr.totalCnt.Add(1)
-		if s.mgr.onTranscript != nil {
-			s.mgr.onTranscript(botVoiceTranscript{
-				UtteranceID: fmt.Sprintf("stream-%d-%d-%d", s.playerID, payload.Segment, nowMs),
-				PlayerID:    s.playerID,
-				Name:        name,
-				Text:        text,
-				DurationMs:  durMs,
-				RoomID:      roomID,
-				SeatIndex:   seatIdx,
-				IsSelf:      false,
-				StartedAt:   startedAt,
-				EndedAt:     nowMs,
-			})
+		if payload.IsEOF {
+			return
 		}
 	}
 }

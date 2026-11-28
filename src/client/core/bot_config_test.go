@@ -22,8 +22,8 @@ func TestBotConfigDefaultsAndNormalize(t *testing.T) {
 	if !def.MuteOutputAudio || !def.LowPowerRender {
 		t.Fatalf("expected MuteOutputAudio & LowPowerRender true by default, got %+v", def)
 	}
-	if def.AsrEnabled || def.AsrNumThreads != 2 || def.AsrVadSilenceMs != 700 ||
-		def.AsrVadThreshold != 0.035 || def.AsrMinSpeechMs != 300 ||
+	if def.AsrEnabled || def.AsrNumThreads != 2 || def.AsrVadSilenceMs != 1000 ||
+		def.AsrVadThreshold != 0.020 || def.AsrMinSpeechMs != 200 ||
 		def.AsrBinPath != defaultAsrBinPath || def.AsrModelDir != defaultAsrModelDir {
 		t.Fatalf("unexpected ASR defaults: %+v", def)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -83,9 +84,10 @@ type localBridge struct {
 	botASR             *botASRManager
 	botVMC             *botVMCReceiver
 
-	rpcMu      sync.Mutex
-	rpcPending map[string]chan rpcResponse
-	rpcSeq     atomic.Uint64
+	rpcMu          sync.Mutex
+	rpcPending     map[string]chan rpcResponse
+	rpcSeq         atomic.Uint64
+	lastAsrRmsEmit atomic.Int64
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -206,7 +208,19 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		wsConns:            make(map[*bridgeWS]struct{}),
 	}
 	b.botGateway = newBotAPIGateway(b)
-	b.botASR = newBotASRManager(b.botGateway.RecordTranscript, b.botGateway.PublishVoicePartial)
+	b.botASR = newBotASRManager(
+		func(tr botVoiceTranscript) {
+			b.botGateway.RecordTranscript(tr)
+			b.emitEvent("bot_asr_transcript", tr)
+		},
+		func(p botVoicePartial) {
+			b.botGateway.PublishVoicePartial(p)
+			b.emitEvent("bot_asr_partial", p)
+		},
+	)
+	b.botASR.SetOnStatusChange(func() {
+		b.emitEvent("bot_state_changed", b.botStatusSnapshot())
+	})
 	b.botAudio = newBotAudioPipeline(botAudioOptions{
 		VADThreshold:      botCfg.AsrVadThreshold,
 		VADMinSpeech:      time.Duration(botCfg.AsrMinSpeechMs) * time.Millisecond,
@@ -231,6 +245,18 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 						seatIndex = p.SeatIndex
 						break
 					}
+				}
+				thresh := b.botASR.Threshold()
+				nowMs := time.Now().UnixMilli()
+				prevMs := b.lastAsrRmsEmit.Load()
+				if nowMs-prevMs >= 120 && b.lastAsrRmsEmit.CompareAndSwap(prevMs, nowMs) {
+					b.emitEvent("bot_asr_rms", map[string]any{
+						"playerId":  playerID,
+						"name":      name,
+						"rms":       math.Round(rms*10000) / 10000,
+						"threshold": math.Round(thresh*10000) / 10000,
+						"voiced":    rms >= thresh,
+					})
 				}
 				b.botASR.IngestVoiceFrame(playerID, name, roomID, seatIndex, pcm, rms)
 			}

@@ -17,8 +17,8 @@ const (
 	botVoiceSampleRate       = 16000
 	botVoiceFrameSamples     = 320
 	botVoiceFrameBytes       = botVoiceFrameSamples * 2 // 640 bytes = 20ms mono 16kHz PCM16LE
-	botVADThreshold          = 0.035
-	botVADMinSpeechMs        = 300
+	botVADThreshold          = 0.020
+	botVADMinSpeechMs        = 200
 	botVADSilenceTimeout     = 500 * time.Millisecond
 	botVADTrailingKeepBytes  = 6 * botVoiceFrameBytes      // keep 120ms trailing silence after last voiced frame
 	botVADMaxUtteranceBytes  = 25 * botVoiceSampleRate * 2 // 25s max single utterance = 800,000 bytes

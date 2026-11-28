@@ -9,7 +9,7 @@
         sessionId: ''
         roomSessions: {}
         debounceMs: 350
-        voiceDebounceMs: 1200
+        voiceDebounceMs: 1800
         autoReplyViaRest: false
         stateFile: ''
         enableVoiceAsr: true

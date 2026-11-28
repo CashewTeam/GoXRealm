@@ -151,6 +151,9 @@ func TestBotASRManagerOnlineMockWebSocketMultiplayerAndSyntheticSilence(t *testi
 				if myIdx == 2 {
 					txt = "玩家乙也在测试。"
 				}
+				if myIdx >= 3 {
+					txt = "第二次唤醒说话测试。"
+				}
 				msg, _ := json.Marshal(map[string]any{"text": txt, "segment": 0, "is_final": true})
 				_ = conn.Write(r.Context(), websocket.MessageText, msg)
 			}
@@ -215,6 +218,126 @@ func TestBotASRManagerOnlineMockWebSocketMultiplayerAndSyntheticSilence(t *testi
 	t.Fatal("timed out waiting for concurrent multiplayer streaming transcripts via synthetic silence")
 }
 
+func TestBotASRManagerOnlineMockRealDoneProtocolAndReconnect(t *testing.T) {
+	var mu sync.Mutex
+	connCount := 0
+
+	// Mimic real sherpa-onnx-online-websocket-server: replies to "Done" with
+	// {"is_final":true,"is_eof":true} and "Done!" WITHOUT closing TCP immediately.
+	mockRealDone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "bye")
+
+		mu.Lock()
+		connCount++
+		idx := connCount
+		mu.Unlock()
+
+		var audioBytes int
+		for {
+			mt, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if mt == websocket.MessageText && string(data) == "Done" {
+				eofMsg, _ := json.Marshal(map[string]any{"text": "", "segment": 1, "is_final": true, "is_eof": true})
+				_ = conn.Write(r.Context(), websocket.MessageText, eofMsg)
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte("Done!"))
+				<-r.Context().Done()
+				return
+			}
+			if mt == websocket.MessageBinary {
+				audioBytes += len(data)
+				if audioBytes >= 320*4*5 {
+					audioBytes = -1 << 30
+					txt := "第一轮对话"
+					if idx >= 2 {
+						txt = "第二轮重连成功"
+					}
+					msg, _ := json.Marshal(map[string]any{"text": txt, "segment": 0, "is_final": true})
+					_ = conn.Write(r.Context(), websocket.MessageText, msg)
+				}
+			}
+		}
+	}))
+	defer mockRealDone.Close()
+
+	var (
+		trMu sync.Mutex
+		trs  []botVoiceTranscript
+	)
+	mgr := newBotASRManager(func(tr botVoiceTranscript) {
+		trMu.Lock()
+		trs = append(trs, tr)
+		trMu.Unlock()
+	}, nil)
+
+	cfg := clientcore.DefaultBotConfig()
+	cfg.AsrEnabled = true
+	cfg.AsrWsUrl = "ws" + strings.TrimPrefix(mockRealDone.URL, "http")
+	cfg.AsrMinSpeechMs = 100
+	if err := mgr.Start(cfg); err != nil {
+		t.Fatalf("mgr.Start failed: %v", err)
+	}
+	defer mgr.Stop()
+
+	loud := makeLoudPCM16(1, 8000)
+	rms := computePCM16RMS(loud)
+	for i := 0; i < 6; i++ {
+		mgr.IngestVoiceFrame(10, "Tester", 0, 1, loud, rms)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		trMu.Lock()
+		n := len(trs)
+		trMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Explicitly signal close on player 10 (as happens after 4s idle) and ensure 2nd utterance works cleanly.
+	mgr.sessionsMu.Lock()
+	s := mgr.sessions[10]
+	mgr.sessionsMu.Unlock()
+	s.signalClose()
+
+	closedDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(closedDeadline) {
+		s.mu.Lock()
+		busy := s.connected || s.connecting
+		s.mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	for i := 0; i < 6; i++ {
+		mgr.IngestVoiceFrame(10, "Tester", 0, 1, loud, rms)
+	}
+
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		trMu.Lock()
+		n := len(trs)
+		trMu.Unlock()
+		if n >= 2 {
+			if trs[0].Text != "第一轮对话" || trs[1].Text != "第二轮重连成功" {
+				t.Fatalf("unexpected transcripts across Done! reconnect: %+v", trs)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for 2nd utterance after Done! EOF cycle; got %+v", trs)
+}
+
 func TestBotASRRealOnlineSidecarLiveInference(t *testing.T) {
 	binPath := filepath.Join("..", "..", "..", "assets", "asr", "sherpa-onnx-online-websocket-server.exe")
 	modelDir := filepath.Join("..", "..", "..", "assets", "asr", "streaming-zipformer-zh-en")
@@ -251,8 +374,7 @@ func TestBotASRRealOnlineSidecarLiveInference(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "Done")
 
-	// Stream 1 second of 16kHz float32 audio + 0.5s silence, then send "Done".
-	f32 := encodePCM16ToFloat32LE(makeLoudPCM16(50, 4000))
+	f32 := encodePCM16ToFloat32LE(makeLoudPCM16(25, 4000))
 	if err := conn.Write(ctx, websocket.MessageBinary, f32); err != nil {
 		t.Fatalf("send audio to online sidecar failed: %v", err)
 	}
@@ -262,5 +384,19 @@ func TestBotASRRealOnlineSidecarLiveInference(t *testing.T) {
 	if err := conn.Write(ctx, websocket.MessageText, []byte("Done")); err != nil {
 		t.Fatalf("send Done to online sidecar failed: %v", err)
 	}
-	t.Logf("live Zipformer sidecar ready at %s (model=%s)", st.Endpoint, st.ModelFile)
+	sawDone := false
+	for {
+		mt, data, rErr := conn.Read(ctx)
+		if rErr != nil {
+			break
+		}
+		if mt == websocket.MessageText && strings.TrimSpace(string(data)) == "Done!" {
+			sawDone = true
+			break
+		}
+	}
+	if !sawDone {
+		t.Fatal("expected real sherpa-onnx-online-websocket-server to respond with Done!")
+	}
+	t.Logf("live Zipformer sidecar ready at %s (model=%s, Done! handshake ok)", st.Endpoint, st.ModelFile)
 }

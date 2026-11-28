@@ -33,7 +33,7 @@ const DEFAULTS = {
   /** 同一房间短时间连发的合并窗口。 */
   debounceMs: 350,
   /** 语音流式转写静默合并窗口（等待玩家说完再送入上下文）。 */
-  voiceDebounceMs: 1200,
+  voiceDebounceMs: 1800,
   /** 单次缓冲保留的最大消息行数，超出时丢弃最早记录。 */
   maxPendingLines: 20,
   /** 语音缓冲最大存活时间（ms），避免过期语音堆积触发过时回复。 */

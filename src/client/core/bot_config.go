@@ -18,8 +18,8 @@ const (
 	defaultAsrModelDir     = "assets/asr/streaming-zipformer-zh-en"
 	legacyOfflineAsrBin    = "assets/asr/sherpa-onnx-offline-websocket-server.exe"
 	legacyOfflineModelDir  = "assets/asr/sense-voice"
-	defaultAsrVadThreshold = 0.035
-	defaultAsrMinSpeechMs  = 300
+	defaultAsrVadThreshold = 0.020
+	defaultAsrMinSpeechMs  = 200
 )
 
 // BotConfig stores automation settings for the desktop Bot / AI Agent hosting mode.
@@ -72,7 +72,7 @@ func DefaultBotConfig() BotConfig {
 		AsrBinPath:      defaultAsrBinPath,
 		AsrModelDir:     defaultAsrModelDir,
 		AsrNumThreads:   2,
-		AsrVadSilenceMs: 700,
+		AsrVadSilenceMs: 1000,
 		AsrVadThreshold: defaultAsrVadThreshold,
 		AsrMinSpeechMs:  defaultAsrMinSpeechMs,
 	}
@@ -107,7 +107,7 @@ func (c *BotConfig) Normalize() {
 		c.AsrNumThreads = 16
 	}
 	if c.AsrVadSilenceMs <= 0 {
-		c.AsrVadSilenceMs = 700
+		c.AsrVadSilenceMs = 1000
 	} else if c.AsrVadSilenceMs < 250 {
 		c.AsrVadSilenceMs = 250
 	} else if c.AsrVadSilenceMs > 3000 {
