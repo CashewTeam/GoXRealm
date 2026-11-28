@@ -5,6 +5,7 @@ assets/
 cache/
 config.json
 client_config.json
+bot_config.json
 
 # Go build outputs
 *.exe

@@ -140,5 +140,6 @@ Pop-Location
 
 - [系统架构设计 (docs/architecture.md)](docs/architecture.md)
 - [通信协议规范 (docs/protocol.md)](docs/protocol.md)
+- [第三阶段开发计划 v3.0 — 桌面端 Bot / AI Agent 托管模式 (docs/dev-plan.md)](docs/dev-plan.md)
 - [第二阶段开发计划归档 v2.0 (docs/archive/dev-plan-v2.md)](docs/archive/dev-plan-v2.md)
 - [第一阶段开发计划归档 v1.0 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)
