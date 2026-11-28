@@ -20,6 +20,7 @@ import {
   loadVrmFromUrl,
   VrmAvatarController,
 } from "../vrm/VrmAvatar";
+import { CharacterPosture, LocomotionInput } from "../vrm/animations/types";
 
 interface NameTagHandle {
   sprite: THREE.Sprite;
@@ -200,6 +201,13 @@ export class World {
   private localPos = new THREE.Vector3(0, 0, 0);
   private localVelY = 0;
   private localQuat = new THREE.Quaternion();
+  private posture: CharacterPosture = "stand";
+  private isSprinting = false;
+  private wasGrounded = true;
+  private currentCameraHeightFactor = 1.0;
+  private currentThirdTargetY = 1.35;
+  private currentFirstForwardOffset = 0.12;
+  private lastHideLocalBody = false;
   private assignedSeatIndex = 1;
   private assignedSpawnTransform: Transform = computeSeatTransform(ROOM_LAYOUT_ROUND, 1);
   private seatGuideGroup: THREE.Group | null = null;
@@ -337,6 +345,12 @@ export class World {
   public setSessionActive(active: boolean, localName?: string, localPlayerId?: number): void {
     this.inputEnabled = active;
     if (!active) {
+      this.posture = "stand";
+      this.isSprinting = false;
+      this.wasGrounded = true;
+      this.currentCameraHeightFactor = 1.0;
+      this.currentThirdTargetY = 1.35;
+      this.currentFirstForwardOffset = 0.12;
       this.exitOperationMode();
       this.clearSeatGuides();
     }
@@ -366,6 +380,13 @@ export class World {
 
     this.assignedSeatIndex = seat;
     this.assignedSpawnTransform = tf;
+    this.posture = "stand";
+    this.isSprinting = false;
+    this.wasGrounded = true;
+    this.currentCameraHeightFactor = 1.0;
+    this.currentThirdTargetY = 1.35;
+    this.currentFirstForwardOffset = 0.12;
+    this.applyCameraLayers();
     this.localPos.set(tf.pos[0], tf.pos[1], tf.pos[2]);
     this.localVelY = 0;
     this.localQuat.set(tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3]).normalize();
@@ -767,6 +788,9 @@ export class World {
 
   private applyCameraLayers(): void {
     const isFirst = this.cameraMode === "first";
+    const hideLocalBody = isFirst && (this.posture !== "stand" || this.currentCameraHeightFactor < 0.96);
+    this.lastHideLocalBody = hideLocalBody;
+
     // Layer 0: world + remote players + shared local body
     this.camera.layers.enable(0);
     if (isFirst) {
@@ -777,7 +801,7 @@ export class World {
       this.camera.layers.enable(VRMFirstPerson.DEFAULT_THIRDPERSON_ONLY_LAYER);
     }
 
-    // Hide local name tag / chat bubble / placeholder head in first-person so nothing obstructs view.
+    // Hide local name tag / chat bubble / placeholder head (and full body when crouching/prone) in first-person.
     if (this.localNameTag) {
       this.localNameTag.sprite.visible = !isFirst;
     }
@@ -788,14 +812,18 @@ export class World {
       if (this.localVrm) {
         this.localPlaceholder.visible = false;
       } else {
-        this.localPlaceholder.visible = true;
-        // Hide placeholder head (child 1) & visor (child 2) in first-person; keep torso visible.
+        this.localPlaceholder.visible = !hideLocalBody;
+        // Hide placeholder head (child 1) & visor (child 2) in first-person; keep torso visible when standing.
         if (this.localPlaceholder.children[1]) this.localPlaceholder.children[1].visible = !isFirst;
         if (this.localPlaceholder.children[2]) this.localPlaceholder.children[2].visible = !isFirst;
       }
     }
-    if (this.localVrm && !this.localVrm.supportsFirstPersonLayers) {
-      this.localVrm.vrm.scene.visible = !isFirst;
+    if (this.localVrm) {
+      if (!this.localVrm.supportsFirstPersonLayers) {
+        this.localVrm.vrm.scene.visible = !isFirst;
+      } else {
+        this.localVrm.vrm.scene.visible = !hideLocalBody;
+      }
     }
   }
 
@@ -1099,6 +1127,15 @@ export class World {
         return;
       }
       if (e.code === "Escape" || this.isTypingInInput()) return;
+      if (this.inputEnabled && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.code === "KeyC") {
+          this.posture = this.posture === "crouch" ? "stand" : "crouch";
+          this.applyCameraLayers();
+        } else if (e.code === "KeyZ") {
+          this.posture = this.posture === "prone" ? "stand" : "prone";
+          this.applyCameraLayers();
+        }
+      }
       this.keys.add(e.code);
       if (
         this.inputEnabled &&
@@ -1256,10 +1293,10 @@ export class World {
     const now = performance.now();
 
     if (this.inputEnabled && this.localRoot) {
-      const moveSpeed = this.updateLocalPlayer(dt);
+      const locomotion = this.updateLocalPlayer(dt);
       this.localVrm?.setLookPitch(this.cameraMode === "first" ? this.camPitch : 0);
-      this.localVrm?.updateLocal(dt, moveSpeed);
-      this.updateCamera();
+      this.localVrm?.updateLocal(dt, locomotion);
+      this.updateCamera(dt);
 
       if (this.localChatBubble && now > this.localChatBubble.expiresAt) {
         this.localRoot.remove(this.localChatBubble.sprite);
@@ -1309,7 +1346,7 @@ export class World {
     this.renderer.render(this.scene, this.camera);
   };
 
-  private updateLocalPlayer(dt: number): number {
+  private updateLocalPlayer(dt: number): LocomotionInput {
     let moveX = 0;
     let moveZ = 0;
     if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) moveZ += 1;
@@ -1317,10 +1354,22 @@ export class World {
     if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) moveX -= 1;
     if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) moveX += 1;
 
-    const speed = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight") ? 6.8 : 3.8;
+    const shiftHeld = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight");
+    const isMoving = moveX !== 0 || moveZ !== 0;
+    let speed = 3.6;
+    let isSprinting = false;
+    if (this.posture === "prone") {
+      speed = 1.0;
+    } else if (this.posture === "crouch") {
+      speed = 1.9;
+    } else if (shiftHeld && isMoving) {
+      speed = 6.6;
+      isSprinting = true;
+    }
+    this.isSprinting = isSprinting;
     let activeSpeed = 0;
 
-    if (moveX !== 0 || moveZ !== 0) {
+    if (isMoving) {
       activeSpeed = speed;
       const forward = new THREE.Vector3(-Math.sin(this.camYaw), 0, -Math.cos(this.camYaw));
       const right = new THREE.Vector3(Math.cos(this.camYaw), 0, -Math.sin(this.camYaw));
@@ -1345,8 +1394,21 @@ export class World {
       this.localQuat.slerp(targetQuat, 1 - Math.exp(-20 * dt));
     }
 
+    let justJumped = false;
     if (this.keys.has("Space") && this.localPos.y <= 0.001) {
-      this.localVelY = 6.2;
+      if (this.posture === "prone") {
+        // Space stands up smoothly from prone before jumping
+        this.posture = "stand";
+        this.keys.delete("Space");
+        this.applyCameraLayers();
+      } else {
+        if (this.posture === "crouch") {
+          this.posture = "stand";
+          this.applyCameraLayers();
+        }
+        this.localVelY = 6.2;
+        justJumped = true;
+      }
     }
     this.localVelY -= 18.0 * dt;
     this.localPos.y += this.localVelY * dt;
@@ -1355,15 +1417,48 @@ export class World {
       this.localVelY = 0;
     }
 
+    const isGrounded = this.localPos.y <= 0.001;
+    const justLanded = !this.wasGrounded && isGrounded;
+    this.wasGrounded = isGrounded;
+
+    if (this.localPlaceholder && !this.localVrm) {
+      const targetScaleY = this.posture === "prone" ? 0.35 : this.posture === "crouch" ? 0.65 : 1.0;
+      this.localPlaceholder.scale.y += (targetScaleY - this.localPlaceholder.scale.y) * (1 - Math.exp(-12 * dt));
+    }
+
     this.localRoot!.position.copy(this.localPos);
     this.localRoot!.quaternion.copy(this.localQuat);
     this.onCoordsUpdate?.(this.localPos);
-    return activeSpeed;
+
+    return {
+      moveSpeed: activeSpeed,
+      isSprinting,
+      isGrounded,
+      verticalVelocity: this.localVelY,
+      justJumped,
+      justLanded,
+      posture: this.posture,
+      lookPitch: this.cameraMode === "first" ? this.camPitch : 0,
+    };
   }
 
-  private updateCamera(): void {
+  private updateCamera(dt = 0.016): void {
+    const targetFactor = this.posture === "prone" ? 0.24 : this.posture === "crouch" ? 0.64 : 1.0;
+    const targetThirdY = this.posture === "prone" ? 0.42 : this.posture === "crouch" ? 0.92 : 1.35;
+    const targetForwardOffset = this.isSprinting ? 0.28 : 0.12;
+    const camBlend = 1 - Math.exp(-10 * Math.min(Math.max(dt, 0.001), 0.1));
+    this.currentCameraHeightFactor += (targetFactor - this.currentCameraHeightFactor) * camBlend;
+    this.currentThirdTargetY += (targetThirdY - this.currentThirdTargetY) * camBlend;
+    this.currentFirstForwardOffset += (targetForwardOffset - this.currentFirstForwardOffset) * camBlend;
+
+    const hideLocalBody =
+      this.cameraMode === "first" && (this.posture !== "stand" || this.currentCameraHeightFactor < 0.96);
+    if (hideLocalBody !== this.lastHideLocalBody) {
+      this.applyCameraLayers();
+    }
+
     if (this.cameraMode === "first") {
-      const eyeHeight = this.localVrm ? this.localVrm.restEyeHeight : 1.52;
+      const eyeHeight = (this.localVrm ? this.localVrm.restEyeHeight : 1.52) * this.currentCameraHeightFactor;
       this.tempEyePos.set(this.localPos.x, this.localPos.y + eyeHeight, this.localPos.z);
 
       const cosPitch = Math.cos(this.camPitch);
@@ -1371,11 +1466,11 @@ export class World {
       const lookY = -Math.sin(this.camPitch);
       const lookZ = -Math.cos(this.camYaw) * cosPitch;
 
-      // Slight forward nudge (0.04m) keeps near-plane cleanly in front of neck/collar
+      // Forward offset clears head/hair during stand/walk (0.12m) and sprint forward lean (0.28m)
       this.camera.position.set(
-        this.tempEyePos.x + -Math.sin(this.camYaw) * 0.04,
+        this.tempEyePos.x + -Math.sin(this.camYaw) * this.currentFirstForwardOffset,
         this.tempEyePos.y,
-        this.tempEyePos.z + -Math.cos(this.camYaw) * 0.04
+        this.tempEyePos.z + -Math.cos(this.camYaw) * this.currentFirstForwardOffset
       );
       this.tempLookAt.set(
         this.camera.position.x + lookX,
@@ -1386,7 +1481,11 @@ export class World {
       return;
     }
 
-    const target = new THREE.Vector3(this.localPos.x, this.localPos.y + 1.35, this.localPos.z);
+    const target = new THREE.Vector3(
+      this.localPos.x,
+      this.localPos.y + this.currentThirdTargetY,
+      this.localPos.z
+    );
     const horiz = Math.cos(this.camPitch) * this.camDist;
     const vert = Math.sin(this.camPitch) * this.camDist;
     this.camera.position.set(

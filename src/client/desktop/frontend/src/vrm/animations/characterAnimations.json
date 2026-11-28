@@ -1,0 +1,928 @@
+{
+  "version": 1,
+  "defaultTransitionSec": 0.18,
+  "transitions": {
+    "*->jumpStart": 0.06,
+    "jumpStart->jumpAir": 0.14,
+    "*->jumpAir": 0.12,
+    "*->land": 0.06,
+    "land->idle": 0.18,
+    "land->walk": 0.14,
+    "land->run": 0.12,
+    "land->crouchIdle": 0.18,
+    "land->crouchWalk": 0.16,
+    "idle->walk": 0.15,
+    "walk->idle": 0.18,
+    "walk->run": 0.14,
+    "run->walk": 0.16,
+    "idle->run": 0.14,
+    "run->idle": 0.2,
+    "*->crouchIdle": 0.22,
+    "*->crouchWalk": 0.22,
+    "crouchIdle->crouchWalk": 0.14,
+    "crouchWalk->crouchIdle": 0.16,
+    "crouchIdle->idle": 0.22,
+    "crouchWalk->walk": 0.2,
+    "*->proneIdle": 0.32,
+    "*->proneCrawl": 0.32,
+    "proneIdle->proneCrawl": 0.16,
+    "proneCrawl->proneIdle": 0.18,
+    "proneIdle->*": 0.34,
+    "proneCrawl->*": 0.34
+  },
+  "handProfiles": {
+    "relaxed": {
+      "leftThumbMetacarpal": [0.06, 0.34, -0.08],
+      "leftThumbProximal": [0.04, 0.16, -0.06],
+      "leftThumbDistal": [0.02, 0.12, -0.04],
+      "leftIndexProximal": [0.02, -0.03, -0.12],
+      "leftIndexIntermediate": [0, 0, -0.18],
+      "leftIndexDistal": [0, 0, -0.12],
+      "leftMiddleProximal": [0.01, 0, -0.16],
+      "leftMiddleIntermediate": [0, 0, -0.22],
+      "leftMiddleDistal": [0, 0, -0.15],
+      "leftRingProximal": [-0.01, 0.03, -0.2],
+      "leftRingIntermediate": [0, 0, -0.27],
+      "leftRingDistal": [0, 0, -0.18],
+      "leftLittleProximal": [-0.02, 0.05, -0.24],
+      "leftLittleIntermediate": [0, 0, -0.32],
+      "leftLittleDistal": [0, 0, -0.22],
+
+      "rightThumbMetacarpal": [0.06, -0.34, 0.08],
+      "rightThumbProximal": [0.04, -0.16, 0.06],
+      "rightThumbDistal": [0.02, -0.12, 0.04],
+      "rightIndexProximal": [0.02, 0.03, 0.12],
+      "rightIndexIntermediate": [0, 0, 0.18],
+      "rightIndexDistal": [0, 0, 0.12],
+      "rightMiddleProximal": [0.01, 0, 0.16],
+      "rightMiddleIntermediate": [0, 0, 0.22],
+      "rightMiddleDistal": [0, 0, 0.15],
+      "rightRingProximal": [-0.01, -0.03, 0.2],
+      "rightRingIntermediate": [0, 0, 0.27],
+      "rightRingDistal": [0, 0, 0.18],
+      "rightLittleProximal": [-0.02, -0.05, 0.24],
+      "rightLittleIntermediate": [0, 0, 0.32],
+      "rightLittleDistal": [0, 0, 0.22]
+    },
+    "fist": {
+      "leftThumbMetacarpal": [0.18, 0.42, -0.22],
+      "leftThumbProximal": [0.1, 0.26, -0.18],
+      "leftThumbDistal": [0.05, 0.2, -0.16],
+      "leftIndexProximal": [0.02, -0.03, -0.52],
+      "leftIndexIntermediate": [0, 0, -0.74],
+      "leftIndexDistal": [0, 0, -0.46],
+      "leftMiddleProximal": [0, 0, -0.58],
+      "leftMiddleIntermediate": [0, 0, -0.8],
+      "leftMiddleDistal": [0, 0, -0.5],
+      "leftRingProximal": [-0.01, 0.02, -0.64],
+      "leftRingIntermediate": [0, 0, -0.84],
+      "leftRingDistal": [0, 0, -0.54],
+      "leftLittleProximal": [-0.03, 0.04, -0.68],
+      "leftLittleIntermediate": [0, 0, -0.88],
+      "leftLittleDistal": [0, 0, -0.56],
+
+      "rightThumbMetacarpal": [0.18, -0.42, 0.22],
+      "rightThumbProximal": [0.1, -0.26, 0.18],
+      "rightThumbDistal": [0.05, -0.2, 0.16],
+      "rightIndexProximal": [0.02, 0.03, 0.52],
+      "rightIndexIntermediate": [0, 0, 0.74],
+      "rightIndexDistal": [0, 0, 0.46],
+      "rightMiddleProximal": [0, 0, 0.58],
+      "rightMiddleIntermediate": [0, 0, 0.8],
+      "rightMiddleDistal": [0, 0, 0.5],
+      "rightRingProximal": [-0.01, -0.02, 0.64],
+      "rightRingIntermediate": [0, 0, 0.84],
+      "rightRingDistal": [0, 0, 0.54],
+      "rightLittleProximal": [-0.03, -0.04, 0.68],
+      "rightLittleIntermediate": [0, 0, 0.88],
+      "rightLittleDistal": [0, 0, 0.56]
+    },
+    "open": {
+      "leftThumbMetacarpal": [0.04, 0.18, -0.04],
+      "leftThumbProximal": [0.02, 0.08, -0.04],
+      "leftThumbDistal": [0, 0.06, -0.03],
+      "leftIndexProximal": [0.05, -0.05, -0.08],
+      "leftIndexIntermediate": [0, 0, -0.11],
+      "leftIndexDistal": [0, 0, -0.07],
+      "leftMiddleProximal": [0.01, 0, -0.1],
+      "leftMiddleIntermediate": [0, 0, -0.13],
+      "leftMiddleDistal": [0, 0, -0.09],
+      "leftRingProximal": [-0.02, 0.04, -0.12],
+      "leftRingIntermediate": [0, 0, -0.16],
+      "leftRingDistal": [0, 0, -0.11],
+      "leftLittleProximal": [-0.05, 0.08, -0.15],
+      "leftLittleIntermediate": [0, 0, -0.19],
+      "leftLittleDistal": [0, 0, -0.13],
+
+      "rightThumbMetacarpal": [0.04, -0.18, 0.04],
+      "rightThumbProximal": [0.02, -0.08, 0.04],
+      "rightThumbDistal": [0, -0.06, 0.03],
+      "rightIndexProximal": [0.05, 0.05, 0.08],
+      "rightIndexIntermediate": [0, 0, 0.11],
+      "rightIndexDistal": [0, 0, 0.07],
+      "rightMiddleProximal": [0.01, 0, 0.1],
+      "rightMiddleIntermediate": [0, 0, 0.13],
+      "rightMiddleDistal": [0, 0, 0.09],
+      "rightRingProximal": [-0.02, -0.04, 0.12],
+      "rightRingIntermediate": [0, 0, 0.16],
+      "rightRingDistal": [0, 0, 0.11],
+      "rightLittleProximal": [-0.05, -0.08, 0.15],
+      "rightLittleIntermediate": [0, 0, 0.19],
+      "rightLittleDistal": [0, 0, 0.13]
+    },
+    "flat": {
+      "leftThumbMetacarpal": [0.04, 0.26, -0.04],
+      "leftThumbProximal": [0.02, 0.1, -0.03],
+      "leftThumbDistal": [0, 0.06, -0.02],
+      "leftIndexProximal": [0.02, -0.03, -0.05],
+      "leftIndexIntermediate": [0, 0, -0.08],
+      "leftIndexDistal": [0, 0, -0.05],
+      "leftMiddleProximal": [0.01, 0, -0.06],
+      "leftMiddleIntermediate": [0, 0, -0.09],
+      "leftMiddleDistal": [0, 0, -0.06],
+      "leftRingProximal": [-0.01, 0.03, -0.08],
+      "leftRingIntermediate": [0, 0, -0.11],
+      "leftRingDistal": [0, 0, -0.07],
+      "leftLittleProximal": [-0.03, 0.06, -0.1],
+      "leftLittleIntermediate": [0, 0, -0.13],
+      "leftLittleDistal": [0, 0, -0.08],
+
+      "rightThumbMetacarpal": [0.04, -0.26, 0.04],
+      "rightThumbProximal": [0.02, -0.1, 0.03],
+      "rightThumbDistal": [0, -0.06, 0.02],
+      "rightIndexProximal": [0.02, 0.03, 0.05],
+      "rightIndexIntermediate": [0, 0, 0.08],
+      "rightIndexDistal": [0, 0, 0.05],
+      "rightMiddleProximal": [0.01, 0, 0.06],
+      "rightMiddleIntermediate": [0, 0, 0.09],
+      "rightMiddleDistal": [0, 0, 0.06],
+      "rightRingProximal": [-0.01, -0.03, 0.08],
+      "rightRingIntermediate": [0, 0, 0.11],
+      "rightRingDistal": [0, 0, 0.07],
+      "rightLittleProximal": [-0.03, -0.06, 0.1],
+      "rightLittleIntermediate": [0, 0, 0.13],
+      "rightLittleDistal": [0, 0, 0.08]
+    }
+  },
+  "states": {
+    "idle": {
+      "freq": 2.1,
+      "speedFreqScale": 0,
+      "handProfile": "relaxed",
+      "lookPitchWeight": 0.55,
+      "hipsPosition": {
+        "yScale": 1.0,
+        "offset": [0, 0, 0],
+        "waves": [
+          { "axis": "y", "amp": 0.008, "freqMul": 1.0, "wave": "sin" }
+        ]
+      },
+      "bones": {
+        "hips": {
+          "base": [0.02, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.015, "freqMul": 0.45, "wave": "sin" }
+          ]
+        },
+        "spine": {
+          "base": [0.01, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.016, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "chest": {
+          "base": [-0.01, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.02, "freqMul": 1.0, "phaseOffset": -0.3, "wave": "sin" }
+          ]
+        },
+        "neck": {
+          "base": [0.01, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.01, "freqMul": 0.6, "wave": "sin" }
+          ]
+        },
+        "head": {
+          "base": [0, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.016, "freqMul": 0.52, "wave": "sin" },
+            { "axis": "y", "amp": 0.028, "freqMul": 0.34, "wave": "sin" }
+          ]
+        },
+        "leftShoulder": {
+          "base": [0, 0, -0.04],
+          "waves": [
+            { "axis": "z", "amp": -0.015, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightShoulder": {
+          "base": [0, 0, 0.04],
+          "waves": [
+            { "axis": "z", "amp": 0.015, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftUpperArm": {
+          "base": [0.04, 0.04, -1.24],
+          "waves": [
+            { "axis": "z", "amp": -0.02, "freqMul": 1.0, "phaseOffset": -0.4, "wave": "sin" }
+          ]
+        },
+        "rightUpperArm": {
+          "base": [0.04, -0.04, 1.24],
+          "waves": [
+            { "axis": "z", "amp": 0.02, "freqMul": 1.0, "phaseOffset": -0.4, "wave": "sin" }
+          ]
+        },
+        "leftLowerArm": {
+          "base": [0, -0.22, -0.06],
+          "waves": [
+            { "axis": "y", "amp": -0.025, "freqMul": 1.0, "phaseOffset": -0.5, "wave": "sin" }
+          ]
+        },
+        "rightLowerArm": {
+          "base": [0, 0.22, 0.06],
+          "waves": [
+            { "axis": "y", "amp": 0.025, "freqMul": 1.0, "phaseOffset": -0.5, "wave": "sin" }
+          ]
+        },
+        "leftHand": {
+          "base": [0.04, -0.05, -0.08]
+        },
+        "rightHand": {
+          "base": [0.04, 0.05, 0.08]
+        },
+        "leftUpperLeg": {
+          "base": [-0.03, 0, 0.03]
+        },
+        "rightUpperLeg": {
+          "base": [-0.03, 0, -0.03]
+        },
+        "leftLowerLeg": {
+          "base": [0.06, 0, 0]
+        },
+        "rightLowerLeg": {
+          "base": [0.06, 0, 0]
+        },
+        "leftFoot": {
+          "base": [-0.03, 0, 0]
+        },
+        "rightFoot": {
+          "base": [-0.03, 0, 0]
+        }
+      }
+    },
+    "walk": {
+      "freq": 5.6,
+      "speedFreqScale": 0.55,
+      "handProfile": "relaxed",
+      "lookPitchWeight": 0.5,
+      "syncPhaseGroup": "gait",
+      "hipsPosition": {
+        "yScale": 0.99,
+        "offset": [0, 0, 0],
+        "waves": [
+          { "axis": "y", "amp": 0.036, "freqMul": 1.0, "wave": "absSin" },
+          { "axis": "x", "amp": 0.008, "freqMul": 1.0, "wave": "cos" }
+        ]
+      },
+      "bones": {
+        "hips": {
+          "base": [0.04, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.045, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "z", "amp": -0.014, "freqMul": 1.0, "wave": "cos" }
+          ]
+        },
+        "spine": {
+          "base": [0.04, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.03, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "x", "amp": 0.025, "freqMul": 2.0, "wave": "cos" }
+          ]
+        },
+        "chest": {
+          "base": [0.02, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.035, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "z", "amp": 0.008, "freqMul": 1.0, "wave": "cos" }
+          ]
+        },
+        "head": {
+          "base": [-0.03, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.015, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "x", "amp": -0.02, "freqMul": 2.0, "wave": "cos" }
+          ]
+        },
+        "leftShoulder": {
+          "base": [0, 0, -0.04],
+          "waves": [
+            { "axis": "y", "amp": -0.03, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightShoulder": {
+          "base": [0, 0, 0.04],
+          "waves": [
+            { "axis": "y", "amp": -0.03, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftUpperArm": {
+          "base": [0.02, 0.04, -1.24],
+          "waves": [
+            { "axis": "x", "amp": 0.38, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperArm": {
+          "base": [0.02, -0.04, 1.24],
+          "waves": [
+            { "axis": "x", "amp": -0.38, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerArm": {
+          "base": [0, -0.3, -0.05],
+          "waves": [
+            { "axis": "y", "amp": -0.26, "freqMul": 1.0, "wave": "negSin" }
+          ]
+        },
+        "rightLowerArm": {
+          "base": [0, 0.3, 0.05],
+          "waves": [
+            { "axis": "y", "amp": 0.26, "freqMul": 1.0, "wave": "posSin" }
+          ]
+        },
+        "leftHand": {
+          "base": [0.04, -0.06, -0.08]
+        },
+        "rightHand": {
+          "base": [0.04, 0.06, 0.08]
+        },
+        "leftUpperLeg": {
+          "base": [-0.04, 0, 0.02],
+          "waves": [
+            { "axis": "x", "amp": -0.46, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperLeg": {
+          "base": [-0.04, 0, -0.02],
+          "waves": [
+            { "axis": "x", "amp": 0.46, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerLeg": {
+          "base": [0.1, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.62, "freqMul": 1.0, "phaseOffset": -0.75, "wave": "posSin" }
+          ]
+        },
+        "rightLowerLeg": {
+          "base": [0.1, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.62, "freqMul": 1.0, "phaseOffset": 2.39, "wave": "posSin" }
+          ]
+        },
+        "leftFoot": {
+          "base": [-0.04, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.24, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightFoot": {
+          "base": [-0.04, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.24, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftToes": {
+          "base": [0, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.22, "freqMul": 1.0, "phaseOffset": -2.2, "wave": "posSin" }
+          ]
+        },
+        "rightToes": {
+          "base": [0, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.22, "freqMul": 1.0, "phaseOffset": 0.94, "wave": "posSin" }
+          ]
+        }
+      }
+    },
+    "run": {
+      "freq": 8.4,
+      "speedFreqScale": 0.45,
+      "handProfile": "fist",
+      "lookPitchWeight": 0.45,
+      "syncPhaseGroup": "gait",
+      "hipsPosition": {
+        "yScale": 0.94,
+        "offset": [0, -0.02, 0],
+        "waves": [
+          { "axis": "y", "amp": 0.068, "freqMul": 1.0, "wave": "absSin" },
+          { "axis": "x", "amp": 0.009, "freqMul": 1.0, "wave": "cos" }
+        ]
+      },
+      "bones": {
+        "hips": {
+          "base": [0.14, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.06, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "z", "amp": -0.018, "freqMul": 1.0, "wave": "cos" }
+          ]
+        },
+        "spine": {
+          "base": [0.14, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.045, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "chest": {
+          "base": [0.1, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.05, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "x", "amp": 0.04, "freqMul": 2.0, "wave": "cos" }
+          ]
+        },
+        "neck": {
+          "base": [-0.1, 0, 0]
+        },
+        "head": {
+          "base": [-0.2, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.02, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftShoulder": {
+          "base": [0, 0, -0.05],
+          "waves": [
+            { "axis": "y", "amp": -0.045, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightShoulder": {
+          "base": [0, 0, 0.05],
+          "waves": [
+            { "axis": "y", "amp": -0.045, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftUpperArm": {
+          "base": [0.05, 0.08, -1.16],
+          "waves": [
+            { "axis": "x", "amp": 0.78, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperArm": {
+          "base": [0.05, -0.08, 1.16],
+          "waves": [
+            { "axis": "x", "amp": -0.78, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerArm": {
+          "base": [0, -1.18, -0.08],
+          "waves": [
+            { "axis": "y", "amp": -0.35, "freqMul": 1.0, "wave": "negSin" }
+          ]
+        },
+        "rightLowerArm": {
+          "base": [0, 1.18, 0.08],
+          "waves": [
+            { "axis": "y", "amp": 0.35, "freqMul": 1.0, "wave": "posSin" }
+          ]
+        },
+        "leftHand": {
+          "base": [0, -0.08, -0.08]
+        },
+        "rightHand": {
+          "base": [0, 0.08, 0.08]
+        },
+        "leftUpperLeg": {
+          "base": [-0.14, 0, 0.03],
+          "waves": [
+            { "axis": "x", "amp": -0.86, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperLeg": {
+          "base": [-0.14, 0, -0.03],
+          "waves": [
+            { "axis": "x", "amp": 0.86, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerLeg": {
+          "base": [0.22, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 1.15, "freqMul": 1.0, "phaseOffset": -0.85, "wave": "posSin" }
+          ]
+        },
+        "rightLowerLeg": {
+          "base": [0.22, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 1.15, "freqMul": 1.0, "phaseOffset": 2.29, "wave": "posSin" }
+          ]
+        },
+        "leftFoot": {
+          "base": [0.06, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.34, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightFoot": {
+          "base": [0.06, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.34, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftToes": {
+          "base": [0, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.32, "freqMul": 1.0, "phaseOffset": -2.2, "wave": "posSin" }
+          ]
+        },
+        "rightToes": {
+          "base": [0, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.32, "freqMul": 1.0, "phaseOffset": 0.94, "wave": "posSin" }
+          ]
+        }
+      }
+    },
+    "jumpStart": {
+      "freq": 2.0,
+      "speedFreqScale": 0,
+      "handProfile": "open",
+      "lookPitchWeight": 0.45,
+      "hipsPosition": {
+        "yScale": 1.02,
+        "offset": [0, 0.03, 0]
+      },
+      "bones": {
+        "hips": { "base": [0.06, 0, 0] },
+        "spine": { "base": [-0.06, 0, 0] },
+        "chest": { "base": [-0.08, 0, 0] },
+        "head": { "base": [0.08, 0, 0] },
+        "leftShoulder": { "base": [0, 0, 0.14] },
+        "rightShoulder": { "base": [0, 0, -0.14] },
+        "leftUpperArm": { "base": [-0.55, 0.1, -0.82] },
+        "rightUpperArm": { "base": [-0.32, -0.06, 0.94] },
+        "leftLowerArm": { "base": [0, -0.78, -0.06] },
+        "rightLowerArm": { "base": [0, 0.52, 0.06] },
+        "leftUpperLeg": { "base": [-0.68, 0, 0.05] },
+        "rightUpperLeg": { "base": [0.18, 0, -0.05] },
+        "leftLowerLeg": { "base": [1.05, 0, 0] },
+        "rightLowerLeg": { "base": [0.22, 0, 0] },
+        "leftFoot": { "base": [0.28, 0, 0] },
+        "rightFoot": { "base": [0.38, 0, 0] }
+      }
+    },
+    "jumpAir": {
+      "freq": 3.2,
+      "speedFreqScale": 0,
+      "handProfile": "open",
+      "lookPitchWeight": 0.5,
+      "hipsPosition": {
+        "yScale": 0.98,
+        "offset": [0, 0.02, 0],
+        "waves": [
+          { "axis": "y", "amp": 0.015, "freqMul": 1.0, "wave": "sin" }
+        ]
+      },
+      "bones": {
+        "hips": { "base": [0.08, 0, 0] },
+        "spine": { "base": [0.04, 0, 0] },
+        "chest": { "base": [0.04, 0, 0] },
+        "head": { "base": [-0.06, 0, 0] },
+        "leftShoulder": { "base": [0, 0, 0.1] },
+        "rightShoulder": { "base": [0, 0, -0.1] },
+        "leftUpperArm": {
+          "base": [-0.32, 0.08, -0.76],
+          "waves": [
+            { "axis": "z", "amp": -0.05, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperArm": {
+          "base": [-0.28, -0.08, 0.76],
+          "waves": [
+            { "axis": "z", "amp": 0.05, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerArm": { "base": [0, -0.58, -0.06] },
+        "rightLowerArm": { "base": [0, 0.58, 0.06] },
+        "leftUpperLeg": {
+          "base": [-0.52, 0, 0.06],
+          "waves": [
+            { "axis": "x", "amp": 0.06, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperLeg": {
+          "base": [-0.24, 0, -0.06],
+          "waves": [
+            { "axis": "x", "amp": -0.06, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerLeg": { "base": [0.88, 0, 0] },
+        "rightLowerLeg": { "base": [0.52, 0, 0] },
+        "leftFoot": { "base": [0.22, 0, 0] },
+        "rightFoot": { "base": [0.26, 0, 0] }
+      }
+    },
+    "land": {
+      "freq": 2.0,
+      "speedFreqScale": 0,
+      "handProfile": "relaxed",
+      "lookPitchWeight": 0.5,
+      "hipsPosition": {
+        "yScale": 0.78,
+        "offset": [0, 0, 0]
+      },
+      "bones": {
+        "hips": { "base": [0.16, 0, 0] },
+        "spine": { "base": [0.16, 0, 0] },
+        "chest": { "base": [0.12, 0, 0] },
+        "head": { "base": [-0.3, 0, 0] },
+        "leftUpperArm": { "base": [0.16, 0.08, -0.96] },
+        "rightUpperArm": { "base": [0.16, -0.08, 0.96] },
+        "leftLowerArm": { "base": [0, -0.45, -0.06] },
+        "rightLowerArm": { "base": [0, 0.45, 0.06] },
+        "leftUpperLeg": { "base": [-0.66, 0, 0.08] },
+        "rightUpperLeg": { "base": [-0.66, 0, -0.08] },
+        "leftLowerLeg": { "base": [1.14, 0, 0] },
+        "rightLowerLeg": { "base": [1.14, 0, 0] },
+        "leftFoot": { "base": [-0.48, 0, 0] },
+        "rightFoot": { "base": [-0.48, 0, 0] }
+      }
+    },
+    "crouchIdle": {
+      "freq": 1.8,
+      "speedFreqScale": 0,
+      "handProfile": "relaxed",
+      "lookPitchWeight": 0.55,
+      "hipsPosition": {
+        "yScale": 0.62,
+        "offset": [0, 0, -0.04],
+        "waves": [
+          { "axis": "y", "amp": 0.008, "freqMul": 1.0, "wave": "sin" }
+        ]
+      },
+      "bones": {
+        "hips": { "base": [0.14, 0.06, 0] },
+        "spine": {
+          "base": [0.18, -0.03, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.014, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "chest": {
+          "base": [0.12, -0.03, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.016, "freqMul": 1.0, "phaseOffset": -0.3, "wave": "sin" }
+          ]
+        },
+        "neck": { "base": [-0.14, 0, 0] },
+        "head": {
+          "base": [-0.24, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.02, "freqMul": 0.4, "wave": "sin" }
+          ]
+        },
+        "leftUpperArm": { "base": [-0.06, 0.08, -1.16] },
+        "rightUpperArm": { "base": [-0.06, -0.08, 1.16] },
+        "leftLowerArm": { "base": [0, -0.52, -0.06] },
+        "rightLowerArm": { "base": [0, 0.52, 0.06] },
+        "leftHand": { "base": [0.02, -0.06, -0.08] },
+        "rightHand": { "base": [0.02, 0.06, 0.08] },
+        "leftUpperLeg": { "base": [-0.94, 0, 0.09] },
+        "rightUpperLeg": { "base": [-0.88, 0, -0.09] },
+        "leftLowerLeg": { "base": [1.56, 0, 0] },
+        "rightLowerLeg": { "base": [1.5, 0, 0] },
+        "leftFoot": { "base": [-0.62, 0, 0] },
+        "rightFoot": { "base": [-0.62, 0, 0] }
+      }
+    },
+    "crouchWalk": {
+      "freq": 4.4,
+      "speedFreqScale": 0.65,
+      "handProfile": "relaxed",
+      "lookPitchWeight": 0.5,
+      "syncPhaseGroup": "gait",
+      "hipsPosition": {
+        "yScale": 0.6,
+        "offset": [0, 0, -0.04],
+        "waves": [
+          { "axis": "y", "amp": 0.026, "freqMul": 1.0, "wave": "absSin" },
+          { "axis": "x", "amp": 0.009, "freqMul": 1.0, "wave": "cos" }
+        ]
+      },
+      "bones": {
+        "hips": {
+          "base": [0.16, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.05, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "z", "amp": -0.015, "freqMul": 1.0, "wave": "cos" }
+          ]
+        },
+        "spine": {
+          "base": [0.18, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.04, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "chest": {
+          "base": [0.14, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.04, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "neck": { "base": [-0.14, 0, 0] },
+        "head": { "base": [-0.26, 0, 0] },
+        "leftUpperArm": {
+          "base": [-0.04, 0.08, -1.12],
+          "waves": [
+            { "axis": "x", "amp": 0.28, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperArm": {
+          "base": [-0.04, -0.08, 1.12],
+          "waves": [
+            { "axis": "x", "amp": -0.28, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerArm": { "base": [0, -0.58, -0.06] },
+        "rightLowerArm": { "base": [0, 0.58, 0.06] },
+        "leftUpperLeg": {
+          "base": [-0.94, 0, 0.09],
+          "waves": [
+            { "axis": "x", "amp": -0.34, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperLeg": {
+          "base": [-0.94, 0, -0.09],
+          "waves": [
+            { "axis": "x", "amp": 0.34, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerLeg": {
+          "base": [1.5, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.36, "freqMul": 1.0, "phaseOffset": -0.7, "wave": "posSin" }
+          ]
+        },
+        "rightLowerLeg": {
+          "base": [1.5, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.36, "freqMul": 1.0, "phaseOffset": 2.44, "wave": "posSin" }
+          ]
+        },
+        "leftFoot": {
+          "base": [-0.54, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.18, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightFoot": {
+          "base": [-0.54, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.18, "freqMul": 1.0, "wave": "sin" }
+          ]
+        }
+      }
+    },
+    "proneIdle": {
+      "freq": 1.6,
+      "speedFreqScale": 0,
+      "handProfile": "flat",
+      "lookPitchWeight": 0.35,
+      "hipsPosition": {
+        "yScale": 0.17,
+        "offset": [0, 0, -0.1],
+        "waves": [
+          { "axis": "y", "amp": 0.004, "freqMul": 1.0, "wave": "sin" }
+        ]
+      },
+      "bones": {
+        "hips": { "base": [1.44, 0, 0] },
+        "spine": {
+          "base": [-0.18, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.015, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "chest": {
+          "base": [-0.22, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": -0.018, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "neck": { "base": [-0.26, 0, 0] },
+        "head": {
+          "base": [-0.46, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.03, "freqMul": 0.45, "wave": "sin" }
+          ]
+        },
+        "leftUpperArm": { "base": [-1.08, 0.24, -1.04] },
+        "rightUpperArm": { "base": [-1.08, -0.24, 1.04] },
+        "leftLowerArm": { "base": [0, -1.08, -0.14] },
+        "rightLowerArm": { "base": [0, 1.08, 0.14] },
+        "leftHand": { "base": [0.1, 0, 0.32] },
+        "rightHand": { "base": [0.1, 0, -0.32] },
+        "leftUpperLeg": { "base": [0.06, 0, 0.1] },
+        "rightUpperLeg": { "base": [0.06, 0, -0.1] },
+        "leftLowerLeg": { "base": [0.12, 0, 0] },
+        "rightLowerLeg": { "base": [0.12, 0, 0] },
+        "leftFoot": { "base": [0.46, 0, 0] },
+        "rightFoot": { "base": [0.46, 0, 0] }
+      }
+    },
+    "proneCrawl": {
+      "freq": 4.2,
+      "speedFreqScale": 0.8,
+      "handProfile": "flat",
+      "lookPitchWeight": 0.32,
+      "syncPhaseGroup": "gait",
+      "hipsPosition": {
+        "yScale": 0.18,
+        "offset": [0, 0, -0.1],
+        "waves": [
+          { "axis": "x", "amp": 0.022, "freqMul": 1.0, "wave": "sin" }
+        ]
+      },
+      "bones": {
+        "hips": {
+          "base": [1.46, 0, 0],
+          "waves": [
+            { "axis": "z", "amp": 0.08, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "spine": {
+          "base": [-0.18, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.09, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "chest": {
+          "base": [-0.22, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": -0.1, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "neck": { "base": [-0.26, 0, 0] },
+        "head": {
+          "base": [-0.46, 0, 0],
+          "waves": [
+            { "axis": "y", "amp": 0.08, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftUpperArm": {
+          "base": [-1.12, 0.24, -1.02],
+          "waves": [
+            { "axis": "x", "amp": -0.48, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightUpperArm": {
+          "base": [-1.12, -0.24, 1.02],
+          "waves": [
+            { "axis": "x", "amp": 0.48, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftLowerArm": {
+          "base": [0, -1.05, -0.12],
+          "waves": [
+            { "axis": "y", "amp": 0.34, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "rightLowerArm": {
+          "base": [0, 1.05, 0.12],
+          "waves": [
+            { "axis": "y", "amp": 0.34, "freqMul": 1.0, "wave": "sin" }
+          ]
+        },
+        "leftHand": { "base": [0.1, 0, 0.28] },
+        "rightHand": { "base": [0.1, 0, -0.28] },
+        "leftUpperLeg": {
+          "base": [-0.04, 0, 0.14],
+          "waves": [
+            { "axis": "x", "amp": -0.3, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "z", "amp": 0.1, "freqMul": 1.0, "wave": "posSin" }
+          ]
+        },
+        "rightUpperLeg": {
+          "base": [-0.04, 0, -0.14],
+          "waves": [
+            { "axis": "x", "amp": 0.3, "freqMul": 1.0, "wave": "sin" },
+            { "axis": "z", "amp": -0.1, "freqMul": 1.0, "wave": "negSin" }
+          ]
+        },
+        "leftLowerLeg": {
+          "base": [0.28, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.5, "freqMul": 1.0, "wave": "posSin" }
+          ]
+        },
+        "rightLowerLeg": {
+          "base": [0.28, 0, 0],
+          "waves": [
+            { "axis": "x", "amp": 0.5, "freqMul": 1.0, "wave": "negSin" }
+          ]
+        },
+        "leftFoot": { "base": [0.46, 0, 0] },
+        "rightFoot": { "base": [0.46, 0, 0] }
+      }
+    }
+  }
+}

@@ -22,6 +22,8 @@ import {
   VmcBonePose,
   VmcFrame,
 } from "./oscVmc";
+import { CharacterAnimator } from "./animations/CharacterAnimator";
+import { LocomotionInput } from "./animations/types";
 
 function createVrmLoader(): GLTFLoader {
   const loader = new GLTFLoader();
@@ -382,8 +384,8 @@ export class VrmAvatarController {
   private targetHipsPos: THREE.Vector3 | null = null;
   private targetBlends = new Map<string, number>();
 
-  // Local procedural fallback timer
-  private procTime = 0;
+  // Data-driven procedural animator & auto-blink timer
+  private animator = new CharacterAnimator();
   private blinkTimer = 2.0;
 
   // Voice lip-sync & expression debug state
@@ -631,6 +633,7 @@ export class VrmAvatarController {
       this.currentAction = null;
       this.vrmaPaused = false;
       this.vrmaName = "";
+      this.animator.reset("idle");
       this.vrm.humanoid.resetNormalizedPose();
       const hips = this.vrm.humanoid.getNormalizedBoneNode(VRMHumanBoneName.Hips);
       if (hips) hips.position.copy(this.restHipsPos);
@@ -718,15 +721,33 @@ export class VrmAvatarController {
   }
 
   /**
-   * Advances local animation (VRMA if loaded, otherwise procedural idle/walk + auto-blink)
+   * Advances local animation (VRMA if loaded, otherwise data-driven procedural locomotion + auto-blink)
    * and updates VRM internal constraints & spring bones.
    */
-  public updateLocal(dt: number, moveSpeed: number): void {
+  public updateLocal(dt: number, locomotion: LocomotionInput | number): void {
+    const input: LocomotionInput =
+      typeof locomotion === "number"
+        ? {
+            moveSpeed: locomotion,
+            isSprinting: locomotion > 5.0,
+            isGrounded: true,
+            verticalVelocity: 0,
+            justJumped: false,
+            justLanded: false,
+            posture: "stand",
+            lookPitch: this.lookPitch,
+          }
+        : {
+            ...locomotion,
+            lookPitch: locomotion.lookPitch ?? this.lookPitch,
+          };
+
     if (this.currentAction) {
       this.mixer.update(dt);
     } else {
-      this.updateProceduralPose(dt, moveSpeed);
+      this.animator.update(this.vrm, this.isVrm0, this.restHipsPos, dt, input);
     }
+    this.applyAutoBlink(dt);
     this.applyLipSync(dt);
     // Apply manual debug slider overrides on top so user can inspect & stream any expression live
     const expr = this.vrm.expressionManager;
@@ -736,6 +757,22 @@ export class VrmAvatarController {
       }
     }
     this.stepVrm(dt);
+  }
+
+  private applyAutoBlink(dt: number): void {
+    if (!this.autoBlinkEnabled || this.manualExpressions.has("blink")) {
+      return;
+    }
+    this.blinkTimer -= dt;
+    let blinkVal = 0;
+    if (this.blinkTimer <= 0) {
+      if (this.blinkTimer > -0.14) {
+        blinkVal = Math.sin(((0 - this.blinkTimer) / 0.14) * Math.PI);
+      } else {
+        this.blinkTimer = 2.4 + Math.random() * 2.8;
+      }
+    }
+    this.vrm.expressionManager?.setValue("blink", blinkVal);
   }
 
   private applyLipSync(dt: number): void {
@@ -751,74 +788,6 @@ export class VrmAvatarController {
     } else if (this.currentLipLevel > 0) {
       this.currentLipLevel = 0;
       this.vrm.expressionManager?.setValue("aa", 0);
-    }
-  }
-
-  private updateProceduralPose(dt: number, moveSpeed: number): void {
-    this.procTime += dt;
-    const walking = moveSpeed > 0.2;
-    const walkFreq = moveSpeed > 5.0 ? 10.5 : 7.2;
-    const amp = walking ? Math.min(0.65, moveSpeed * 0.13) : 0.0;
-    const phase = this.procTime * walkFreq;
-
-    // Canonical VRM 1.0 normalized bone axes (+Z forward, +Y up, left arm along +X).
-    // VRM 0.x normalized bones are rotated 180 deg around Y, so X and Z rotations negate.
-    const signXZ = this.isVrm0 ? -1 : 1;
-    const setEuler = (bone: VRMHumanBoneName, x: number, y: number, z: number) => {
-      const node = this.vrm.humanoid.getNormalizedBoneNode(bone);
-      if (node) node.rotation.set(x * signXZ, y, z * signXZ);
-    };
-
-    const breath = Math.sin(this.procTime * 2.2) * 0.025;
-    const hips = this.vrm.humanoid.getNormalizedBoneNode(VRMHumanBoneName.Hips);
-    if (hips) {
-      hips.position.set(
-        this.restHipsPos.x,
-        this.restHipsPos.y + (walking ? Math.abs(Math.sin(phase)) * 0.045 : breath * 0.25),
-        this.restHipsPos.z
-      );
-      hips.rotation.set(0, walking ? Math.sin(phase) * 0.06 : 0, 0);
-    }
-
-    setEuler(VRMHumanBoneName.Spine, breath * 0.6, 0, 0);
-    setEuler(VRMHumanBoneName.Chest, breath * 0.8, 0, 0);
-    const headPitch = THREE.MathUtils.clamp(this.lookPitch * 0.55, -0.6, 0.6);
-    setEuler(
-      VRMHumanBoneName.Head,
-      headPitch + Math.sin(this.procTime * 1.1) * 0.02,
-      Math.sin(this.procTime * 0.7) * 0.03,
-      0
-    );
-
-    // Relaxed natural arms down instead of T-pose:
-    // In VRM 1.0 (+X = left arm, +Z = forward), negative Z lowers left arm and positive Z lowers right arm.
-    const armSwing = Math.sin(phase) * amp;
-    setEuler(VRMHumanBoneName.LeftUpperArm, armSwing * 0.65, 0, -1.22);
-    setEuler(VRMHumanBoneName.RightUpperArm, -armSwing * 0.65, 0, 1.22);
-    setEuler(VRMHumanBoneName.LeftLowerArm, 0, walking ? -0.28 - Math.max(0, -armSwing) * 0.4 : -0.18, -0.06);
-    setEuler(VRMHumanBoneName.RightLowerArm, 0, walking ? 0.28 + Math.max(0, armSwing) * 0.4 : 0.18, 0.06);
-
-    // Walking legs (in VRM 1.0, negative X swings leg forward, positive X bends knee backward)
-    const legSwing = Math.sin(phase) * amp;
-    setEuler(VRMHumanBoneName.LeftUpperLeg, -legSwing, 0, 0);
-    setEuler(VRMHumanBoneName.RightUpperLeg, legSwing, 0, 0);
-    setEuler(VRMHumanBoneName.LeftLowerLeg, walking ? Math.max(0, -legSwing) * 1.1 : 0, 0, 0);
-    setEuler(VRMHumanBoneName.RightLowerLeg, walking ? Math.max(0, legSwing) * 1.1 : 0, 0, 0);
-    setEuler(VRMHumanBoneName.LeftFoot, 0, 0, 0);
-    setEuler(VRMHumanBoneName.RightFoot, 0, 0, 0);
-
-    // Auto blink (skipped if disabled or manually overridden)
-    if (this.autoBlinkEnabled && !this.manualExpressions.has("blink")) {
-      this.blinkTimer -= dt;
-      let blinkVal = 0;
-      if (this.blinkTimer <= 0) {
-        if (this.blinkTimer > -0.14) {
-          blinkVal = Math.sin(((0 - this.blinkTimer) / 0.14) * Math.PI);
-        } else {
-          this.blinkTimer = 2.4 + Math.random() * 2.8;
-        }
-      }
-      this.vrm.expressionManager?.setValue("blink", blinkVal);
     }
   }
 
