@@ -8,6 +8,7 @@ export const MSG_VOICE = 0x03;
 
 export const FLAG_VOICE_OPUS = 0x0001;
 export const FLAG_VOICE_PCM16 = 0x0002;
+export const FLAG_VMC_EXTERNAL_LOCAL = 0x0010;
 
 export interface Transform {
   pos: [number, number, number];

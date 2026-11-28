@@ -1258,6 +1258,8 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
   });
   world.setUserInputSuppressed(active && !takeover);
   world.setBotControlActive(active && !takeover);
+  world.setBotVmcBlendMode(st.config.vmcBlendMode);
+  voice.setOutputMuted(active && st.config.muteOutputAudio);
 }
 
 function readBotConfigFromInputs(): Partial<BotConfig> {
@@ -1918,6 +1920,12 @@ const bridge = new BridgeClient({
       sprint: Boolean(input.sprint),
       ttlMs: typeof input.ttlMs === "number" ? input.ttlMs : undefined,
     });
+  },
+  onBotVoiceRms(rms, speaking) {
+    world.setLocalSpeaking(rms, speaking);
+  },
+  onBotExternalVmc(oscBytes) {
+    world.applyLocalExternalVmc(oscBytes);
   },
 });
 

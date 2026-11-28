@@ -76,6 +76,7 @@ export class VoiceManager {
 
   private micActive = false;
   private muted = false;
+  private outputMuted = false;
   private mode: VoiceMode = "vad";
   private pttPressed = false;
   private vadThreshold = 0.018;
@@ -115,6 +116,19 @@ export class VoiceManager {
       this.vadHangoverFrames = 0;
       this.callbacks.onLocalActivity?.(0, false);
     }
+  }
+
+  public get isOutputMuted(): boolean {
+    return this.outputMuted;
+  }
+
+  /**
+   * Mutes or unmutes local speaker output on AudioListener while keeping
+   * handleRemoteVoice() RMS calculation active so VRM lip-sync works in headless/Bot mode.
+   */
+  public setOutputMuted(muted: boolean): void {
+    this.outputMuted = muted;
+    this.listener.setMasterVolume(muted ? 0 : 1);
   }
 
   public setMode(mode: VoiceMode): void {

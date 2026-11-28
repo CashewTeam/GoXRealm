@@ -12,6 +12,7 @@ import {
   encodeTransformFrame,
   encodeVmcFrame,
   encodeVoiceFrame,
+  FLAG_VMC_EXTERNAL_LOCAL,
   MSG_TRANSFORM,
   MSG_VMC_OSC,
   MSG_VOICE,
@@ -46,6 +47,8 @@ export interface BridgeHandlers {
   onDisconnected: (reason: string) => void;
   onBotStateChanged?: (status: BotRuntimeStatus) => void;
   onBotMoveInput?: (input: Record<string, unknown>) => void;
+  onBotVoiceRms?: (rms: number, speaking: boolean) => void;
+  onBotExternalVmc?: (oscBytes: Uint8Array) => void;
 }
 
 export type BridgeRpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -790,6 +793,12 @@ export class BridgeClient {
           case "bot_move_input":
             this.handlers.onBotMoveInput?.((env.data ?? {}) as Record<string, unknown>);
             break;
+          case "bot_voice_rms": {
+            const rms = typeof env.data?.rms === "number" ? env.data.rms : 0;
+            const speaking = Boolean(env.data?.speaking);
+            this.handlers.onBotVoiceRms?.(rms, speaking);
+            break;
+          }
         }
       } catch {
         // Ignore malformed text frames.
@@ -811,7 +820,11 @@ export class BridgeClient {
           decoded.payload.byteOffset,
           decoded.payload.byteLength
         );
-        this.handlers.onVmc(decoded.header.playerId, oscBytes);
+        if ((decoded.header.flags & FLAG_VMC_EXTERNAL_LOCAL) !== 0 || decoded.header.playerId === 0) {
+          this.handlers.onBotExternalVmc?.(oscBytes);
+        } else {
+          this.handlers.onVmc(decoded.header.playerId, oscBytes);
+        }
       } else if (decoded.header.msgType === MSG_VOICE) {
         const audioBytes = new Uint8Array(
           decoded.payload.buffer,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -185,6 +186,10 @@ func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 	mux.HandleFunc("POST /api/v1/bot/expression", g.handleExpressionPost)
 	mux.HandleFunc("POST /api/v1/bot/vrma", g.handleVrmaPost)
 	mux.HandleFunc("POST /api/v1/bot/chat", g.handleChatPost)
+	mux.HandleFunc("GET /api/v1/bot/voice/utterances", g.handleVoiceUtterancesGet)
+	mux.HandleFunc("GET /api/v1/bot/voice/utterances/{id}", g.handleVoiceUtteranceDownload)
+	mux.HandleFunc("POST /api/v1/bot/voice/speak", g.handleVoiceSpeakPost)
+	mux.HandleFunc("POST /api/v1/bot/voice/stop", g.handleVoiceStopPost)
 	mux.HandleFunc("/api/v1/bot/ws", g.handleBotWS)
 	g.mux = mux
 	return g
@@ -408,6 +413,36 @@ func (g *botAPIGateway) MarkPlayerSpeaking(playerID uint32) {
 	g.stateMu.Lock()
 	g.speakingUntil[playerID] = time.Now().Add(350 * time.Millisecond)
 	g.stateMu.Unlock()
+}
+
+func (g *botAPIGateway) PublishVoicePCM(playerID uint32, seq uint32, pcm []byte, rms float64) {
+	g.wsMu.Lock()
+	clients := make([]*botWSClient, 0, len(g.wsClients))
+	for c := range g.wsClients {
+		if c.wants("voice_pcm") {
+			clients = append(clients, c)
+		}
+	}
+	g.wsMu.Unlock()
+	if len(clients) == 0 {
+		return
+	}
+	msg := map[string]any{
+		"topic":     "voice_pcm",
+		"type":      "voice_pcm",
+		"timestamp": time.Now().UnixMilli(),
+		"data": map[string]any{
+			"playerId":    playerID,
+			"seq":         seq,
+			"sampleRate":  botVoiceSampleRate,
+			"channels":    1,
+			"rms":         math.Round(rms*10000) / 10000,
+			"pcm16Base64": base64.StdEncoding.EncodeToString(pcm),
+		},
+	}
+	for _, c := range clients {
+		c.sendJSON(msg)
+	}
 }
 
 func (g *botAPIGateway) registerTempVRMA(cleanPath string) string {
@@ -1183,6 +1218,116 @@ func (g *botAPIGateway) handleChatPost(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "text": text})
 }
 
+func (g *botAPIGateway) handleVoiceUtterancesGet(w http.ResponseWriter, r *http.Request) {
+	if g.bridge.botAudio == nil {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"utterances": []any{}})
+		return
+	}
+	list := g.bridge.botAudio.ListUtterances()
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"utterances": list})
+}
+
+func (g *botAPIGateway) handleVoiceUtteranceDownload(w http.ResponseWriter, r *http.Request) {
+	if g.bridge.botAudio == nil {
+		http.Error(w, "audio pipeline unavailable", http.StatusNotFound)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	wav, ok := g.bridge.botAudio.GetUtteranceWAV(id)
+	if !ok {
+		http.Error(w, "utterance not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
+	_, _ = w.Write(wav)
+}
+
+func (g *botAPIGateway) handleVoiceSpeakPost(w http.ResponseWriter, r *http.Request) {
+	if g.bridge.botAudio == nil {
+		writeBridgeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "audio pipeline unavailable"})
+		return
+	}
+	if !g.bridge.client.IsConnected() {
+		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected; call /api/v1/bot/session first"})
+		return
+	}
+	var req struct {
+		WavPath     string `json:"wavPath"`
+		WavBase64   string `json:"wavBase64"`
+		Pcm16Base64 string `json:"pcm16Base64"`
+		Interrupt   bool   `json:"interrupt"`
+	}
+	// Limit base64 JSON payload (~28 MB allows 20 MB WAV after base64 overhead)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 28<<20)).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	var (
+		pcm16 []byte
+		err   error
+	)
+	switch {
+	case strings.TrimSpace(req.WavPath) != "":
+		cleanPath, _, vErr := validateBotLocalFile(req.WavPath, []string{".wav"}, maxBotWAVFileSize)
+		if vErr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": vErr.Error()})
+			return
+		}
+		wavBytes, rErr := os.ReadFile(cleanPath)
+		if rErr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": rErr.Error()})
+			return
+		}
+		pcm16, err = decodeWAVToPCM16Mono16k(wavBytes)
+	case strings.TrimSpace(req.WavBase64) != "":
+		wavBytes, dErr := base64.StdEncoding.DecodeString(strings.TrimSpace(req.WavBase64))
+		if dErr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid wavBase64"})
+			return
+		}
+		if len(wavBytes) > maxBotWAVFileSize {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "wavBase64 exceeds 20 MB limit"})
+			return
+		}
+		pcm16, err = decodeWAVToPCM16Mono16k(wavBytes)
+	case strings.TrimSpace(req.Pcm16Base64) != "":
+		pcm16, err = base64.StdEncoding.DecodeString(strings.TrimSpace(req.Pcm16Base64))
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pcm16Base64"})
+			return
+		}
+		if len(pcm16) > maxBotWAVFileSize {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "pcm16Base64 exceeds 20 MB limit"})
+			return
+		}
+	default:
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "one of wavPath, wavBase64, or pcm16Base64 is required"})
+		return
+	}
+
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	durationMs, frames, qLen := g.bridge.botAudio.EnqueuePCM16(pcm16, req.Interrupt)
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"durationMs": durationMs,
+		"frames":     frames,
+		"queueLen":   qLen,
+		"interrupt":  req.Interrupt,
+	})
+}
+
+func (g *botAPIGateway) handleVoiceStopPost(w http.ResponseWriter, r *http.Request) {
+	if g.bridge.botAudio != nil {
+		g.bridge.botAudio.StopSpeaking()
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": true})
+}
+
 func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 	// Strict default origin policy (no InsecureSkipVerify) blocks cross-origin browser hijacking
 	// while still permitting direct loopback CLI/Python/Agent clients without an Origin header.
@@ -1236,16 +1381,24 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		if mt == websocket.MessageBinary {
+			if isValidVMCPacket(data) {
+				g.bridge.forwardExternalVMC(data)
+			}
+			continue
+		}
 		if mt == websocket.MessageText {
 			var msg struct {
-				Type  string         `json:"type"`
-				MoveX *float64       `json:"moveX"`
-				MoveZ *float64       `json:"moveZ"`
-				Yaw   *float64       `json:"yaw"`
-				Pitch *float64       `json:"pitch"`
-				Sprint bool          `json:"sprint"`
-				TTLMs *float64       `json:"ttlMs"`
-				Data  map[string]any `json:"data"`
+				Type        string         `json:"type"`
+				MoveX       *float64       `json:"moveX"`
+				MoveZ       *float64       `json:"moveZ"`
+				Yaw         *float64       `json:"yaw"`
+				Pitch       *float64       `json:"pitch"`
+				Sprint      bool           `json:"sprint"`
+				TTLMs       *float64       `json:"ttlMs"`
+				Pcm16Base64 string         `json:"pcm16Base64"`
+				Interrupt   bool           `json:"interrupt"`
+				Data        map[string]any `json:"data"`
 			}
 			if json.Unmarshal(data, &msg) != nil {
 				continue
@@ -1275,6 +1428,22 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				g.bridge.emitEvent("bot_move_input", payload)
+			case "voice_pcm":
+				if g.bridge.botAudio != nil && g.bridge.client.IsConnected() {
+					b64 := msg.Pcm16Base64
+					interrupt := msg.Interrupt
+					if b64 == "" && msg.Data != nil {
+						b64, _ = msg.Data["pcm16Base64"].(string)
+						if intr, ok := msg.Data["interrupt"].(bool); ok {
+							interrupt = intr
+						}
+					}
+					if b64 != "" {
+						if pcm, dErr := base64.StdEncoding.DecodeString(b64); dErr == nil && len(pcm) > 0 && len(pcm) <= maxBotWAVFileSize {
+							g.bridge.botAudio.EnqueuePCM16(pcm, interrupt)
+						}
+					}
+				}
 			}
 		}
 	}

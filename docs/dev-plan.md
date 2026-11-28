@@ -29,7 +29,7 @@
 | :--- | :--- | :--- | :---: |
 | **Phase 10** | 独立 `bot_config.json`、窗口级开关、双向 RPC 与后台驱动 | 独立的精简 `bot_config.json`；主页「Bot 自动化」窗口级开关与设置弹窗；局内 AI 托管条与人工接管；Go<->WebView 双向 RPC；后台 25Hz 保底驱动与省电渲染 | `[x]` 已完成 |
 | **Phase 11** | 自动化网关（HTTP REST + 流式 WS）与动作/表情控制 | `bot_api.go` 本机鉴权网关（`:25600`）；`BotController.ts` 实现寻路/跟随/注视/蹲趴跳/座位/VRMA/带时长表情与聊天订阅 | `[x]` 已完成 |
-| **Phase 12** | Go 无声卡语音管线（带防爆内存上限）与透传式 UDP VMC | 绕开本机声卡在 Go 层收发 `MsgVoice`（分轨 PCM + 25s 强切 VAD 分句 + 20ms 发声打断）；WebView 仅静默放音保留口型 RMS；UDP VMC 直透复用前端解码与 3 层混合 | `[ ]` 待开始 |
+| **Phase 12** | Go 无声卡语音管线（带防爆内存上限）与透传式 UDP VMC | 绕开本机声卡在 Go 层收发 `MsgVoice`（分轨 PCM + 25s 强切 VAD 分句 + 20ms 发声打断）；WebView 仅静默放音保留口型 RMS；UDP VMC 直透复用前端解码与 3 层混合 | `[x]` 已完成 |
 | **Phase 13** | 离屏纯净视觉感知与全链路验收 | 复用 `WebGLRenderTarget` 异步导出纯净 3D JPEG（带 3s 超时与视野玩家元数据）；单测、Python 示例与实机多窗验收 | `[ ]` 待开始 |
 | **Phase 14** | 精简内置 MCP Server（12 个高内聚 `vrm_bot_*` 工具） | 同网关 `POST /mcp`（Streamable HTTP JSON-RPC 2.0，零外部运行时依赖），提供 12 个高内聚工具直连 AI Agent 与一键复制配置 | `[ ]` 待开始 |
 
@@ -173,9 +173,9 @@ type BotConfig struct {
   - **Layer 2（表情与口型叠加）**：`调试滑条 > 自动化/VMC 表情 > 语音 RMS 口型 > 自动眨眼`。
 
 - **任务项**
-  - [ ] 实现 `src/client/desktop/bot_audio.go`：分轨 PCM、带 `25s` 强切与 `20 条/10MB` 上限的 VAD 分句、TTS 20ms 切片发声与打断，并补充单测。
-  - [ ] 在 `VoiceManager.ts` 增加 `setOutputMuted(true)` 保持远端嘴型正常动作；实现 `bot_vmc.go` 轻量校验透传。
-  - [ ] 扩展 `VrmAvatarController` 实现 Layer 0 / Layer 1 (`upper_body` & `full`) / Layer 2 混合与 400ms 超时平滑回退及单测。
+  - [x] 实现 `src/client/desktop/bot_audio.go`：分轨 PCM、带 `25s` 强切与 `20 条/10MB` 上限的 VAD 分句、TTS 20ms 切片发声与打断，并补充单测。
+  - [x] 在 `VoiceManager.ts` 增加 `setOutputMuted(true)` 保持远端嘴型正常动作；实现 `bot_vmc.go` 轻量校验透传。
+  - [x] 扩展 `VrmAvatarController` 实现 Layer 0 / Layer 1 (`upper_body` & `full`) / Layer 2 混合与 400ms 超时平滑回退及单测。
 
 ---
 

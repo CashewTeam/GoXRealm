@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { VRMFirstPerson } from "@pixiv/three-vrm";
 import { VRMAnimation } from "@pixiv/three-vrm-animation";
-import { PlayerState, Transform } from "../bridge/protocol";
+import { PlayerState, Transform, VmcBlendMode } from "../bridge/protocol";
 import { VoiceManager } from "../audio/VoiceManager";
 import { decodeVmcPacket } from "../vrm/oscVmc";
 import {
@@ -252,6 +252,7 @@ export class World {
   private botControlActive = false;
   private pendingBotJump = false;
   private botLookPitch = 0;
+  private vmcBlendMode: VmcBlendMode = "upper_body";
   private sunLight: THREE.DirectionalLight | null = null;
   private lastFrameAt = performance.now();
   private bgLastTickAt = performance.now();
@@ -1029,6 +1030,7 @@ export class World {
 
     const ctrl = new VrmAvatarController(vrm);
     ctrl.setupLocalFirstPerson();
+    ctrl.setExternalVmcBlendMode(this.vmcBlendMode);
     this.localRoot.add(vrm.scene);
     ctrl.resetSpringBones();
     this.localVrm = ctrl;
@@ -1251,6 +1253,17 @@ export class World {
     if (!remote) return;
     remote.targetPos.set(tf.pos[0], tf.pos[1], tf.pos[2]);
     remote.targetQuat.set(tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3]).normalize();
+  }
+
+  public setBotVmcBlendMode(mode: VmcBlendMode): void {
+    this.vmcBlendMode = mode === "full" ? "full" : "upper_body";
+    this.localVrm?.setExternalVmcBlendMode(this.vmcBlendMode);
+  }
+
+  public applyLocalExternalVmc(oscBytes: Uint8Array): void {
+    if (!this.localVrm) return;
+    const frame = decodeVmcPacket(oscBytes);
+    this.localVrm.applyLocalExternalVmcFrame(frame);
   }
 
   public applyRemoteVmc(playerId: number, oscBytes: Uint8Array): void {

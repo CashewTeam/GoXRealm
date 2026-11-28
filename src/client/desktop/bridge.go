@@ -75,6 +75,8 @@ type localBridge struct {
 	botAPIAddrOverride string
 	autoConnect        *botAutoConnect
 	botGateway         *botAPIGateway
+	botAudio           *botAudioPipeline
+	botVMC             *botVMCReceiver
 
 	rpcMu      sync.Mutex
 	rpcPending map[string]chan rpcResponse
@@ -190,6 +192,21 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		wsConns:            make(map[*bridgeWS]struct{}),
 	}
 	b.botGateway = newBotAPIGateway(b)
+	b.botAudio = newBotAudioPipeline(botAudioOptions{
+		OnLocalRMSFn: func(rms float64, speaking bool) {
+			b.emitEvent("bot_voice_rms", map[string]any{
+				"rms":      rms,
+				"speaking": speaking,
+			})
+		},
+		OnVoicePCMFn: func(playerID uint32, seq uint32, pcm []byte, rms float64) {
+			b.botGateway.PublishVoicePCM(playerID, seq, pcm, rms)
+		},
+		OnUtteranceFn: func(meta botUtteranceMeta) {
+			b.botGateway.PublishEvent("voice_utterance", "voice_utterance", meta)
+		},
+	})
+	b.botVMC = newBotVMCReceiver(b.forwardExternalVMC)
 	b.client = clientcore.NewClient(clientcore.Callbacks{
 		OnConnected: func(welcome protocol.WelcomeData) {
 			b.botGateway.PublishEvent("lifecycle", "connected", map[string]any{
@@ -237,6 +254,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.botGateway.PublishEvent("lifecycle", "server_error", ev)
 		},
 		OnDisconnected: func(err error) {
+			b.botAudio.StopSpeaking()
 			msg := ""
 			if err != nil {
 				msg = err.Error()
@@ -244,13 +262,25 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.emitEvent("disconnected", map[string]string{"reason": msg})
 			b.botGateway.PublishEvent("lifecycle", "disconnected", map[string]string{"reason": msg})
 		},
-		OnBinaryFrame: func(hdr protocol.BinaryHeader, rawFrame []byte, _ []byte) {
+		OnBinaryFrame: func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte) {
 			if hdr.MsgType == protocol.MsgVoice {
 				b.botGateway.MarkPlayerSpeaking(hdr.PlayerID)
+				if b.isBotActive() {
+					b.botAudio.IngestRemoteVoice(hdr.PlayerID, hdr.SeqNum, hdr.Flags, payload)
+				}
 			}
 			b.broadcastBinary(rawFrame)
 		},
 	})
+	b.botAudio.sendVoiceFn = b.client.SendVoice
+	b.botAudio.lookupPlayerNameFn = func(playerID uint32) string {
+		for _, p := range b.client.Players() {
+			if p.PlayerID == playerID {
+				return p.Name
+			}
+		}
+		return ""
+	}
 	var embCfg clientcore.EmbeddedServerConfig
 	if store.EmbeddedServer != nil {
 		embCfg = *store.EmbeddedServer
@@ -375,12 +405,27 @@ func (b *localBridge) Start() (string, error) {
 			_ = srv.Close()
 			return "", err
 		}
+		b.botAudio.Start()
+		if cfg := b.botConfigCopy(); cfg.VmcUdpEnabled {
+			if _, err := b.botVMC.Start(cfg.VmcUdpAddr); err != nil {
+				_ = b.botGateway.Stop()
+				b.botAudio.Stop()
+				_ = srv.Close()
+				return "", err
+			}
+		}
 	}
 
 	return b.addr, nil
 }
 
 func (b *localBridge) Stop() {
+	if b.botVMC != nil {
+		_ = b.botVMC.Stop()
+	}
+	if b.botAudio != nil {
+		b.botAudio.Stop()
+	}
 	if b.botGateway != nil {
 		_ = b.botGateway.Stop()
 	}
@@ -1301,6 +1346,26 @@ func (b *localBridge) botAuthToken() string {
 	return b.botConfig.AuthToken
 }
 
+func (b *localBridge) botConfigCopy() clientcore.BotConfig {
+	b.botMu.RLock()
+	defer b.botMu.RUnlock()
+	return b.botConfig
+}
+
+func (b *localBridge) forwardExternalVMC(rawOSC []byte) {
+	if !isValidVMCPacket(rawOSC) {
+		return
+	}
+	frame := protocol.EncodeBinaryFrame(protocol.BinaryHeader{
+		Version:  protocol.ProtocolVersion,
+		MsgType:  protocol.MsgVMCOSC,
+		Flags:    flagBridgeExternalVMC,
+		PlayerID: 0,
+		SeqNum:   0,
+	}, rawOSC)
+	b.broadcastBinary(frame)
+}
+
 func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
 	b.wsMu.Lock()
 	rpcReady := len(b.wsConns) > 0
@@ -1398,7 +1463,13 @@ func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request
 		cfg.VmcUdpEnabled = *req.VmcUdpEnabled
 	}
 	if req.VmcUdpAddr != nil {
-		cfg.VmcUdpAddr = *req.VmcUdpAddr
+		normVmcAddr, err := validateLoopbackListenAddr(*req.VmcUdpAddr)
+		if err != nil {
+			b.botMu.Unlock()
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cfg.VmcUdpAddr = normVmcAddr
 	}
 	if req.VmcBlendMode != nil {
 		cfg.VmcBlendMode = *req.VmcBlendMode
@@ -1434,6 +1505,25 @@ func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if active && b.botVMC != nil {
+		if !cfg.VmcUdpEnabled {
+			_ = b.botVMC.Stop()
+		} else if !prevCfg.VmcUdpEnabled || cfg.VmcUdpAddr != prevCfg.VmcUdpAddr || !b.botVMC.IsRunning() {
+			_ = b.botVMC.Stop()
+			if _, err := b.botVMC.Start(cfg.VmcUdpAddr); err != nil {
+				b.botMu.Lock()
+				b.botConfig = prevCfg
+				_ = clientcore.SaveBotConfig(b.botConfigPath, prevCfg)
+				b.botMu.Unlock()
+				if prevCfg.VmcUdpEnabled {
+					_, _ = b.botVMC.Start(prevCfg.VmcUdpAddr)
+				}
+				writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+	}
+
 	snap := b.botStatusSnapshot()
 	b.emitEvent("bot_state_changed", snap)
 	writeBridgeJSON(w, http.StatusOK, snap)
@@ -1455,10 +1545,29 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if b.botAudio != nil {
+			b.botAudio.Start()
+		}
+		if cfg := b.botConfigCopy(); cfg.VmcUdpEnabled && b.botVMC != nil && !b.botVMC.IsRunning() {
+			if _, err := b.botVMC.Start(cfg.VmcUdpAddr); err != nil {
+				_ = b.botGateway.Stop()
+				if b.botAudio != nil {
+					b.botAudio.Stop()
+				}
+				writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+		}
 		b.botMu.Lock()
 		b.botActive = true
 		b.botMu.Unlock()
 	} else {
+		if b.botVMC != nil {
+			_ = b.botVMC.Stop()
+		}
+		if b.botAudio != nil {
+			b.botAudio.Stop()
+		}
 		if b.botGateway != nil {
 			_ = b.botGateway.Stop()
 		}

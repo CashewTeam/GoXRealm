@@ -25,6 +25,8 @@ import {
 import { CharacterAnimator } from "./animations/CharacterAnimator";
 import { LocomotionInput } from "./animations/types";
 import { BotExpressionMixer } from "../bot/BotController";
+import { ExternalVmcBlender } from "./ExternalVmcBlender";
+import { VmcBlendMode } from "../bridge/protocol";
 
 function createVrmLoader(): GLTFLoader {
   const loader = new GLTFLoader();
@@ -398,6 +400,7 @@ export class VrmAvatarController {
   private currentLipLevel = 0;
   private manualExpressions = new Map<string, number>();
   private botExpressionMixer = new BotExpressionMixer();
+  private externalVmcBlender = new ExternalVmcBlender();
   private lastSentBlends = new Map<string, number>();
   private firstPersonSetupDone = false;
   private hasFirstPersonAnnotations = false;
@@ -754,9 +757,19 @@ export class VrmAvatarController {
     return this.botExpressionMixer.getActiveSnapshot();
   }
 
+  public setExternalVmcBlendMode(mode: VmcBlendMode): void {
+    this.externalVmcBlender.setBlendMode(mode);
+  }
+
+  public applyLocalExternalVmcFrame(frame: VmcFrame): void {
+    this.externalVmcBlender.applyFrame(frame, this.isVrm0);
+  }
+
   /**
-   * Advances local animation (VRMA if loaded, otherwise data-driven procedural locomotion + auto-blink)
-   * and updates VRM internal constraints & spring bones.
+   * Advances local animation across 3 layers:
+   * Layer 0 (VRMA / CharacterAnimator) -> Layer 1 (External VMC upper_body/full)
+   * -> Layer 2 (manual debug > automated Bot expression > VMC blend > lip-sync > auto-blink)
+   * and updates VRM internal constraints & SpringBones.
    */
   public updateLocal(dt: number, locomotion: LocomotionInput | number): void {
     const input: LocomotionInput =
@@ -776,6 +789,7 @@ export class VrmAvatarController {
             lookPitch: locomotion.lookPitch ?? this.lookPitch,
           };
 
+    // Layer 0: Base locomotion / VRMA clip
     if (this.currentAction) {
       this.mixer.update(dt);
       if (!this.vrmaPaused && !this.currentAction.isRunning()) {
@@ -784,14 +798,39 @@ export class VrmAvatarController {
     } else {
       this.animator.update(this.vrm, this.isVrm0, this.restHipsPos, dt, input);
     }
+
+    // Layer 1: External UDP/WS VMC override (with 400ms timeout + 0.25s Smoothstep fallback)
+    const extVmc = this.externalVmcBlender.applyToVrm(this.vrm, dt);
+
+    // Layer 2: Layered facial expressions & lip-sync
     this.applyAutoBlink(dt);
     this.applyLipSync(dt);
 
     const expr = this.vrm.expressionManager;
     const botExpr = this.botExpressionMixer.update(dt);
     if (expr) {
+      for (const name of extVmc.clearedBlends) {
+        if (
+          !this.manualExpressions.has(name) &&
+          !botExpr.values.has(name) &&
+          name !== "aa" &&
+          name !== "blink"
+        ) {
+          expr.setValue(name, 0);
+        }
+      }
+      for (const [name, val] of extVmc.blends.entries()) {
+        if (!this.manualExpressions.has(name) && !botExpr.values.has(name)) {
+          expr.setValue(name, val);
+        }
+      }
       for (const name of botExpr.cleared) {
-        if (!this.manualExpressions.has(name) && name !== "aa" && name !== "blink") {
+        if (
+          !this.manualExpressions.has(name) &&
+          !extVmc.blends.has(name) &&
+          name !== "aa" &&
+          name !== "blink"
+        ) {
           expr.setValue(name, 0);
         }
       }
