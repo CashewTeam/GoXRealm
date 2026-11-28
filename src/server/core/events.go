@@ -44,15 +44,18 @@ type PlayerSnapshot struct {
 	UUID       string              `json:"uuid"`
 	Name       string              `json:"name"`
 	ClientType protocol.ClientType `json:"clientType"`
+	IsAdmin    bool                `json:"isAdmin"`
+	SeatIndex  int                 `json:"seatIndex"`
 	AvatarHash string              `json:"avatarHash"`
 	JoinedAt   time.Time           `json:"joinedAt"`
 }
 
 type RoomSnapshot struct {
-	RoomID     uint32           `json:"roomId"`
-	Name       string           `json:"name"`
-	MaxPlayers int              `json:"maxPlayers"`
-	Players    []PlayerSnapshot `json:"players"`
+	RoomID     uint32                  `json:"roomId"`
+	Name       string                  `json:"name"`
+	LayoutType protocol.RoomLayoutType `json:"layoutType"`
+	MaxPlayers int                     `json:"maxPlayers"`
+	Players    []PlayerSnapshot        `json:"players"`
 }
 
 type eventBus struct {

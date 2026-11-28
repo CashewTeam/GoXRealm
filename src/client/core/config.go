@@ -110,20 +110,22 @@ func (s *SavedServer) Normalize() {
 
 // EmbeddedServerConfig holds settings for the client's built-in VRM server.
 type EmbeddedServerConfig struct {
-	ServerName         string  `json:"serverName"`
-	Port               int     `json:"port"`
-	MaxPlayers         int     `json:"maxPlayers"`
-	RoomPassword       string  `json:"roomPassword"`
-	VoiceMaxDistance   float32 `json:"voiceMaxDistance"`
-	EnableLANDiscovery bool    `json:"enableLanDiscovery"`
-	AvatarCacheTTLDays int     `json:"avatarCacheTtlDays"`
+	ServerName         string                  `json:"serverName"`
+	Port               int                     `json:"port"`
+	MaxPlayers         int                     `json:"maxPlayers"`
+	DefaultRoomLayout  protocol.RoomLayoutType `json:"defaultRoomLayout"`
+	RoomPassword       string                  `json:"roomPassword"`
+	VoiceMaxDistance   float32                 `json:"voiceMaxDistance"`
+	EnableLANDiscovery bool                    `json:"enableLanDiscovery"`
+	AvatarCacheTTLDays int                     `json:"avatarCacheTtlDays"`
 }
 
 func DefaultEmbeddedServerConfig() EmbeddedServerConfig {
 	return EmbeddedServerConfig{
 		ServerName:         "VRMLan Embedded",
 		Port:               25545,
-		MaxPlayers:         32,
+		MaxPlayers:         7,
+		DefaultRoomLayout:  protocol.RoomLayoutRound,
 		EnableLANDiscovery: true,
 		AvatarCacheTTLDays: 7,
 	}
@@ -141,6 +143,7 @@ func (c *EmbeddedServerConfig) Normalize() {
 	if c.MaxPlayers <= 0 {
 		c.MaxPlayers = def.MaxPlayers
 	}
+	c.DefaultRoomLayout = protocol.NormalizeRoomLayout(c.DefaultRoomLayout)
 	if c.VoiceMaxDistance < 0 {
 		c.VoiceMaxDistance = 0
 	}

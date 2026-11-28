@@ -5,20 +5,24 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"vrmlanserver/src/shared/protocol"
 )
 
 const (
 	ServerVersion     = "0.2.0-phase5"
 	DefaultPort       = 25545
 	DefaultListenAddr = ":25545"
+	DefaultMaxPlayers = 7
 )
 
 // Config holds persistent server configuration (saved as config.json).
 type Config struct {
-	ServerName          string  `json:"serverName"`
-	ListenAddr          string  `json:"listenAddr"`
-	MaxPlayers          int     `json:"maxPlayers"`
-	RoomPassword        string  `json:"roomPassword"`
+	ServerName          string                  `json:"serverName"`
+	ListenAddr          string                  `json:"listenAddr"`
+	MaxPlayers          int                     `json:"maxPlayers"`
+	DefaultRoomLayout   protocol.RoomLayoutType `json:"defaultRoomLayout"`
+	RoomPassword        string                  `json:"roomPassword"`
 	AvatarCacheDir      string  `json:"avatarCacheDir"`
 	MaxAvatarBytes      int64   `json:"maxAvatarBytes"`
 	MaxCacheBytes       int64   `json:"maxCacheBytes"`
@@ -26,6 +30,7 @@ type Config struct {
 	HeartbeatTimeoutSec int     `json:"heartbeatTimeoutSec"`
 	VoiceMaxDistance    float32 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
 	EnableLANDiscovery  bool    `json:"enableLanDiscovery"`
+	AdminUUIDs          []string `json:"adminUuids,omitempty"`
 	TLSCertFile         string  `json:"tlsCertFile,omitempty"`
 	TLSKeyFile          string  `json:"tlsKeyFile,omitempty"`
 }
@@ -34,7 +39,8 @@ func DefaultConfig() Config {
 	return Config{
 		ServerName:          "VRMLanServer",
 		ListenAddr:          DefaultListenAddr,
-		MaxPlayers:          32,
+		MaxPlayers:          DefaultMaxPlayers,
+		DefaultRoomLayout:   protocol.RoomLayoutRound,
 		RoomPassword:        "",
 		AvatarCacheDir:      "./cache/avatars",
 		MaxAvatarBytes:      100 * 1024 * 1024,      // 100 MB
@@ -57,6 +63,7 @@ func (c *Config) Normalize() {
 	if c.MaxPlayers <= 0 {
 		c.MaxPlayers = def.MaxPlayers
 	}
+	c.DefaultRoomLayout = protocol.NormalizeRoomLayout(c.DefaultRoomLayout)
 	if c.AvatarCacheDir == "" {
 		c.AvatarCacheDir = def.AvatarCacheDir
 	}
@@ -71,6 +78,22 @@ func (c *Config) Normalize() {
 	}
 	if c.HeartbeatTimeoutSec <= 0 {
 		c.HeartbeatTimeoutSec = def.HeartbeatTimeoutSec
+	}
+	if len(c.AdminUUIDs) > 0 {
+		seen := make(map[string]struct{}, len(c.AdminUUIDs))
+		cleaned := make([]string, 0, len(c.AdminUUIDs))
+		for _, raw := range c.AdminUUIDs {
+			u := protocol.NormalizeUUID(raw)
+			if u == "" {
+				continue
+			}
+			if _, dup := seen[u]; dup {
+				continue
+			}
+			seen[u] = struct{}{}
+			cleaned = append(cleaned, u)
+		}
+		c.AdminUUIDs = cleaned
 	}
 }
 

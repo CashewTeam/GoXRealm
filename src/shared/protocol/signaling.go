@@ -38,10 +38,11 @@ type HelloData struct {
 }
 
 type RoomInfo struct {
-	RoomID      uint32 `json:"roomId"`
-	Name        string `json:"name"`
-	PlayerCount int    `json:"playerCount,omitempty"`
-	MaxPlayers  int    `json:"maxPlayers,omitempty"`
+	RoomID      uint32         `json:"roomId"`
+	Name        string         `json:"name"`
+	LayoutType  RoomLayoutType `json:"layoutType"`
+	PlayerCount int            `json:"playerCount,omitempty"`
+	MaxPlayers  int            `json:"maxPlayers,omitempty"`
 }
 
 type PlayerState struct {
@@ -49,6 +50,8 @@ type PlayerState struct {
 	UUID            string     `json:"uuid"`
 	Name            string     `json:"name"`
 	ClientType      ClientType `json:"clientType"`
+	IsAdmin         bool       `json:"isAdmin,omitempty"`
+	SeatIndex       int        `json:"seatIndex,omitempty"`
 	AvatarHash      string     `json:"avatarHash"`
 	AvatarEncrypted bool       `json:"avatarEncrypted,omitempty"`
 	AvatarIV        string     `json:"avatarIv,omitempty"`
@@ -56,12 +59,15 @@ type PlayerState struct {
 }
 
 type WelcomeData struct {
-	PlayerID     uint32        `json:"playerId"`
-	UUID         string        `json:"uuid"`
-	ServerPubKey string        `json:"serverPubKey,omitempty"`
-	RoomKeyEnc   string        `json:"roomKeyEnc,omitempty"`
-	Room         RoomInfo      `json:"room"`
-	Players      []PlayerState `json:"players"`
+	PlayerID       uint32        `json:"playerId"`
+	UUID           string        `json:"uuid"`
+	IsAdmin        bool          `json:"isAdmin,omitempty"`
+	ServerPubKey   string        `json:"serverPubKey,omitempty"`
+	RoomKeyEnc     string        `json:"roomKeyEnc,omitempty"`
+	Room           RoomInfo      `json:"room"`
+	SeatIndex      int           `json:"seatIndex,omitempty"`
+	SpawnTransform Transform     `json:"spawnTransform"`
+	Players        []PlayerState `json:"players"`
 }
 
 type PlayerJoinData = PlayerState
@@ -130,8 +136,9 @@ type RoomsResponse struct {
 }
 
 type RoomCreateRequest struct {
-	Name       string `json:"name"`
-	MaxPlayers int    `json:"maxPlayers,omitempty"`
+	Name       string          `json:"name"`
+	MaxPlayers int             `json:"maxPlayers,omitempty"`
+	LayoutType *RoomLayoutType `json:"layoutType,omitempty"`
 }
 
 type RoomSwitchRequest struct {
@@ -139,9 +146,43 @@ type RoomSwitchRequest struct {
 }
 
 type RoomSwitchedData struct {
-	Room       RoomInfo      `json:"room"`
-	Players    []PlayerState `json:"players"`
-	RoomKeyEnc string        `json:"roomKeyEnc,omitempty"`
+	Room           RoomInfo      `json:"room"`
+	SeatIndex      int           `json:"seatIndex,omitempty"`
+	SpawnTransform Transform     `json:"spawnTransform"`
+	Players        []PlayerState `json:"players"`
+	RoomKeyEnc     string        `json:"roomKeyEnc,omitempty"`
+}
+
+type SeatSelectRequest struct {
+	SeatIndex int `json:"seatIndex"`
+}
+
+type SeatUpdatedData struct {
+	PlayerID  uint32    `json:"playerId"`
+	SeatIndex int       `json:"seatIndex"`
+	Transform Transform `json:"transform"`
+}
+
+type RoomLayoutUpdateRequest struct {
+	LayoutType RoomLayoutType `json:"layoutType"`
+}
+
+type PlayerSeatAssignment struct {
+	PlayerID  uint32    `json:"playerId"`
+	SeatIndex int       `json:"seatIndex"`
+	Transform Transform `json:"transform"`
+}
+
+type RoomLayoutUpdatedData struct {
+	RoomID     uint32                 `json:"roomId"`
+	LayoutType RoomLayoutType         `json:"layoutType"`
+	Seats      []PlayerSeatAssignment `json:"seats"`
+}
+
+type PlayerRoleUpdatedData struct {
+	PlayerID uint32 `json:"playerId"`
+	UUID     string `json:"uuid,omitempty"`
+	IsAdmin  bool   `json:"isAdmin"`
 }
 
 type DiscoveryInfo struct {

@@ -58,6 +58,15 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 		t.Fatalf("expected 1 player in lobby snapshot, got online=%d rooms=%+v", snap.Status.OnlinePlayers, snap.Rooms)
 	}
 
+	// Standalone server UI can promote/revoke player as admin live and persist adminUuids
+	if err := ctrl.SetPlayerAdmin(cli.PlayerUUID(), true); err != nil {
+		t.Fatalf("set player admin: %v", err)
+	}
+	snap = ctrl.Snapshot()
+	if !snap.Rooms[0].Players[0].IsAdmin || len(snap.Config.AdminUUIDs) != 1 {
+		t.Fatalf("expected promoted player admin in snapshot & config, got player=%+v admins=%+v", snap.Rooms[0].Players[0], snap.Config.AdminUUIDs)
+	}
+
 	// Render all 3 MyGo Native UI tabs headlessly via ui.NewTester to verify zero layout/runtime panics
 	// and verify Snapshot()+View() stays fast (no per-frame OS syscalls like net.Interfaces).
 	app := NewServerApp(ctrl)
@@ -70,6 +79,13 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("15 UI frames took too long (%v); check for blocking syscalls in View()", elapsed)
+	}
+
+	if err := ctrl.SetPlayerAdmin(cli.PlayerUUID(), false); err != nil {
+		t.Fatalf("revoke player admin: %v", err)
+	}
+	if ctrl.Snapshot().Rooms[0].Players[0].IsAdmin || len(ctrl.Snapshot().Config.AdminUUIDs) != 0 {
+		t.Fatal("expected admin permission revoked")
 	}
 
 	// Verify restart cleanly applies updated config

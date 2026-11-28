@@ -3,6 +3,7 @@ package core_test
 import (
 	"bytes"
 	"context"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -746,5 +747,185 @@ func TestSavedServerListPersistence(t *testing.T) {
 	reloadedEmpty, err := clientcore.LoadOrCreateProfileStore(cfgPath)
 	if err != nil || len(reloadedEmpty.Servers) != 0 {
 		t.Fatalf("expected empty server list to persist, got %+v err=%v", reloadedEmpty.Servers, err)
+	}
+}
+
+func TestSeatingAssignmentSwitchAndLayoutUpdate(t *testing.T) {
+	cfg := servercore.DefaultConfig()
+	if cfg.MaxPlayers != 7 {
+		t.Fatalf("expected default server MaxPlayers=7, got %d", cfg.MaxPlayers)
+	}
+	if emb := clientcore.DefaultEmbeddedServerConfig(); emb.MaxPlayers != 7 {
+		t.Fatalf("expected default embedded server MaxPlayers=7, got %d", emb.MaxPlayers)
+	}
+
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AvatarCacheDir = t.TempDir()
+	cfg.EnableLANDiscovery = false
+	srv := servercore.NewServer(cfg)
+	gw := transport.NewServer(srv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	defer gw.Stop(context.Background())
+
+	seatCh1 := make(chan protocol.SeatUpdatedData, 4)
+	layoutCh1 := make(chan protocol.RoomLayoutUpdatedData, 4)
+	roleCh1 := make(chan protocol.PlayerRoleUpdatedData, 4)
+	errCh1 := make(chan protocol.ErrorData, 4)
+	c1 := clientcore.NewClient(clientcore.Callbacks{
+		OnSeatUpdated:       func(ev protocol.SeatUpdatedData) { seatCh1 <- ev },
+		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) { layoutCh1 <- ev },
+		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) { roleCh1 <- ev },
+		OnServerError:       func(ev protocol.ErrorData) { errCh1 <- ev },
+	})
+	_ = c1.SetAvatarCacheDir(t.TempDir())
+	defer c1.Disconnect()
+
+	errCh2 := make(chan protocol.ErrorData, 4)
+	c2 := clientcore.NewClient(clientcore.Callbacks{
+		OnServerError: func(ev protocol.ErrorData) { errCh2 <- ev },
+	})
+	_ = c2.SetAvatarCacheDir(t.TempDir())
+	defer c2.Disconnect()
+
+	w1, err := c1.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "SeatAlice",
+		ClientType: protocol.ClientTypeDesktop,
+	})
+	if err != nil {
+		t.Fatalf("c1 connect: %v", err)
+	}
+	if w1.SeatIndex != 1 || math.Abs(float64(w1.SpawnTransform.Pos[0])+1.875) > 1e-3 {
+		t.Fatalf("expected c1 at Round seat #1 (-1.875,0,0), got seat=#%d tf=%+v", w1.SeatIndex, w1.SpawnTransform)
+	}
+
+	w2, err := c2.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "SeatBob",
+		ClientType: protocol.ClientTypeDesktop,
+	})
+	if err != nil {
+		t.Fatalf("c2 connect: %v", err)
+	}
+	if w2.SeatIndex != 2 || math.Abs(float64(w2.SpawnTransform.Pos[0])-1.875) > 1e-3 {
+		t.Fatalf("expected c2 at Round seat #2 (+1.875,0,0), got seat=#%d tf=%+v", w2.SeatIndex, w2.SpawnTransform)
+	}
+
+	// Disconnect c2 -> seat #2 becomes available; next client reuses seat #2
+	c2.Disconnect()
+	time.Sleep(80 * time.Millisecond)
+
+	c2b := clientcore.NewClient(clientcore.Callbacks{
+		OnServerError: func(ev protocol.ErrorData) { errCh2 <- ev },
+	})
+	_ = c2b.SetAvatarCacheDir(t.TempDir())
+	defer c2b.Disconnect()
+	w2b, err := c2b.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "SeatCharlie",
+		ClientType: protocol.ClientTypeDesktop,
+	})
+	if err != nil || w2b.SeatIndex != 2 {
+		t.Fatalf("expected vacated seat #2 reused, got seat=#%d err=%v", w2b.SeatIndex, err)
+	}
+
+	// c2b cannot move onto occupied seat #1 -> receives SEAT_SELECT_FAILED
+	if err := c2b.SelectSeat(1); err != nil {
+		t.Fatalf("send select seat 1: %v", err)
+	}
+	select {
+	case srvErr := <-errCh2:
+		if srvErr.Code != "SEAT_SELECT_FAILED" {
+			t.Fatalf("expected SEAT_SELECT_FAILED, got %+v", srvErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for occupied seat rejection")
+	}
+
+	// c1 moves to empty seat #5 -> c1 moves and broadcast updates seat index + position
+	if err := c1.SelectSeat(5); err != nil {
+		t.Fatalf("c1 select seat 5: %v", err)
+	}
+	select {
+	case ev := <-seatCh1:
+		if ev.PlayerID != w1.PlayerID || ev.SeatIndex != 5 || c1.SeatIndex() != 5 {
+			t.Fatalf("unexpected seat_updated event: %+v clientSeat=%d", ev, c1.SeatIndex())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for seat_updated")
+	}
+
+	// Non-admin c1 cannot change room layout -> must receive FORBIDDEN
+	if c1.IsAdmin() {
+		t.Fatal("expected c1 not to be admin initially")
+	}
+	if err := c1.UpdateRoomLayout(protocol.RoomLayoutSideBySide); err != nil {
+		t.Fatalf("send non-admin room layout update: %v", err)
+	}
+	select {
+	case srvErr := <-errCh1:
+		if srvErr.Code != "FORBIDDEN" {
+			t.Fatalf("expected FORBIDDEN for non-admin layout update, got %+v", srvErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for non-admin FORBIDDEN error")
+	}
+
+	// Grant admin to c1 live -> receives player_role_updated and can switch layout
+	if !srv.SetAdmin(w1.UUID, true) {
+		t.Fatal("srv.SetAdmin failed")
+	}
+	select {
+	case roleEv := <-roleCh1:
+		if !roleEv.IsAdmin || !c1.IsAdmin() {
+			t.Fatalf("expected c1 to become admin, ev=%+v isAdmin=%v", roleEv, c1.IsAdmin())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for player_role_updated")
+	}
+
+	// Switch layout to Side by side (1) -> all seats recomputed
+	if err := c1.UpdateRoomLayout(protocol.RoomLayoutSideBySide); err != nil {
+		t.Fatalf("update room layout: %v", err)
+	}
+	select {
+	case ev := <-layoutCh1:
+		if ev.LayoutType != protocol.RoomLayoutSideBySide || len(ev.Seats) != 2 {
+			t.Fatalf("unexpected layout update: %+v", ev)
+		}
+		if math.Abs(float64(c1.SpawnTransform().Pos[0])-1.92) > 1e-3 {
+			t.Fatalf("expected c1 at seat #5 in Side by side (x=1.92), got %+v", c1.SpawnTransform())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for room_layout_updated")
+	}
+
+	// Revoke admin from c1 live -> subsequent layout switch is forbidden again
+	if !srv.SetAdmin(w1.UUID, false) {
+		t.Fatal("srv.SetAdmin revoke failed")
+	}
+	select {
+	case roleEv := <-roleCh1:
+		if roleEv.IsAdmin || c1.IsAdmin() {
+			t.Fatalf("expected c1 admin revoked, ev=%+v isAdmin=%v", roleEv, c1.IsAdmin())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for admin revoke event")
+	}
+	if err := c1.UpdateRoomLayout(protocol.RoomLayoutRound); err != nil {
+		t.Fatalf("send revoked layout update: %v", err)
+	}
+	select {
+	case srvErr := <-errCh1:
+		if srvErr.Code != "FORBIDDEN" {
+			t.Fatalf("expected FORBIDDEN after admin revoke, got %+v", srvErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FORBIDDEN after admin revoke")
 	}
 }

@@ -33,30 +33,36 @@ type ConnectOptions struct {
 
 // Callbacks receives asynchronous events from Client. All handlers are optional.
 type Callbacks struct {
-	OnConnected    func(welcome protocol.WelcomeData)
-	OnDisconnected func(err error)
-	OnPlayerJoin   func(p protocol.PlayerState)
-	OnPlayerLeave  func(ev protocol.PlayerLeaveData)
-	OnAvatarUpdate func(ev protocol.AvatarUpdatedData)
-	OnRoomSwitched func(ev protocol.RoomSwitchedData)
-	OnChat         func(msg protocol.ChatBroadcastData)
-	OnBinaryFrame  func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
-	OnPong         func(rttMs int64)
-	OnServerError  func(ev protocol.ErrorData)
+	OnConnected         func(welcome protocol.WelcomeData)
+	OnDisconnected      func(err error)
+	OnPlayerJoin        func(p protocol.PlayerState)
+	OnPlayerLeave       func(ev protocol.PlayerLeaveData)
+	OnAvatarUpdate      func(ev protocol.AvatarUpdatedData)
+	OnRoomSwitched      func(ev protocol.RoomSwitchedData)
+	OnSeatUpdated       func(ev protocol.SeatUpdatedData)
+	OnRoomLayoutUpdated func(ev protocol.RoomLayoutUpdatedData)
+	OnPlayerRoleUpdated func(ev protocol.PlayerRoleUpdatedData)
+	OnChat              func(msg protocol.ChatBroadcastData)
+	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
+	OnPong              func(rttMs int64)
+	OnServerError       func(ev protocol.ErrorData)
 }
 
 // Client is the shared pure-Go networking client used by Desktop (MyGo) and Headless apps.
 // It transparently handles X25519 key exchange and AES-256-GCM encryption for VRM, voice, and chat.
 type Client struct {
-	mu          sync.RWMutex
-	conn        *websocket.Conn
-	cancel      context.CancelFunc
-	connected   bool
-	serverBase  string // normalized "http(s)://host:port"
-	playerID    uint32
-	playerUUID  string
-	room        protocol.RoomInfo
-	players     map[uint32]protocol.PlayerState
+	mu             sync.RWMutex
+	conn           *websocket.Conn
+	cancel         context.CancelFunc
+	connected      bool
+	serverBase     string // normalized "http(s)://host:port"
+	playerID       uint32
+	playerUUID     string
+	isAdmin        bool
+	room           protocol.RoomInfo
+	seatIndex      int
+	spawnTransform protocol.Transform
+	players        map[uint32]protocol.PlayerState
 	sessionKey  []byte
 	roomKey     []byte
 	callbacks   Callbacks
@@ -230,7 +236,10 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	if c.playerUUID == "" {
 		c.playerUUID = clientUUID
 	}
+	c.isAdmin = welcome.IsAdmin
 	c.room = welcome.Room
+	c.seatIndex = welcome.SeatIndex
+	c.spawnTransform = welcome.SpawnTransform
 	c.sessionKey = sessionKey
 	c.roomKey = roomKey
 	c.players = make(map[uint32]protocol.PlayerState, len(welcome.Players))
@@ -295,6 +304,12 @@ func (c *Client) PlayerUUID() string {
 	return c.playerUUID
 }
 
+func (c *Client) IsAdmin() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isAdmin
+}
+
 // SaveLocalPlainAvatar stores an unencrypted VRM in local client cache and returns its SHA-256 hash.
 func (c *Client) SaveLocalPlainAvatar(data []byte) (string, error) {
 	c.mu.RLock()
@@ -325,6 +340,18 @@ func (c *Client) Room() protocol.RoomInfo {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.room
+}
+
+func (c *Client) SeatIndex() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.seatIndex
+}
+
+func (c *Client) SpawnTransform() protocol.Transform {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.spawnTransform
 }
 
 func (c *Client) ServerHTTPBase() string {
@@ -374,9 +401,15 @@ func (c *Client) FetchRooms(ctx context.Context) ([]protocol.RoomInfo, error) {
 
 // CreateRoom requests the server to create a new room and switch this player into it.
 func (c *Client) CreateRoom(name string, maxPlayers int) error {
+	return c.CreateRoomWithLayout(name, maxPlayers, nil)
+}
+
+// CreateRoomWithLayout creates a room with an optional explicit RoomLayoutType.
+func (c *Client) CreateRoomWithLayout(name string, maxPlayers int, layoutType *protocol.RoomLayoutType) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomCreate, c.seqText.Add(1), protocol.RoomCreateRequest{
 		Name:       name,
 		MaxPlayers: maxPlayers,
+		LayoutType: layoutType,
 	})
 	if err != nil {
 		return err
@@ -388,6 +421,28 @@ func (c *Client) CreateRoom(name string, maxPlayers int) error {
 func (c *Client) SwitchRoom(roomID uint32) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitch, c.seqText.Add(1), protocol.RoomSwitchRequest{
 		RoomID: roomID,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// SelectSeat requests to move this player into another unoccupied seat in the current room.
+func (c *Client) SelectSeat(seatIndex int) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeSeatSelect, c.seqText.Add(1), protocol.SeatSelectRequest{
+		SeatIndex: seatIndex,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// UpdateRoomLayout switches the current room's seating layout (0=Round, 1=Side by side).
+func (c *Client) UpdateRoomLayout(layoutType protocol.RoomLayoutType) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdate, c.seqText.Add(1), protocol.RoomLayoutUpdateRequest{
+		LayoutType: protocol.NormalizeRoomLayout(layoutType),
 	})
 	if err != nil {
 		return err
@@ -817,6 +872,10 @@ func (c *Client) handleText(raw []byte) {
 			}
 			c.mu.Lock()
 			c.room = ev.Room
+			if ev.SeatIndex > 0 {
+				c.seatIndex = ev.SeatIndex
+				c.spawnTransform = ev.SpawnTransform
+			}
 			if len(nextKey) == vrmcrypto.KeySize {
 				c.roomKey = nextKey
 			}
@@ -827,6 +886,59 @@ func (c *Client) handleText(raw []byte) {
 			c.mu.Unlock()
 			if cb.OnRoomSwitched != nil {
 				cb.OnRoomSwitched(ev)
+			}
+		}
+	case protocol.TypeSeatUpdated:
+		var ev protocol.SeatUpdatedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			c.mu.Lock()
+			if ev.PlayerID == c.playerID {
+				c.seatIndex = ev.SeatIndex
+				c.spawnTransform = ev.Transform
+			} else if p, ok := c.players[ev.PlayerID]; ok {
+				p.SeatIndex = ev.SeatIndex
+				p.Transform = ev.Transform
+				c.players[ev.PlayerID] = p
+			}
+			c.mu.Unlock()
+			if cb.OnSeatUpdated != nil {
+				cb.OnSeatUpdated(ev)
+			}
+		}
+	case protocol.TypeRoomLayoutUpdated:
+		var ev protocol.RoomLayoutUpdatedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			c.mu.Lock()
+			c.room.LayoutType = ev.LayoutType
+			for _, s := range ev.Seats {
+				if s.PlayerID == c.playerID {
+					c.seatIndex = s.SeatIndex
+					c.spawnTransform = s.Transform
+				} else if p, ok := c.players[s.PlayerID]; ok {
+					p.SeatIndex = s.SeatIndex
+					p.Transform = s.Transform
+					c.players[s.PlayerID] = p
+				}
+			}
+			c.mu.Unlock()
+			if cb.OnRoomLayoutUpdated != nil {
+				cb.OnRoomLayoutUpdated(ev)
+			}
+		}
+	case protocol.TypePlayerRoleUpdated:
+		var ev protocol.PlayerRoleUpdatedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			c.mu.Lock()
+			if ev.PlayerID == c.playerID || (ev.UUID != "" && ev.UUID == c.playerUUID) {
+				c.isAdmin = ev.IsAdmin
+			}
+			if p, ok := c.players[ev.PlayerID]; ok {
+				p.IsAdmin = ev.IsAdmin
+				c.players[ev.PlayerID] = p
+			}
+			c.mu.Unlock()
+			if cb.OnPlayerRoleUpdated != nil {
+				cb.OnPlayerRoleUpdated(ev)
 			}
 		}
 	case protocol.TypeChat:

@@ -5,6 +5,14 @@ import { PlayerState, Transform } from "../bridge/protocol";
 import { VoiceManager } from "../audio/VoiceManager";
 import { decodeVmcPacket } from "../vrm/oscVmc";
 import {
+  computeCameraYawForSeat,
+  computeSeatTransform,
+  normalizeRoomLayout,
+  ROOM_LAYOUT_ROUND,
+  ROOM_LAYOUT_SIDE_BY_SIDE,
+  ROUND_BASE_RADIUS,
+} from "./seating";
+import {
   ExpressionListInfo,
   LipSyncDebugState,
   loadVrmaFromBuffer,
@@ -192,6 +200,9 @@ export class World {
   private localPos = new THREE.Vector3(0, 0, 0);
   private localVelY = 0;
   private localQuat = new THREE.Quaternion();
+  private assignedSeatIndex = 1;
+  private assignedSpawnTransform: Transform = computeSeatTransform(ROOM_LAYOUT_ROUND, 1);
+  private seatGuideGroup: THREE.Group | null = null;
   private remotes = new Map<number, RemoteAvatar>();
 
   // Camera & game-style Pointer Lock look state
@@ -313,6 +324,7 @@ export class World {
     if (!active) {
       this.exitPointerLock();
       this.setCameraMode("third");
+      this.clearSeatGuides();
     }
     this.clearLocalAvatar();
     this.clearRemotePlayers();
@@ -325,14 +337,214 @@ export class World {
       this.localRoot.add(this.localPlaceholder);
       this.localRoot.add(this.localNameTag.sprite);
 
-      const angle = ((localPlayerId ?? 1) * 1.7) % (Math.PI * 2);
-      this.localPos.set(Math.cos(angle) * 2.2, 0, Math.sin(angle) * 2.2);
-      this.localVelY = 0;
-      this.localQuat.identity();
-      this.localRoot.position.copy(this.localPos);
+      const initialTf = computeSeatTransform(ROOM_LAYOUT_ROUND, 1);
       this.scene.add(this.localRoot);
+      this.applySeatPose(1, initialTf, false);
       this.applyCameraLayers();
     }
+  }
+
+  public applySeatPose(seatIndex: number, spawnTransform?: Transform, syncImmediately = true): void {
+    const seat = Math.max(1, seatIndex || 1);
+    const tf: Transform = spawnTransform
+      ? { pos: [...spawnTransform.pos], rot: [...spawnTransform.rot] }
+      : computeSeatTransform(ROOM_LAYOUT_ROUND, seat);
+
+    this.assignedSeatIndex = seat;
+    this.assignedSpawnTransform = tf;
+    this.localPos.set(tf.pos[0], tf.pos[1], tf.pos[2]);
+    this.localVelY = 0;
+    this.localQuat.set(tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3]).normalize();
+    this.camYaw = computeCameraYawForSeat(tf);
+    this.camPitch = this.cameraMode === "first" ? 0.0 : 0.22;
+
+    if (this.localRoot) {
+      this.localRoot.position.copy(this.localPos);
+      this.localRoot.quaternion.copy(this.localQuat);
+    }
+    this.localVrm?.resetSpringBones();
+    this.updateCamera();
+    this.onCoordsUpdate?.(this.localPos);
+
+    if (syncImmediately) {
+      this.onLocalTransform?.({
+        pos: [this.localPos.x, this.localPos.y, this.localPos.z],
+        rot: [this.localQuat.x, this.localQuat.y, this.localQuat.z, this.localQuat.w],
+      });
+    }
+  }
+
+  public resetToAssignedSeat(): number {
+    this.applySeatPose(this.assignedSeatIndex, this.assignedSpawnTransform, true);
+    return this.assignedSeatIndex;
+  }
+
+  public snapRemoteToSeat(playerId: number, tf: Transform): void {
+    const remote = this.remotes.get(playerId);
+    if (!remote) return;
+    remote.targetPos.set(tf.pos[0], tf.pos[1], tf.pos[2]);
+    remote.targetQuat.set(tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3]).normalize();
+    remote.root.position.copy(remote.targetPos);
+    remote.root.quaternion.copy(remote.targetQuat);
+    remote.vrmCtrl?.resetSpringBones();
+  }
+
+  private clearSeatGuides(): void {
+    if (!this.seatGuideGroup) return;
+    this.seatGuideGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+        obj.geometry.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m instanceof THREE.MeshBasicMaterial && m.map) {
+            m.map.dispose();
+          }
+          m.dispose();
+        }
+      } else if (obj instanceof THREE.Sprite) {
+        disposeSprite(obj);
+      }
+    });
+    this.scene.remove(this.seatGuideGroup);
+    this.seatGuideGroup = null;
+  }
+
+  private createFloorDecalMesh(
+    text: string,
+    colorHex: string,
+    width: number,
+    height: number,
+    fontSize = 56,
+    canvasWidth = 192,
+    canvasHeight = 192
+  ): THREE.Mesh {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
+    const ctx = canvas.getContext("2d")!;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif`;
+    ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = colorHex;
+    ctx.fillText(text, canvasWidth / 2, canvasHeight / 2);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+
+    const geo = new THREE.PlaneGeometry(width, height);
+    geo.rotateX(-Math.PI / 2);
+
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    return new THREE.Mesh(geo, mat);
+  }
+
+  public setRoomSeatingGuides(
+    layoutType: number,
+    maxSeats: number,
+    localSeat: number,
+    occupiedByOthers: Map<number, string>
+  ): void {
+    this.clearSeatGuides();
+    const normLayout = normalizeRoomLayout(layoutType);
+    const totalSeats = Math.max(1, Math.min(28, maxSeats || 7));
+    const group = new THREE.Group();
+
+    // Draw reference ring (Round) or shared Screen marker at 12 o'clock / -Z
+    if (normLayout === ROOM_LAYOUT_ROUND) {
+      const ringGeo = new THREE.RingGeometry(ROUND_BASE_RADIUS - 0.018, ROUND_BASE_RADIUS + 0.018, 64);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0x3b63a8,
+        transparent: true,
+        opacity: 0.48,
+      });
+      const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+      ringMesh.position.y = 0.008;
+      group.add(ringMesh);
+    }
+
+    // Screen ("屏占 / Screen") focal marker painted flat on the floor at (0, 0, -1.25)
+    const screenMat = new THREE.MeshBasicMaterial({
+      color: 0x5c7cfa,
+      transparent: true,
+      opacity: 0.72,
+    });
+    const screenBar = new THREE.Mesh(
+      new THREE.BoxGeometry(normLayout === ROOM_LAYOUT_SIDE_BY_SIDE ? 2.8 : 0.9, 0.025, 0.07),
+      screenMat
+    );
+    screenBar.position.set(0, 0.014, -ROUND_BASE_RADIUS);
+    group.add(screenBar);
+
+    const screenDecal = this.createFloorDecalMesh("屏占 Screen", "#9ec5ff", 1.1, 0.42, 42, 320, 128);
+    screenDecal.position.set(0, 0.016, -ROUND_BASE_RADIUS - 0.24);
+    group.add(screenDecal);
+
+    for (let seat = 1; seat <= totalSeats; seat++) {
+      const tf = computeSeatTransform(normLayout, seat);
+      const isMine = seat === localSeat;
+      const isOther = occupiedByOthers.has(seat);
+      const padColor = isMine ? 0x0a84ff : isOther ? 0x30d158 : 0x56647a;
+      const labelHex = isMine ? "#dbeeff" : isOther ? "#b7f7c4" : "#9aa6ba";
+
+      const padGroup = new THREE.Group();
+      padGroup.position.set(tf.pos[0], 0.01, tf.pos[2]);
+      padGroup.quaternion.set(tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3]);
+
+      const discGeo = new THREE.CircleGeometry(0.26, 24);
+      discGeo.rotateX(-Math.PI / 2);
+      const discMat = new THREE.MeshBasicMaterial({
+        color: padColor,
+        transparent: true,
+        opacity: isMine ? 0.55 : isOther ? 0.38 : 0.22,
+      });
+      padGroup.add(new THREE.Mesh(discGeo, discMat));
+
+      const ringGeo = new THREE.RingGeometry(0.25, 0.285, 24);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: padColor,
+        transparent: true,
+        opacity: isMine ? 0.95 : 0.65,
+      });
+      const rim = new THREE.Mesh(ringGeo, ringMat);
+      rim.position.y = 0.002;
+      padGroup.add(rim);
+
+      // Forward facing chevron cone on local +Z edge of seat pad
+      const arrowGeo = new THREE.ConeGeometry(0.065, 0.14, 3);
+      arrowGeo.rotateX(Math.PI / 2);
+      const arrowMat = new THREE.MeshBasicMaterial({
+        color: padColor,
+        transparent: true,
+        opacity: isMine ? 0.95 : 0.65,
+      });
+      const arrow = new THREE.Mesh(arrowGeo, arrowMat);
+      arrow.position.set(0, 0.015, 0.34);
+      padGroup.add(arrow);
+
+      // Flat floor decal oriented with padGroup (180deg flip so numbers face outward/radially as requested)
+      const decal = this.createFloorDecalMesh(`#${seat}`, labelHex, 0.44, 0.44, 68, 160, 160);
+      decal.position.set(0, 0.006, 0);
+      padGroup.add(decal);
+
+      group.add(padGroup);
+    }
+
+    this.seatGuideGroup = group;
+    this.scene.add(group);
   }
 
   public get currentCameraMode(): CameraMode {

@@ -9,6 +9,7 @@ import (
 
 	"vrmlanserver/src/server/core"
 	"vrmlanserver/src/server/transport"
+	"vrmlanserver/src/shared/protocol"
 )
 
 const maxLogEntries = 300
@@ -291,6 +292,53 @@ func (c *ServerController) SaveConfig(cfg core.Config) error {
 		Level:     core.LevelInfo,
 		Category:  "config",
 		Message:   fmt.Sprintf("saved config to %s", c.configPath),
+	})
+	c.notify()
+	return nil
+}
+
+// SetPlayerAdmin grants or revokes administrator permissions for uuid, persists config.json,
+// and applies the permission change live to the running server without reconnecting.
+func (c *ServerController) SetPlayerAdmin(uuid string, isAdmin bool) error {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return fmt.Errorf("invalid player uuid")
+	}
+
+	c.mu.Lock()
+	cfg := c.cfg
+	filtered := make([]string, 0, len(cfg.AdminUUIDs)+1)
+	for _, u := range cfg.AdminUUIDs {
+		nu := protocol.NormalizeUUID(u)
+		if nu == "" || nu == norm {
+			continue
+		}
+		filtered = append(filtered, nu)
+	}
+	if isAdmin {
+		filtered = append(filtered, norm)
+	}
+	cfg.AdminUUIDs = filtered
+	cfg.Normalize()
+	coreSrv := c.coreSrv
+	c.cfg = cfg
+	c.mu.Unlock()
+
+	if err := core.SaveConfig(c.configPath, cfg); err != nil {
+		return err
+	}
+	if coreSrv != nil {
+		coreSrv.SetAdmin(norm, isAdmin)
+	}
+	action := "取消管理员"
+	if isAdmin {
+		action = "设为管理员"
+	}
+	c.appendLog(core.DebugEvent{
+		Timestamp: time.Now(),
+		Level:     core.LevelInfo,
+		Category:  "auth",
+		Message:   fmt.Sprintf("%s: uuid=%s", action, norm),
 	})
 	c.notify()
 	return nil

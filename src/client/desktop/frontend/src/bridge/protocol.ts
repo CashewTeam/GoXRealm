@@ -75,6 +75,7 @@ export interface EmbeddedServerConfig {
   serverName: string;
   port: number;
   maxPlayers: number;
+  defaultRoomLayout?: number;
   roomPassword: string;
   voiceMaxDistance: number;
   enableLanDiscovery: boolean;
@@ -100,6 +101,8 @@ export interface PlayerState {
   uuid?: string;
   name: string;
   clientType: number;
+  isAdmin?: boolean;
+  seatIndex?: number;
   avatarHash: string;
   avatarEncrypted?: boolean;
   avatarIv?: string;
@@ -109,6 +112,7 @@ export interface PlayerState {
 export interface RoomInfo {
   roomId: number;
   name: string;
+  layoutType?: number;
   playerCount?: number;
   maxPlayers?: number;
 }
@@ -116,14 +120,48 @@ export interface RoomInfo {
 export interface WelcomeData {
   playerId: number;
   uuid?: string;
+  isAdmin?: boolean;
   room: RoomInfo;
+  seatIndex?: number;
+  spawnTransform?: Transform;
   players: PlayerState[];
   encrypted?: boolean;
 }
 
 export interface RoomSwitchedData {
   room: RoomInfo;
+  seatIndex?: number;
+  spawnTransform?: Transform;
   players: PlayerState[];
+}
+
+export interface SeatUpdatedData {
+  playerId: number;
+  seatIndex: number;
+  transform: Transform;
+}
+
+export interface PlayerSeatAssignment {
+  playerId: number;
+  seatIndex: number;
+  transform: Transform;
+}
+
+export interface RoomLayoutUpdatedData {
+  roomId: number;
+  layoutType: number;
+  seats: PlayerSeatAssignment[];
+}
+
+export interface ServerErrorData {
+  code: string;
+  message: string;
+}
+
+export interface PlayerRoleUpdatedData {
+  playerId: number;
+  uuid?: string;
+  isAdmin: boolean;
 }
 
 export interface DiscoveryServer {

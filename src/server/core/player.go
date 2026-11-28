@@ -26,6 +26,8 @@ type Player struct {
 
 	mu              sync.RWMutex
 	roomID          uint32
+	isAdmin         bool
+	seatIndex       int
 	avatarHash      string
 	avatarEncrypted bool
 	avatarIV        string
@@ -66,6 +68,33 @@ func (p *Player) RoomID() uint32 {
 func (p *Player) SetRoomID(id uint32) {
 	p.mu.Lock()
 	p.roomID = id
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Player) IsAdmin() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.isAdmin
+}
+
+func (p *Player) SetAdmin(isAdmin bool) {
+	p.mu.Lock()
+	p.isAdmin = isAdmin
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Player) SeatIndex() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.seatIndex
+}
+
+func (p *Player) SetSeat(seatIndex int, tf protocol.Transform) {
+	p.mu.Lock()
+	p.seatIndex = seatIndex
+	p.transform = tf
 	p.lastActiveAt = time.Now()
 	p.mu.Unlock()
 }
@@ -112,6 +141,8 @@ func (p *Player) State() protocol.PlayerState {
 		UUID:            p.UUID,
 		Name:            p.Name,
 		ClientType:      p.ClientType,
+		IsAdmin:         p.isAdmin,
+		SeatIndex:       p.seatIndex,
 		AvatarHash:      p.avatarHash,
 		AvatarEncrypted: p.avatarEncrypted,
 		AvatarIV:        p.avatarIV,
@@ -127,6 +158,8 @@ func (p *Player) Snapshot() PlayerSnapshot {
 		UUID:       p.UUID,
 		Name:       p.Name,
 		ClientType: p.ClientType,
+		IsAdmin:    p.isAdmin,
+		SeatIndex:  p.seatIndex,
 		AvatarHash: p.avatarHash,
 		JoinedAt:   p.JoinedAt,
 	}

@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
 	"vrmlanserver/src/server/transport"
+	"vrmlanserver/src/shared/protocol"
 )
 
 // EmbeddedServerStatus describes the live state of the client's built-in VRM server.
@@ -66,7 +69,7 @@ func (e *embeddedServerHost) SetConfig(cfg clientcore.EmbeddedServerConfig) {
 	e.mu.Unlock()
 }
 
-func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig) (EmbeddedServerStatus, error) {
+func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID string) (EmbeddedServerStatus, error) {
 	cfg.Normalize()
 	_ = e.Stop()
 
@@ -85,10 +88,14 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig) (Embedde
 	srvCfg.ServerName = cfg.ServerName
 	srvCfg.ListenAddr = fmt.Sprintf(":%d", cfg.Port)
 	srvCfg.MaxPlayers = cfg.MaxPlayers
+	srvCfg.DefaultRoomLayout = cfg.DefaultRoomLayout
 	srvCfg.RoomPassword = cfg.RoomPassword
 	srvCfg.VoiceMaxDistance = cfg.VoiceMaxDistance
 	srvCfg.EnableLANDiscovery = cfg.EnableLANDiscovery
 	srvCfg.AvatarCacheTTLDays = cfg.AvatarCacheTTLDays
+	if normHost := protocol.NormalizeUUID(hostUUID); normHost != "" {
+		srvCfg.AdminUUIDs = []string{normHost}
+	}
 	srvCfg.AvatarCacheDir = e.cacheDir
 	srvCfg.Normalize()
 
@@ -162,6 +169,41 @@ func (e *embeddedServerHost) Stop() error {
 		return gw.Stop(stopCtx)
 	}
 	return nil
+}
+
+// EnsureHostAdminForTarget grants admin to the local host client's active player UUID
+// when joining this embedded server via loopback.
+func (e *embeddedServerHost) EnsureHostAdminForTarget(serverAddr, playerUUID string) {
+	normUUID := protocol.NormalizeUUID(playerUUID)
+	if normUUID == "" {
+		return
+	}
+	e.mu.Lock()
+	running := e.running
+	coreSrv := e.coreSrv
+	port := e.cfg.Port
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return
+	}
+
+	clean := strings.TrimSpace(serverAddr)
+	clean = strings.TrimPrefix(clean, "http://")
+	clean = strings.TrimPrefix(clean, "https://")
+	clean = strings.TrimPrefix(clean, "ws://")
+	clean = strings.TrimPrefix(clean, "wss://")
+	host, portStr, err := net.SplitHostPort(clean)
+	if err != nil {
+		return
+	}
+	pNum, err := strconv.Atoi(portStr)
+	if err != nil || pNum != port {
+		return
+	}
+	hLower := strings.ToLower(strings.Trim(host, "[]"))
+	if hLower == "127.0.0.1" || hLower == "localhost" || hLower == "::1" {
+		coreSrv.SetAdmin(normUUID, true)
+	}
 }
 
 func (e *embeddedServerHost) Status() EmbeddedServerStatus {

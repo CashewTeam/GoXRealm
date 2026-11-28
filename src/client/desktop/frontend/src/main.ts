@@ -6,9 +6,11 @@ import {
   DiscoveryServer,
   EmbeddedServerConfig,
   EmbeddedServerStatus,
+  RoomInfo,
   SavedServer,
   ServerPingResult,
 } from "./bridge/protocol";
+import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
 import { World } from "./scene/World";
 
@@ -94,6 +96,7 @@ const embName = document.getElementById("emb-name") as HTMLInputElement;
 const embPort = document.getElementById("emb-port") as HTMLInputElement;
 const embPassword = document.getElementById("emb-password") as HTMLInputElement;
 const embMaxPlayers = document.getElementById("emb-max-players") as HTMLInputElement;
+const embDefaultLayout = document.getElementById("emb-default-layout") as HTMLSelectElement;
 const embVoiceDist = document.getElementById("emb-voice-dist") as HTMLInputElement;
 const embLanDisc = document.getElementById("emb-lan-disc") as HTMLInputElement;
 const embLanWrap = document.getElementById("emb-lan-wrap")!;
@@ -140,7 +143,20 @@ const pointerHint = document.getElementById("pointer-hint")!;
 const selectRoom = document.getElementById("select-room") as HTMLSelectElement;
 const btnRoomRefresh = document.getElementById("btn-room-refresh") as HTMLButtonElement;
 const btnRoomCreate = document.getElementById("btn-room-create") as HTMLButtonElement;
+const btnResetSeat = document.getElementById("btn-reset-seat") as HTMLButtonElement;
 const btnDisconnect = document.getElementById("btn-disconnect")!;
+
+const btnLayoutRound = document.getElementById("btn-layout-round") as HTMLButtonElement;
+const btnLayoutSide = document.getElementById("btn-layout-side") as HTMLButtonElement;
+const seatGrid = document.getElementById("seat-grid")!;
+const btnResetSeatPanel = document.getElementById("btn-reset-seat-panel") as HTMLButtonElement;
+
+const roomCreateModal = document.getElementById("room-create-modal")!;
+const roomCreateForm = document.getElementById("room-create-form") as HTMLFormElement;
+const roomCreateName = document.getElementById("room-create-name") as HTMLInputElement;
+const roomCreateLayout = document.getElementById("room-create-layout") as HTMLSelectElement;
+const btnRoomCreateCancel = document.getElementById("btn-room-create-cancel") as HTMLButtonElement;
+const btnRoomCreateCancel2 = document.getElementById("btn-room-create-cancel-2") as HTMLButtonElement;
 
 const btnImportVrm = document.getElementById("btn-import-vrm") as HTMLButtonElement;
 const btnHudModels = document.getElementById("btn-hud-models") as HTMLButtonElement;
@@ -204,6 +220,13 @@ let lastEmbeddedStatus: EmbeddedServerStatus | null = null;
 let pendingPasswordTarget: { addr: string; label: string } | null = null;
 let pendingConfirmAction: (() => Promise<void>) | null = null;
 let isConnecting = false;
+
+let currentRoomInfo: RoomInfo = { roomId: 0, name: "Public Lobby", layoutType: 0, maxPlayers: 7 };
+let mySeatIndex = 1;
+let myIsAdmin = false;
+let myDisplayName = "";
+let myShortUuid = "";
+const playerSeatMap = new Map<number, { seatIndex: number; name: string }>();
 
 function normalizePort(raw: string | number): number {
   const n = typeof raw === "number" ? raw : Number(String(raw).trim());
@@ -303,6 +326,7 @@ function hideAllModals(): void {
   embeddedServerModal.classList.add("hidden");
   passwordModal.classList.add("hidden");
   confirmModal.classList.add("hidden");
+  roomCreateModal.classList.add("hidden");
   deleteConfirmBox.classList.add("hidden");
 }
 
@@ -713,7 +737,8 @@ function readEmbeddedConfigFromInputs(): EmbeddedServerConfig {
   return {
     serverName: embName.value.trim() || "VRMLan Embedded",
     port: normalizePort(embPort.value),
-    maxPlayers: Number.isInteger(maxP) && maxP >= 2 ? maxP : base?.maxPlayers ?? 32,
+    maxPlayers: Number.isInteger(maxP) && maxP >= 2 ? maxP : base?.maxPlayers ?? 7,
+    defaultRoomLayout: normalizeRoomLayout(Number(embDefaultLayout.value)),
     roomPassword: embPassword.value,
     voiceMaxDistance: !Number.isNaN(voiceDist) && voiceDist >= 0 ? voiceDist : base?.voiceMaxDistance ?? 0,
     enableLanDiscovery: embLanDisc.checked,
@@ -729,6 +754,7 @@ function renderEmbeddedServerStatus(st: EmbeddedServerStatus | null, syncInputs 
     if (document.activeElement !== embName) embName.value = st.config.serverName;
     if (document.activeElement !== embPort) embPort.value = String(st.config.port);
     if (document.activeElement !== embMaxPlayers) embMaxPlayers.value = String(st.config.maxPlayers);
+    embDefaultLayout.value = String(normalizeRoomLayout(st.config.defaultRoomLayout));
     if (document.activeElement !== embPassword) embPassword.value = st.config.roomPassword ?? "";
     if (document.activeElement !== embVoiceDist) embVoiceDist.value = String(st.config.voiceMaxDistance ?? 0);
     embLanDisc.checked = st.config.enableLanDiscovery;
@@ -737,6 +763,7 @@ function renderEmbeddedServerStatus(st: EmbeddedServerStatus | null, syncInputs 
   embName.disabled = st.running;
   embPort.disabled = st.running;
   embMaxPlayers.disabled = st.running;
+  embDefaultLayout.disabled = st.running;
   embPassword.disabled = st.running;
   embVoiceDist.disabled = st.running;
   embLanDisc.disabled = st.running;
@@ -1090,6 +1117,69 @@ function openModelLibraryModal(): void {
 }
 
 // =====================================================================
+// Seating & Room Layout HUD Helpers
+// =====================================================================
+
+function renderSeatingHUD(): void {
+  const layout = normalizeRoomLayout(currentRoomInfo.layoutType);
+  const layoutLabel = getRoomLayoutLabel(layout);
+  const maxSeats = Math.max(1, currentRoomInfo.maxPlayers ?? 7);
+
+  hudRoom.textContent = `${currentRoomInfo.name} #${currentRoomInfo.roomId} · ${layoutLabel} · 座位 #${mySeatIndex}`;
+  const idBase = myShortUuid ? `${myDisplayName} (${myShortUuid})` : `${myDisplayName} (#${myPlayerId})`;
+  hudMe.textContent = myIsAdmin ? `${idBase} · 管理员` : idBase;
+  btnLayoutRound.classList.toggle("active", layout === 0);
+  btnLayoutSide.classList.toggle("active", layout === 1);
+  btnLayoutRound.disabled = !myIsAdmin;
+  btnLayoutSide.disabled = !myIsAdmin;
+  const segEl = btnLayoutRound.parentElement;
+  if (segEl) {
+    segEl.title = myIsAdmin ? "切换当前房间的全员座位排列布局" : "仅管理员可修改房间座位排布";
+  }
+
+  const occupiedByOthers = new Map<number, string>();
+  for (const info of playerSeatMap.values()) {
+    if (info.seatIndex > 0) {
+      occupiedByOthers.set(info.seatIndex, info.name);
+    }
+  }
+
+  seatGrid.innerHTML = "";
+  const totalShown = Math.min(28, Math.max(maxSeats, mySeatIndex));
+  for (let seat = 1; seat <= totalShown; seat++) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const otherName = occupiedByOthers.get(seat);
+    if (seat === mySeatIndex) {
+      btn.className = "seat-btn mine";
+      btn.textContent = `#${seat} (我)`;
+      btn.title = `当前座位 #${seat}`;
+    } else if (otherName) {
+      btn.className = "seat-btn occupied";
+      btn.textContent = `#${seat} ${otherName}`;
+      btn.title = `座位 #${seat} 已被「${otherName}」占用`;
+      btn.disabled = true;
+    } else {
+      btn.className = "seat-btn empty";
+      btn.textContent = `#${seat}`;
+      btn.title = `点击移动到空座 #${seat}`;
+      btn.addEventListener("click", () => {
+        void bridge.selectSeat(seat);
+      });
+    }
+    seatGrid.appendChild(btn);
+  }
+
+  world.setRoomSeatingGuides(layout, totalShown, mySeatIndex, occupiedByOthers);
+}
+
+function triggerResetToSeat(): void {
+  if (!homeOverlay.classList.contains("hidden")) return;
+  const seat = world.resetToAssignedSeat();
+  appendSystemMessage(`已重置到座位 #${seat} 坐标与视角`);
+}
+
+// =====================================================================
 // Connection & Session Lifecycle
 // =====================================================================
 
@@ -1120,21 +1210,32 @@ async function connectToServer(
     resetVoiceHud();
     world.setSessionActive(true, name, welcome.playerId);
 
+    currentRoomInfo = welcome.room;
+    mySeatIndex = welcome.seatIndex || 1;
+    myIsAdmin = Boolean(welcome.isAdmin);
+    playerSeatMap.clear();
+
     for (const p of welcome.players) {
       const url = p.avatarHash
         ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
         : undefined;
       world.upsertRemotePlayer(p, url);
+      if (p.seatIndex) {
+        playerSeatMap.set(p.playerId, { seatIndex: p.seatIndex, name: p.name });
+      }
     }
 
-    const shortUuid = (welcome.uuid || uuid).slice(0, 8);
-    hudRoom.textContent = `${welcome.room.name} #${welcome.room.roomId}`;
+    myDisplayName = name;
+    myShortUuid = (welcome.uuid || uuid).slice(0, 8);
     hudEnc.classList.toggle("hidden", !welcome.encrypted);
-    hudMe.textContent = shortUuid ? `${name} (${shortUuid})` : `${name} (#${welcome.playerId})`;
     hudRtt.textContent = "-- ms";
     updateOnlineCount();
+
+    world.applySeatPose(mySeatIndex, welcome.spawnTransform, true);
+    renderSeatingHUD();
+
     appendSystemMessage(
-      `已进入 ${welcome.room.name} (${welcome.encrypted ? "X25519 + AES-256-GCM 加密中" : "明文模式"})`
+      `已进入 ${welcome.room.name}（${getRoomLayoutLabel(welcome.room.layoutType)} · 座位 #${mySeatIndex}${myIsAdmin ? " · 管理员" : ""} · ${welcome.encrypted ? "X25519 + AES-256-GCM 加密中" : "明文模式"}）`
     );
 
     hideAllModals();
@@ -1378,6 +1479,7 @@ function resetVoiceHud(): void {
 
 function showHome(errText?: string): void {
   myPlayerId = 0;
+  myIsAdmin = false;
   resetVoiceHud();
   world.setSessionActive(false);
   resetAvatarHud();
@@ -1398,11 +1500,18 @@ const bridge = new BridgeClient({
       ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
       : undefined;
     world.upsertRemotePlayer(p, url);
+    if (p.seatIndex) {
+      playerSeatMap.set(p.playerId, { seatIndex: p.seatIndex, name: p.name });
+      renderSeatingHUD();
+    }
     updateOnlineCount();
-    appendSystemMessage(`${p.name} (#${p.playerId}) 加入了房间`);
+    appendSystemMessage(`${p.name} (#${p.playerId}) 加入了房间${p.seatIndex ? ` · 座位 #${p.seatIndex}` : ""}`);
   },
   onPlayerLeave(playerId, reason) {
     world.removeRemotePlayer(playerId);
+    if (playerSeatMap.delete(playerId)) {
+      renderSeatingHUD();
+    }
     updateOnlineCount();
     appendSystemMessage(`玩家 #${playerId} 离开了房间 (${reason})`);
   },
@@ -1416,19 +1525,72 @@ const bridge = new BridgeClient({
   },
   onRoomSwitched(ev) {
     world.clearRemotePlayers();
+    currentRoomInfo = ev.room;
+    mySeatIndex = ev.seatIndex || 1;
+    playerSeatMap.clear();
     for (const p of ev.players) {
       const url = p.avatarHash
         ? bridge.getAvatarUrl(p.avatarHash, p.avatarEncrypted, p.avatarIv)
         : undefined;
       world.upsertRemotePlayer(p, url);
+      if (p.seatIndex) {
+        playerSeatMap.set(p.playerId, { seatIndex: p.seatIndex, name: p.name });
+      }
     }
-    hudRoom.textContent = `${ev.room.name} #${ev.room.roomId}`;
     updateOnlineCount();
+    world.applySeatPose(mySeatIndex, ev.spawnTransform, true);
+    renderSeatingHUD();
     void refreshRoomsList(ev.room.roomId);
-    appendSystemMessage(`已切换至房间 #${ev.room.roomId} · ${ev.room.name}`);
+    appendSystemMessage(
+      `已切换至房间 #${ev.room.roomId} · ${ev.room.name}（${getRoomLayoutLabel(ev.room.layoutType)} · 座位 #${mySeatIndex}）`
+    );
     if (world.hasLocalVrm) {
       void bridge.restoreSavedAvatar();
     }
+  },
+  onSeatUpdated(ev) {
+    if (ev.playerId === myPlayerId) {
+      mySeatIndex = ev.seatIndex;
+      world.applySeatPose(ev.seatIndex, ev.transform, true);
+      renderSeatingHUD();
+      appendSystemMessage(`已调整到座位 #${ev.seatIndex}`);
+      return;
+    }
+    const prev = playerSeatMap.get(ev.playerId);
+    playerSeatMap.set(ev.playerId, { seatIndex: ev.seatIndex, name: prev?.name || `玩家 #${ev.playerId}` });
+    world.snapRemoteToSeat(ev.playerId, ev.transform);
+    renderSeatingHUD();
+    appendSystemMessage(`${prev?.name || `玩家 #${ev.playerId}`} 调整到了座位 #${ev.seatIndex}`);
+  },
+  onRoomLayoutUpdated(ev) {
+    currentRoomInfo.layoutType = ev.layoutType;
+    const label = getRoomLayoutLabel(ev.layoutType);
+    for (const s of ev.seats) {
+      if (s.playerId === myPlayerId) {
+        mySeatIndex = s.seatIndex;
+        world.applySeatPose(s.seatIndex, s.transform, true);
+      } else {
+        const prev = playerSeatMap.get(s.playerId);
+        playerSeatMap.set(s.playerId, { seatIndex: s.seatIndex, name: prev?.name || `玩家 #${s.playerId}` });
+        world.snapRemoteToSeat(s.playerId, s.transform);
+      }
+    }
+    renderSeatingHUD();
+    appendSystemMessage(`房间座位布局已切换为「${label}」，全员已按新布局归位`);
+  },
+  onPlayerRoleUpdated(ev) {
+    if (ev.playerId === myPlayerId || (mySavedProfile?.uuid && ev.uuid === mySavedProfile.uuid)) {
+      myIsAdmin = ev.isAdmin;
+      renderSeatingHUD();
+      appendSystemMessage(ev.isAdmin ? "你已被设为房间管理员，可修改座位排布" : "你的管理员权限已被取消");
+      return;
+    }
+    const info = playerSeatMap.get(ev.playerId);
+    const label = info?.name || `玩家 #${ev.playerId}`;
+    appendSystemMessage(ev.isAdmin ? `${label} 已被设为管理员` : `${label} 已被取消管理员`);
+  },
+  onServerError(ev) {
+    appendSystemMessage(`提示 (${ev.code})：${ev.message}`);
   },
   onTransform(playerId, tf) {
     world.applyRemoteTransform(playerId, tf);
@@ -1542,10 +1704,26 @@ window.addEventListener("keydown", (e) => {
       profileModal.classList.add("hidden");
       return;
     }
+    if (!roomCreateModal.classList.contains("hidden")) {
+      roomCreateModal.classList.add("hidden");
+      return;
+    }
+  }
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+    return;
+  }
+  if (e.code === "KeyR" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (
+      homeOverlay.classList.contains("hidden") &&
+      modelLibraryModal.classList.contains("hidden") &&
+      roomCreateModal.classList.contains("hidden")
+    ) {
+      triggerResetToSeat();
+    }
+    return;
   }
   if (e.code !== "KeyV" || e.repeat) return;
-  const el = document.activeElement;
-  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return;
   voice.setPttPressed(true);
 });
 window.addEventListener("keyup", (e) => {
@@ -1870,10 +2048,39 @@ selectRoom.addEventListener("change", () => {
 btnRoomRefresh.addEventListener("click", () => void refreshRoomsList());
 
 btnRoomCreate.addEventListener("click", () => {
-  const roomName = window.prompt("输入新房间名称：", `${mySavedProfile?.name || "Player"}的房间`);
-  if (roomName && roomName.trim()) {
-    void bridge.createRoom(roomName.trim());
-  }
+  world.exitPointerLock();
+  roomCreateName.value = `${mySavedProfile?.name || "Player"}的房间`;
+  roomCreateLayout.value = String(normalizeRoomLayout(currentRoomInfo.layoutType));
+  roomCreateModal.classList.remove("hidden");
+  window.setTimeout(() => {
+    roomCreateName.focus();
+    roomCreateName.select();
+  }, 0);
+});
+
+btnRoomCreateCancel.addEventListener("click", () => roomCreateModal.classList.add("hidden"));
+btnRoomCreateCancel2.addEventListener("click", () => roomCreateModal.classList.add("hidden"));
+roomCreateModal.addEventListener("click", (e) => {
+  if (e.target === roomCreateModal) roomCreateModal.classList.add("hidden");
+});
+roomCreateForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const roomName = roomCreateName.value.trim();
+  if (!roomName) return;
+  const layout = normalizeRoomLayout(Number(roomCreateLayout.value));
+  roomCreateModal.classList.add("hidden");
+  await bridge.createRoom(roomName, layout);
+});
+
+btnResetSeat.addEventListener("click", triggerResetToSeat);
+btnResetSeatPanel.addEventListener("click", triggerResetToSeat);
+btnLayoutRound.addEventListener("click", () => {
+  if (!myIsAdmin) return;
+  void bridge.updateRoomLayout(0);
+});
+btnLayoutSide.addEventListener("click", () => {
+  if (!myIsAdmin) return;
+  void bridge.updateRoomLayout(1);
 });
 
 btnDisconnect.addEventListener("click", () => {

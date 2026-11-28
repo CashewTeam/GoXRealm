@@ -13,9 +13,13 @@ import {
   MSG_TRANSFORM,
   MSG_VMC_OSC,
   MSG_VOICE,
+  PlayerRoleUpdatedData,
   PlayerState,
   RoomInfo,
+  RoomLayoutUpdatedData,
   RoomSwitchedData,
+  SeatUpdatedData,
+  ServerErrorData,
   ServerPingResult,
   ServerPingTarget,
   Transform,
@@ -28,6 +32,10 @@ export interface BridgeHandlers {
   onPlayerLeave: (playerId: number, reason: string) => void;
   onAvatarUpdated: (ev: AvatarUpdatedData) => void;
   onRoomSwitched: (ev: RoomSwitchedData) => void;
+  onSeatUpdated: (ev: SeatUpdatedData) => void;
+  onRoomLayoutUpdated: (ev: RoomLayoutUpdatedData) => void;
+  onPlayerRoleUpdated: (ev: PlayerRoleUpdatedData) => void;
+  onServerError: (ev: ServerErrorData) => void;
   onTransform: (playerId: number, tf: Transform) => void;
   onVmc: (playerId: number, oscBytes: Uint8Array) => void;
   onVoice: (playerId: number, flags: number, audioBytes: Uint8Array) => void;
@@ -475,12 +483,12 @@ export class BridgeClient {
     return [];
   }
 
-  public async createRoom(name: string): Promise<void> {
+  public async createRoom(name: string, layoutType?: number): Promise<void> {
     if (this.bridgeAddr) {
       await fetch(`http://${this.bridgeAddr}/bridge/rooms/create`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify(layoutType !== undefined ? { name, layoutType } : { name }),
       });
     }
   }
@@ -491,6 +499,26 @@ export class BridgeClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ roomId }),
+      });
+    }
+  }
+
+  public async selectSeat(seatIndex: number): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/seat/select`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seatIndex }),
+      });
+    }
+  }
+
+  public async updateRoomLayout(layoutType: number): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/rooms/layout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ layoutType }),
       });
     }
   }
@@ -595,6 +623,18 @@ export class BridgeClient {
             break;
           case "room_switched":
             this.handlers.onRoomSwitched(env.data as RoomSwitchedData);
+            break;
+          case "seat_updated":
+            this.handlers.onSeatUpdated(env.data as SeatUpdatedData);
+            break;
+          case "room_layout_updated":
+            this.handlers.onRoomLayoutUpdated(env.data as RoomLayoutUpdatedData);
+            break;
+          case "player_role_updated":
+            this.handlers.onPlayerRoleUpdated(env.data as PlayerRoleUpdatedData);
+            break;
+          case "server_error":
+            this.handlers.onServerError(env.data as ServerErrorData);
             break;
           case "chat":
             this.handlers.onChat(env.data as ChatBroadcastData);

@@ -29,6 +29,7 @@ type Server struct {
 	rooms         map[uint32]*Room
 	players       map[uint32]*Player
 	playersByUUID map[string]*Player
+	adminUUIDs    map[string]struct{}
 
 	nextPlayerID  atomic.Uint32
 	nextRoomID    atomic.Uint32
@@ -53,10 +54,16 @@ func NewServer(cfg Config) *Server {
 		rooms:         make(map[uint32]*Room),
 		players:       make(map[uint32]*Player),
 		playersByUUID: make(map[string]*Player),
+		adminUUIDs:    make(map[string]struct{}, len(cfg.AdminUUIDs)),
 		events:        newEventBus(),
 	}
+	for _, u := range cfg.AdminUUIDs {
+		if norm := protocol.NormalizeUUID(u); norm != "" {
+			s.adminUUIDs[norm] = struct{}{}
+		}
+	}
 	// Always initialize built-in Public Lobby (Room 0).
-	s.rooms[protocol.LobbyRoomID] = newRoom(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers)
+	s.rooms[protocol.LobbyRoomID] = newRoom(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers, cfg.DefaultRoomLayout)
 
 	store, err := NewAvatarStore(
 		cfg.AvatarCacheDir,
@@ -105,6 +112,74 @@ func (s *Server) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg
+}
+
+// IsAdminUUID reports whether uuid currently holds server administrator permissions.
+func (s *Server) IsAdminUUID(uuid string) bool {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.adminUUIDs[norm]
+	return ok
+}
+
+// AdminUUIDs returns a sorted snapshot of configured administrator UUIDs.
+func (s *Server) AdminUUIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]string, 0, len(s.adminUUIDs))
+	for u := range s.adminUUIDs {
+		out = append(out, u)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SetAdmin grants or revokes administrator permissions for uuid and notifies any online session immediately.
+func (s *Server) SetAdmin(uuid string, isAdmin bool) bool {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return false
+	}
+
+	s.mu.Lock()
+	if isAdmin {
+		s.adminUUIDs[norm] = struct{}{}
+	} else {
+		delete(s.adminUUIDs, norm)
+	}
+	list := make([]string, 0, len(s.adminUUIDs))
+	for u := range s.adminUUIDs {
+		list = append(list, u)
+	}
+	sort.Strings(list)
+	s.cfg.AdminUUIDs = list
+	player := s.playersByUUID[norm]
+	var room *Room
+	if player != nil {
+		player.SetAdmin(isAdmin)
+		room = s.rooms[player.RoomID()]
+	}
+	s.mu.Unlock()
+
+	if player != nil && room != nil {
+		if out, err := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdated, 0, protocol.PlayerRoleUpdatedData{
+			PlayerID: player.ID,
+			UUID:     player.UUID,
+			IsAdmin:  isAdmin,
+		}); err == nil {
+			s.broadcastText(room, out, 0)
+		}
+	}
+	action := "revoked"
+	if isAdmin {
+		action = "granted"
+	}
+	s.events.Publish(LevelInfo, "auth", fmt.Sprintf("admin permission %s for uuid=%s", action, shortUUID(norm)))
+	return true
 }
 
 // Start activates background housekeeping (heartbeat timeout reaper).
@@ -223,7 +298,7 @@ func (s *Server) ListRooms() []RoomSnapshot {
 }
 
 // CreateRoom creates a new custom room (roomId >= 1) with its own random AES-256 room key.
-func (s *Server) CreateRoom(name string, maxPlayers int) (protocol.RoomInfo, error) {
+func (s *Server) CreateRoom(name string, maxPlayers int, layoutType ...protocol.RoomLayoutType) (protocol.RoomInfo, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		trimmed = fmt.Sprintf("Room #%d", s.nextRoomID.Load()+1)
@@ -231,14 +306,18 @@ func (s *Server) CreateRoom(name string, maxPlayers int) (protocol.RoomInfo, err
 	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
 		maxPlayers = s.cfg.MaxPlayers
 	}
+	layout := s.cfg.DefaultRoomLayout
+	if len(layoutType) > 0 {
+		layout = protocol.NormalizeRoomLayout(layoutType[0])
+	}
 	id := s.nextRoomID.Add(1)
-	room := newRoom(id, trimmed, maxPlayers)
+	room := newRoom(id, trimmed, maxPlayers, layout)
 
 	s.mu.Lock()
 	s.rooms[id] = room
 	s.mu.Unlock()
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d)", id, trimmed, maxPlayers))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d, layout=%s)", id, trimmed, maxPlayers, layout.String()))
 	return room.Info(), nil
 }
 
@@ -303,8 +382,10 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 
 	pid := s.nextPlayerID.Add(1)
 	player := newPlayer(pid, playerUUID, hello, room.ID, sessionKey, sender)
+	isAdmin := s.IsAdminUUID(playerUUID)
+	player.SetAdmin(isAdmin)
 
-	existing, err := room.Add(player)
+	existing, seatIdx, spawnTf, err := room.Add(player)
 	if err != nil {
 		return nil, protocol.WelcomeData{}, err
 	}
@@ -315,20 +396,23 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	s.mu.Unlock()
 
 	welcome := protocol.WelcomeData{
-		PlayerID:     pid,
-		UUID:         playerUUID,
-		ServerPubKey: serverPub,
-		RoomKeyEnc:   roomKeyEnc,
-		Room:         room.Info(),
-		Players:      existing,
+		PlayerID:       pid,
+		UUID:           playerUUID,
+		IsAdmin:        isAdmin,
+		ServerPubKey:   serverPub,
+		RoomKeyEnc:     roomKeyEnc,
+		Room:           room.Info(),
+		SeatIndex:      seatIdx,
+		SpawnTransform: spawnTf,
+		Players:        existing,
 	}
 
 	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
 		s.broadcastText(room, joinBytes, pid)
 	}
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: uuid=%s id=%d name=%q type=%s room=%d encrypted=%v",
-		shortUUID(playerUUID), pid, player.Name, player.ClientType, room.ID, sessionKey != nil))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: uuid=%s id=%d name=%q type=%s room=%d seat=#%d encrypted=%v",
+		shortUUID(playerUUID), pid, player.Name, player.ClientType, room.ID, seatIdx, sessionKey != nil))
 	return player, welcome, nil
 }
 
@@ -358,14 +442,17 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		for _, p := range targetRoom.Targets(playerID) {
 			others = append(others, p.State())
 		}
+		curSeat := player.SeatIndex()
 		return protocol.RoomSwitchedData{
-			Room:       targetRoom.Info(),
-			Players:    others,
-			RoomKeyEnc: keyEnc,
+			Room:           targetRoom.Info(),
+			SeatIndex:      curSeat,
+			SpawnTransform: protocol.ComputeSeatTransform(targetRoom.LayoutType(), curSeat),
+			Players:        others,
+			RoomKeyEnc:     keyEnc,
 		}, nil
 	}
 
-	existing, err := targetRoom.Add(player)
+	existing, seatIdx, spawnTf, err := targetRoom.Add(player)
 	if err != nil {
 		return protocol.RoomSwitchedData{}, err
 	}
@@ -392,13 +479,15 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		keyEnc, _ = vrmcrypto.SealBox(sk, targetRoom.Key)
 	}
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) switched room %d -> %d",
-		player.ID, player.Name, oldRoomID, targetRoomID))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) switched room %d -> %d (seat=#%d)",
+		player.ID, player.Name, oldRoomID, targetRoomID, seatIdx))
 
 	return protocol.RoomSwitchedData{
-		Room:       targetRoom.Info(),
-		Players:    existing,
-		RoomKeyEnc: keyEnc,
+		Room:           targetRoom.Info(),
+		SeatIndex:      seatIdx,
+		SpawnTransform: spawnTf,
+		Players:        existing,
+		RoomKeyEnc:     keyEnc,
 	}, nil
 }
 
@@ -531,7 +620,13 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "INVALID_ROOM", "invalid room_create payload")
 			return
 		}
-		info, err := s.CreateRoom(req.Name, req.MaxPlayers)
+		var info protocol.RoomInfo
+		var err error
+		if req.LayoutType != nil {
+			info, err = s.CreateRoom(req.Name, req.MaxPlayers, *req.LayoutType)
+		} else {
+			info, err = s.CreateRoom(req.Name, req.MaxPlayers)
+		}
 		if err != nil {
 			s.sendError(player, "ROOM_CREATE_FAILED", err.Error())
 			return
@@ -559,6 +654,58 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitched, env.Seq, switched); err == nil {
 			s.sendText(player, out)
 		}
+
+	case protocol.TypeSeatSelect:
+		var req protocol.SeatSelectRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_SEAT", "invalid seat_select payload")
+			return
+		}
+		if room == nil {
+			s.sendError(player, "ROOM_NOT_FOUND", "room not found")
+			return
+		}
+		tf, err := room.SelectSeat(player.ID, req.SeatIndex)
+		if err != nil {
+			s.sendError(player, "SEAT_SELECT_FAILED", err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeSeatUpdated, env.Seq, protocol.SeatUpdatedData{
+			PlayerID:  player.ID,
+			SeatIndex: req.SeatIndex,
+			Transform: tf,
+		}); err == nil {
+			s.broadcastText(room, out, 0)
+		}
+		s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) moved to seat #%d in room %d",
+			player.ID, player.Name, req.SeatIndex, room.ID))
+
+	case protocol.TypeRoomLayoutUpdate:
+		if !player.IsAdmin() {
+			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected room_layout_update from non-admin player %d (%s)", player.ID, player.Name))
+			s.sendError(player, "FORBIDDEN", "仅管理员可修改房间座位排布")
+			return
+		}
+		var req protocol.RoomLayoutUpdateRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_LAYOUT", "invalid room_layout_update payload")
+			return
+		}
+		if room == nil {
+			s.sendError(player, "ROOM_NOT_FOUND", "room not found")
+			return
+		}
+		seats := room.SetLayout(req.LayoutType)
+		layout := room.LayoutType()
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdated, env.Seq, protocol.RoomLayoutUpdatedData{
+			RoomID:     room.ID,
+			LayoutType: layout,
+			Seats:      seats,
+		}); err == nil {
+			s.broadcastText(room, out, 0)
+		}
+		s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d layout updated to %s by player %d (%s)",
+			room.ID, layout.String(), player.ID, player.Name))
 
 	default:
 		s.events.Publish(LevelWarn, "signal", fmt.Sprintf("unknown message type %q from player %d", env.Type, player.ID))

@@ -1091,10 +1091,140 @@ body {
   position: absolute;
   top: 14px;
   right: 14px;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  padding-right: 2px;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 9px;
+  gap: 8px;
+}
+
+.btn-hud-action {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--mac-border);
+  background: var(--mac-hud);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+
+.btn-hud-action:hover {
+  background: var(--mac-surface-elevated);
+  border-color: var(--accent);
+}
+
+.seating-panel {
+  width: 280px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--mac-hud);
+  border: 1px solid var(--mac-border);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.seating-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.layout-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--mac-input);
+  border: 1px solid var(--mac-border);
+}
+
+.seg-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.seat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.seat-btn {
+  height: 28px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--mac-border);
+  background: var(--mac-control);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.seat-btn.empty:hover {
+  background: var(--mac-control-hover);
+  border-color: var(--accent);
+}
+
+.seat-btn.mine {
+  background: var(--accent);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-weight: 600;
+  cursor: default;
+}
+
+.seat-btn.occupied {
+  background: rgba(48, 209, 88, 0.14);
+  border-color: rgba(48, 209, 88, 0.35);
+  color: #9ff7b5;
+  cursor: not-allowed;
+}
+
+.seating-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.seating-hint {
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .controls-card {

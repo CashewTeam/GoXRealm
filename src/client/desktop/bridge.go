@@ -142,6 +142,15 @@ func newLocalBridge(configPath string) *localBridge {
 		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
 			b.emitEvent("room_switched", ev)
 		},
+		OnSeatUpdated: func(ev protocol.SeatUpdatedData) {
+			b.emitEvent("seat_updated", ev)
+		},
+		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) {
+			b.emitEvent("room_layout_updated", ev)
+		},
+		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
+			b.emitEvent("player_role_updated", ev)
+		},
 		OnChat: func(msg protocol.ChatBroadcastData) {
 			b.emitEvent("chat", msg)
 		},
@@ -249,6 +258,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("GET /bridge/rooms", b.handleRooms)
 	mux.HandleFunc("POST /bridge/rooms/create", b.handleRoomCreate)
 	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
+	mux.HandleFunc("POST /bridge/rooms/layout", b.handleRoomLayoutUpdate)
+	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
 	mux.HandleFunc("GET /bridge/avatar/local/{hash}", b.handleAvatarLocalGet)
@@ -1114,9 +1125,10 @@ func (b *localBridge) handleEmbeddedServerStart(w http.ResponseWriter, r *http.R
 	cfgCopy := cfg
 	store.EmbeddedServer = &cfgCopy
 	_ = clientcore.SaveProfileStore(b.configPath, store)
+	hostUUID := b.activeUUID
 	b.cfgMu.Unlock()
 
-	status, err := b.embedded.Start(cfg)
+	status, err := b.embedded.Start(cfg, hostUUID)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{
 			"error":  err.Error(),
@@ -1174,6 +1186,10 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	b.cfgMu.Unlock()
 
+	if b.embedded != nil {
+		b.embedded.EnsureHostAdminForTarget(profile.LastServerAddr, profile.UUID)
+	}
+
 	welcome, err := b.client.Connect(r.Context(), clientcore.ConnectOptions{
 		ServerAddr: profile.LastServerAddr,
 		UUID:       profile.UUID,
@@ -1187,11 +1203,14 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
-		"playerId":  welcome.PlayerID,
-		"uuid":      welcome.UUID,
-		"room":      welcome.Room,
-		"players":   welcome.Players,
-		"encrypted": b.client.IsEncrypted(),
+		"playerId":       welcome.PlayerID,
+		"uuid":           welcome.UUID,
+		"isAdmin":        welcome.IsAdmin,
+		"room":           welcome.Room,
+		"seatIndex":      welcome.SeatIndex,
+		"spawnTransform": welcome.SpawnTransform,
+		"players":        welcome.Players,
+		"encrypted":      b.client.IsEncrypted(),
 	})
 }
 
@@ -1228,7 +1247,7 @@ func (b *localBridge) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.CreateRoom(req.Name, req.MaxPlayers); err != nil {
+	if err := b.client.CreateRoomWithLayout(req.Name, req.MaxPlayers, req.LayoutType); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1242,6 +1261,32 @@ func (b *localBridge) handleRoomSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := b.client.SwitchRoom(req.RoomID); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleSeatSelect(w http.ResponseWriter, r *http.Request) {
+	var req protocol.SeatSelectRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.SelectSeat(req.SeatIndex); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleRoomLayoutUpdate(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RoomLayoutUpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.UpdateRoomLayout(req.LayoutType); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

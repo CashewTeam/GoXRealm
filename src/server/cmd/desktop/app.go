@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/protocol"
 )
 
 var (
@@ -42,6 +43,7 @@ type ServerApp struct {
 	cfgListenHost      string
 	cfgListenPort      string
 	cfgMaxPlayers      string
+	cfgDefaultLayout   int // 0 = Round, 1 = Side by side
 	cfgRoomPassword    string
 	cfgAvatarCacheDir  string
 	cfgMaxAvatarMB     string
@@ -90,6 +92,7 @@ func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 		}
 	}
 	a.cfgMaxPlayers = strconv.Itoa(cfg.MaxPlayers)
+	a.cfgDefaultLayout = int(protocol.NormalizeRoomLayout(cfg.DefaultRoomLayout))
 	a.cfgRoomPassword = cfg.RoomPassword
 	a.cfgAvatarCacheDir = cfg.AvatarCacheDir
 	a.cfgMaxAvatarMB = strconv.FormatInt(cfg.MaxAvatarBytes/(1024*1024), 10)
@@ -150,6 +153,7 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		ServerName:          strings.TrimSpace(a.cfgServerName),
 		ListenAddr:          listen,
 		MaxPlayers:          maxPlayers,
+		DefaultRoomLayout:   protocol.NormalizeRoomLayout(protocol.RoomLayoutType(a.cfgDefaultLayout)),
 		RoomPassword:        a.cfgRoomPassword,
 		AvatarCacheDir:      strings.TrimSpace(a.cfgAvatarCacheDir),
 		MaxAvatarBytes:      maxAvatarMB * 1024 * 1024,
@@ -158,6 +162,7 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		HeartbeatTimeoutSec: hbSec,
 		VoiceMaxDistance:    float32(voiceDist),
 		EnableLANDiscovery:  a.cfgEnableDiscovery,
+		AdminUUIDs:          append([]string(nil), a.ctrl.Snapshot().Config.AdminUUIDs...),
 		TLSCertFile:         strings.TrimSpace(a.cfgTLSCertFile),
 		TLSKeyFile:          strings.TrimSpace(a.cfgTLSKeyFile),
 	}
@@ -302,6 +307,7 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 				ui.Column(c).FillWidth().Padding(14, 16).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Text(c, fmt.Sprintf("房间 #%d · %s", room.RoomID, room.Name)).FontSize(15).Bold().TextColor(colText)
+						ui.Badge(c, room.LayoutType.String())
 						ui.Badge(c, fmt.Sprintf("%d / %d 人", len(room.Players), room.MaxPlayers))
 					})
 
@@ -318,11 +324,13 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 
 					// Table header
 					ui.Row(c).FillWidth().Padding(6, 10).Radius(6).Background(colCardAlt).Gap(8).Children(func() {
-						ui.Text(c, "UUID").Width(120).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "座位").Width(52).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "UUID").Width(105).FontSize(12).Bold().TextColor(colMuted)
 						ui.Text(c, "昵称").Grow(1).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "类型").Width(85).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "VRM Hash").Width(130).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "加入时间").Width(80).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "类型").Width(72).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "VRM Hash").Width(110).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "加入时间").Width(70).FontSize(12).Bold().TextColor(colMuted)
+						ui.Text(c, "权限管理").Width(112).FontSize(12).Bold().TextColor(colMuted)
 					})
 
 					for _, p := range room.Players {
@@ -331,15 +339,33 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 							hashLabel = p.AvatarHash[:12] + "..."
 						}
 						uuidLabel := p.UUID
-						if len(uuidLabel) > 13 {
-							uuidLabel = uuidLabel[:13] + "..."
+						if len(uuidLabel) > 12 {
+							uuidLabel = uuidLabel[:12] + "..."
+						}
+						seatLabel := fmt.Sprintf("#%d", p.SeatIndex)
+						nameLabel := fmt.Sprintf("%s (#%d)", p.Name, p.PlayerID)
+						if p.IsAdmin {
+							nameLabel += " [管理员]"
 						}
 						ui.Row(c).FillWidth().Padding(7, 10).Radius(6).Border(1, colBorder).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, uuidLabel).Width(120).FontSize(12).Bold().TextColor(colInfoLog)
-							ui.Text(c, fmt.Sprintf("%s (#%d)", p.Name, p.PlayerID)).Grow(1).FontSize(13).TextColor(colText)
-							ui.Text(c, p.ClientType.String()).Width(85).FontSize(12).TextColor(colGreen)
-							ui.Text(c, hashLabel).Width(130).FontSize(12).TextColor(colMuted)
-							ui.Text(c, p.JoinedAt.Format("15:04:05")).Width(80).FontSize(12).TextColor(colMuted)
+							ui.Text(c, seatLabel).Width(52).FontSize(12).Bold().TextColor(colAmber)
+							ui.Text(c, uuidLabel).Width(105).FontSize(12).Bold().TextColor(colInfoLog)
+							ui.Text(c, nameLabel).Grow(1).FontSize(13).TextColor(colText)
+							ui.Text(c, p.ClientType.String()).Width(72).FontSize(12).TextColor(colGreen)
+							ui.Text(c, hashLabel).Width(110).FontSize(12).TextColor(colMuted)
+							ui.Text(c, p.JoinedAt.Format("15:04:05")).Width(70).FontSize(12).TextColor(colMuted)
+							ui.Row(c).Width(112).AlignItems(ui.Center).Children(func() {
+								playerUUID := p.UUID
+								if p.IsAdmin {
+									if ui.Button(c, "取消管理员").Clicked() {
+										go func(u string) { _ = a.ctrl.SetPlayerAdmin(u, false) }(playerUUID)
+									}
+								} else {
+									if ui.Button(c, "设为管理员").Clicked() {
+										go func(u string) { _ = a.ctrl.SetPlayerAdmin(u, true) }(playerUUID)
+									}
+								}
+							})
 						})
 					}
 				})
@@ -370,7 +396,10 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 						ui.TextInput(c, &a.cfgListenPort).FillWidth().Placeholder("25545")
 					})
 					ui.Field(c, "最大在线玩家数", func() {
-						ui.TextInput(c, &a.cfgMaxPlayers).FillWidth().Placeholder("32")
+						ui.TextInput(c, &a.cfgMaxPlayers).FillWidth().Placeholder("7")
+					})
+					ui.Field(c, "默认房间座位布局", func() {
+						ui.Segmented(c, &a.cfgDefaultLayout, "0: Round (圆环)", "1: Side by side (平行)")
 					})
 					ui.Field(c, "房间密码（可选，启用后校验密码并混入会话加密）", func() {
 						ui.TextInput(c, &a.cfgRoomPassword).FillWidth().Placeholder("留空表示无密码（仍自动 ECDH 加密）")

@@ -118,15 +118,31 @@
           <button id="btn-room-refresh" type="button" class="btn-icon" title="刷新房间列表">↻</button>
           <button id="btn-room-create" type="button" class="btn-icon" title="新建房间">+</button>
         </div>
+        <button id="btn-reset-seat" type="button" class="btn-hud-action" title="回到当前座位坐标与初始朝向 (快捷键 R)">重置视角 (R)</button>
         <button id="btn-disconnect" class="btn-danger">返回主页</button>
       </div>
 
       <div class="hud-top-right">
         <div class="controls-card">
           <div><kbd>WASD</kbd> 移动 · <kbd>Shift</kbd> 疾跑 · <kbd>Space</kbd> 跳跃 · <kbd>V</kbd> 按键说话</div>
-          <div><kbd>点击画面</kbd> 锁定视角 · <kbd>ESC</kbd> 释放鼠标 · <kbd>F5</kbd> 切换视角</div>
+          <div><kbd>点击画面</kbd> 锁定视角 · <kbd>ESC</kbd> 释放鼠标 · <kbd>F5</kbd> 视角 · <kbd>R</kbd> 回座</div>
           <div id="hud-camera-mode" class="cam-mode">视角：第三人称 (按 F5 切换)</div>
           <div id="hud-coords" class="coords">Pos: 0.00, 0.00, 0.00</div>
+        </div>
+
+        <div class="seating-panel">
+          <div class="seating-header">
+            <span>座位与布局</span>
+            <div class="layout-segmented" title="切换当前房间的全员座位排列布局">
+              <button id="btn-layout-round" type="button" class="seg-btn active" data-layout="0">Round</button>
+              <button id="btn-layout-side" type="button" class="seg-btn" data-layout="1">Side by side</button>
+            </div>
+          </div>
+          <div id="seat-grid" class="seat-grid"></div>
+          <div class="seating-footer">
+            <span class="seating-hint">点击空座换位 ·</span>
+            <button id="btn-reset-seat-panel" type="button" class="btn-mini">重置位置与视角 (R)</button>
+          </div>
         </div>
 
         <div class="avatar-panel">
@@ -416,14 +432,22 @@
               <input id="emb-password" type="password" class="mac-input" placeholder="留空表示无密码" maxlength="64" />
             </label>
             <label class="field">
-              <span class="field-label">最大人数</span>
-              <input id="emb-max-players" type="number" class="mac-input" min="2" max="128" value="32" />
+              <span class="field-label">默认最大人数</span>
+              <input id="emb-max-players" type="number" class="mac-input" min="2" max="128" value="7" />
             </label>
             <label class="field">
               <span class="field-label">3D 语音范围 (m, 0=无限)</span>
               <input id="emb-voice-dist" type="number" class="mac-input" min="0" max="500" step="1" value="0" />
             </label>
           </div>
+
+          <label class="field">
+            <span class="field-label">默认房间座位布局</span>
+            <select id="emb-default-layout" class="mac-select">
+              <option value="0">0 · Round（圆环围坐，直径 3.75m，适合日常聊天）</option>
+              <option value="1">1 · Side by side（平行并排，朝向屏占，适合内容分享 / VR）</option>
+            </select>
+          </label>
 
           <label class="mac-checkbox-row">
             <input id="emb-lan-disc" type="checkbox" checked />
@@ -486,6 +510,36 @@
           <button id="btn-confirm-ok" type="button" class="btn-del-solid">确认删除</button>
         </div>
       </div>
+    </div>
+
+    <!-- Modal 8: Create Room (with Seating Layout Choice) -->
+    <div id="room-create-modal" class="modal-backdrop hidden">
+      <form id="room-create-form" class="modal-card modal-sheet-sm">
+        <div class="modal-header">
+          <div>
+            <h2>创建新房间</h2>
+            <p class="modal-sub">设置房间名称与初始座位布局</p>
+          </div>
+          <button id="btn-room-create-cancel" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+        <div class="sheet-body">
+          <label class="field">
+            <span class="field-label">房间名称</span>
+            <input id="room-create-name" type="text" class="mac-input" placeholder="例如：圆桌聊天室" maxlength="40" required />
+          </label>
+          <label class="field">
+            <span class="field-label">房间座位布局</span>
+            <select id="room-create-layout" class="mac-select">
+              <option value="0">0 · Round（圆环围坐）</option>
+              <option value="1">1 · Side by side（平行并排）</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-room-create-cancel-2" type="button" class="mac-btn">取消</button>
+          <button id="btn-room-create-submit" type="submit" class="mac-btn-primary">创建并进入</button>
+        </div>
+      </form>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
