@@ -12,7 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	vrmcrypto "vrmlanserver/src/shared/crypto"
 )
 
 var (
@@ -20,11 +23,22 @@ var (
 	ErrDownloadHashFailed = errors.New("downloaded avatar sha256 mismatch")
 )
 
-// AvatarCache manages local disk storage of VRM models indexed by SHA-256,
-// shared across Desktop and Headless clients.
+type blobIndexEntry struct {
+	plainPath  string
+	cipherSize int64
+}
+
+// AvatarCache manages local disk storage of plaintext VRM models indexed by SHA-256,
+// shared across Desktop and Headless clients. When convergent indexing is enabled for
+// an embedded server, it structurally implements server/core.LocalPlainAvatarProvider.
 type AvatarCache struct {
 	dir        string
 	httpClient *http.Client
+
+	mu                sync.RWMutex
+	convergentIndexed bool
+	blobIndex         map[string]blobIndexEntry
+	onBlobIndexed     func(blobHash string)
 }
 
 func NewAvatarCache(dir string) (*AvatarCache, error) {
@@ -39,6 +53,7 @@ func NewAvatarCache(dir string) (*AvatarCache, error) {
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
+		blobIndex: make(map[string]blobIndexEntry),
 	}, nil
 }
 
@@ -72,11 +87,141 @@ func (a *AvatarCache) HasLocal(hash string) bool {
 	return err == nil
 }
 
+// SetOnBlobIndexed sets an optional callback invoked whenever a plaintext avatar is indexed
+// under its convergent ciphertext blobHash (used by embedded server to purge redundant copies).
+func (a *AvatarCache) SetOnBlobIndexed(fn func(blobHash string)) {
+	a.mu.Lock()
+	a.onBlobIndexed = fn
+	a.mu.Unlock()
+}
+
+// EnableConvergentIndex enables automatic indexing of local plaintext VRM files into
+// their convergent ciphertext blobHash and scans existing files in the client cache dir.
+func (a *AvatarCache) EnableConvergentIndex() error {
+	a.mu.Lock()
+	a.convergentIndexed = true
+	a.mu.Unlock()
+
+	entries, err := os.ReadDir(a.dir)
+	if err != nil {
+		return err
+	}
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".vrm") {
+			continue
+		}
+		hash := strings.TrimSuffix(de.Name(), ".vrm")
+		if !IsValidSHA256(hash) {
+			continue
+		}
+		_, _, _ = a.IndexLocalFile(a.Path(hash))
+	}
+	return nil
+}
+
+// IndexLocalFile indexes an arbitrary local plaintext VRM path by computing its convergent blobHash.
+func (a *AvatarCache) IndexLocalFile(path string) (plainHash, blobHash string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	return a.indexPlainBytes(path, data)
+}
+
+func (a *AvatarCache) indexPlainBytes(path string, data []byte) (plainHash, blobHash string, err error) {
+	plainHash, blobHash, ct, err := vrmcrypto.ConvergentCiphertextFromPlain(data)
+	if err != nil {
+		return "", "", err
+	}
+	a.mu.Lock()
+	a.blobIndex[blobHash] = blobIndexEntry{
+		plainPath:  path,
+		cipherSize: int64(len(ct)),
+	}
+	cb := a.onBlobIndexed
+	a.mu.Unlock()
+
+	if cb != nil {
+		cb(blobHash)
+	}
+	return plainHash, blobHash, nil
+}
+
+// SharedPlainCount returns the number of locally indexed plaintext avatars available to an embedded server.
+func (a *AvatarCache) SharedPlainCount() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return len(a.blobIndex)
+}
+
+// HasConvergentBlob checks whether blobHash maps to an existing local plaintext VRM file.
+func (a *AvatarCache) HasConvergentBlob(blobHash string) (int64, bool) {
+	blobHash = strings.ToLower(strings.TrimSpace(blobHash))
+	if !IsValidSHA256(blobHash) {
+		return 0, false
+	}
+	a.mu.RLock()
+	entry, ok := a.blobIndex[blobHash]
+	a.mu.RUnlock()
+	if !ok {
+		return 0, false
+	}
+	if _, err := os.Stat(entry.plainPath); err != nil {
+		a.mu.Lock()
+		delete(a.blobIndex, blobHash)
+		a.mu.Unlock()
+		return 0, false
+	}
+	return entry.cipherSize, true
+}
+
+// ReadConvergentBlob reads the indexed plaintext VRM from disk and encrypts it deterministically in memory.
+func (a *AvatarCache) ReadConvergentBlob(blobHash string) ([]byte, time.Time, bool, error) {
+	blobHash = strings.ToLower(strings.TrimSpace(blobHash))
+	if !IsValidSHA256(blobHash) {
+		return nil, time.Time{}, false, ErrInvalidHash
+	}
+	a.mu.RLock()
+	entry, ok := a.blobIndex[blobHash]
+	a.mu.RUnlock()
+	if !ok {
+		return nil, time.Time{}, false, nil
+	}
+	info, err := os.Stat(entry.plainPath)
+	if err != nil {
+		a.mu.Lock()
+		delete(a.blobIndex, blobHash)
+		a.mu.Unlock()
+		return nil, time.Time{}, false, nil
+	}
+	plain, err := os.ReadFile(entry.plainPath)
+	if err != nil {
+		return nil, time.Time{}, true, err
+	}
+	_, gotBlobHash, ct, err := vrmcrypto.ConvergentCiphertextFromPlain(plain)
+	if err != nil {
+		return nil, time.Time{}, true, err
+	}
+	if gotBlobHash != blobHash {
+		a.mu.Lock()
+		delete(a.blobIndex, blobHash)
+		a.mu.Unlock()
+		return nil, time.Time{}, false, nil
+	}
+	return ct, info.ModTime(), true, nil
+}
+
 // SaveLocal writes raw VRM bytes into the local disk cache and returns its SHA-256 hash.
 func (a *AvatarCache) SaveLocal(data []byte) (string, string, error) {
 	hash := ComputeSHA256(data)
 	target := a.Path(hash)
 	if _, err := os.Stat(target); err == nil {
+		a.mu.RLock()
+		indexed := a.convergentIndexed
+		a.mu.RUnlock()
+		if indexed {
+			_, _, _ = a.indexPlainBytes(target, data)
+		}
 		return hash, target, nil
 	}
 	tmp, err := os.CreateTemp(a.dir, ".local-*.tmp")
@@ -96,10 +241,22 @@ func (a *AvatarCache) SaveLocal(data []byte) (string, string, error) {
 	if err := os.Rename(tmpPath, target); err != nil {
 		if _, statErr := os.Stat(target); statErr == nil {
 			_ = os.Remove(tmpPath)
+			a.mu.RLock()
+			indexed := a.convergentIndexed
+			a.mu.RUnlock()
+			if indexed {
+				_, _, _ = a.indexPlainBytes(target, data)
+			}
 			return hash, target, nil
 		}
 		_ = os.Remove(tmpPath)
 		return "", "", err
+	}
+	a.mu.RLock()
+	indexed := a.convergentIndexed
+	a.mu.RUnlock()
+	if indexed {
+		_, _, _ = a.indexPlainBytes(target, data)
 	}
 	return hash, target, nil
 }

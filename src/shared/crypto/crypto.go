@@ -241,3 +241,16 @@ func DecryptAvatarConvergent(plainSum [32]byte, ciphertext []byte) ([]byte, erro
 	}
 	return plain, nil
 }
+
+// ConvergentCiphertextFromPlain deterministically computes the plaintext SHA-256,
+// ciphertext blob SHA-256, and encrypted ciphertext bytes from plaintext VRM data.
+func ConvergentCiphertextFromPlain(plainData []byte) (plainHashHex, blobHashHex string, ciphertext []byte, err error) {
+	plainSum := sha256.Sum256(plainData)
+	blobKey, blobNonce := DeriveConvergentAvatarKeyAndNonce(plainSum)
+	ciphertext, err = EncryptWithNonce(blobKey, blobNonce, plainData)
+	if err != nil {
+		return "", "", nil, err
+	}
+	blobSum := sha256.Sum256(ciphertext)
+	return hex.EncodeToString(plainSum[:]), hex.EncodeToString(blobSum[:]), ciphertext, nil
+}

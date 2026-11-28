@@ -27,6 +27,31 @@ export interface ClientProfile {
 export interface ClientProfileStore {
   activeUuid: string;
   profiles: ClientProfile[];
+  embeddedServer?: EmbeddedServerConfig;
+}
+
+export interface EmbeddedServerConfig {
+  serverName: string;
+  port: number;
+  maxPlayers: number;
+  roomPassword: string;
+  voiceMaxDistance: number;
+  enableLanDiscovery: boolean;
+  avatarCacheTtlDays: number;
+}
+
+export interface EmbeddedServerStatus {
+  running: boolean;
+  boundAddr?: string;
+  port: number;
+  lanAddresses: string[];
+  onlinePlayers: number;
+  roomCount: number;
+  diskCacheCount: number;
+  diskCacheBytes: number;
+  sharedPlainCount: number;
+  config: EmbeddedServerConfig;
+  lastError?: string;
 }
 
 export interface PlayerState {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -27,6 +28,13 @@ type avatarEntry struct {
 	lastAccess time.Time
 }
 
+// LocalPlainAvatarProvider allows an embedded server to serve convergent ciphertexts
+// directly from the local client's plaintext VRM files without storing duplicate ciphertext blobs on disk.
+type LocalPlainAvatarProvider interface {
+	HasConvergentBlob(blobHash string) (cipherSize int64, ok bool)
+	ReadConvergentBlob(blobHash string) (ciphertext []byte, modTime time.Time, ok bool, err error)
+}
+
 // AvatarStore caches VRM binary blobs on disk indexed by SHA-256 with LRU & TTL eviction.
 type AvatarStore struct {
 	dir       string
@@ -35,10 +43,11 @@ type AvatarStore struct {
 	inUseFn   func() map[string]struct{}
 	onEventFn func(level EventLevel, msg string)
 
-	mu         sync.Mutex
-	ttl        time.Duration
-	entries    map[string]*avatarEntry
-	totalBytes int64
+	mu            sync.Mutex
+	ttl           time.Duration
+	entries       map[string]*avatarEntry
+	totalBytes    int64
+	plainProvider LocalPlainAvatarProvider
 }
 
 func NewAvatarStore(dir string, maxFileBytes, maxCacheBytes int64, inUseFn func() map[string]struct{}, onEvent func(EventLevel, string)) (*AvatarStore, error) {
@@ -116,10 +125,76 @@ func (a *AvatarStore) SetTTL(ttl time.Duration) {
 	a.mu.Unlock()
 }
 
+func (a *AvatarStore) SetPlainProvider(p LocalPlainAvatarProvider) {
+	a.mu.Lock()
+	a.plainProvider = p
+	a.mu.Unlock()
+}
+
+// PurgeCoveredByPlainProvider removes any disk ciphertext blobs that are already
+// served on demand by the attached LocalPlainAvatarProvider, eliminating duplicate storage.
+func (a *AvatarStore) PurgeCoveredByPlainProvider() int {
+	a.mu.Lock()
+	provider := a.plainProvider
+	if provider == nil {
+		a.mu.Unlock()
+		return 0
+	}
+	var covered []string
+	for hash := range a.entries {
+		if _, ok := provider.HasConvergentBlob(hash); ok {
+			covered = append(covered, hash)
+		}
+	}
+	removed := 0
+	for _, hash := range covered {
+		if entry, ok := a.entries[hash]; ok {
+			_ = os.Remove(a.filePath(hash))
+			delete(a.entries, hash)
+			a.totalBytes -= entry.size
+			removed++
+		}
+	}
+	if a.totalBytes < 0 {
+		a.totalBytes = 0
+	}
+	a.mu.Unlock()
+	return removed
+}
+
+// RemoveCachedBlob deletes a specific cached blob from disk/index if present (e.g. when local plaintext supersedes it).
+func (a *AvatarStore) RemoveCachedBlob(hash string) bool {
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	if !IsValidSHA256(hash) {
+		return false
+	}
+	a.mu.Lock()
+	entry, ok := a.entries[hash]
+	if ok {
+		_ = os.Remove(a.filePath(hash))
+		delete(a.entries, hash)
+		a.totalBytes -= entry.size
+		if a.totalBytes < 0 {
+			a.totalBytes = 0
+		}
+	}
+	a.mu.Unlock()
+	return ok
+}
+
 func (a *AvatarStore) Has(hash string) (int64, bool) {
 	if !IsValidSHA256(hash) {
 		return 0, false
 	}
+	a.mu.Lock()
+	provider := a.plainProvider
+	a.mu.Unlock()
+	if provider != nil {
+		if sz, ok := provider.HasConvergentBlob(hash); ok {
+			return sz, true
+		}
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	entry, ok := a.entries[hash]
@@ -138,6 +213,31 @@ func (a *AvatarStore) Has(hash string) (int64, bool) {
 	}
 	entry.lastAccess = now
 	return entry.size, true
+}
+
+// OpenReadSeeker returns a seekable stream (and optional Closer) for HTTP serving,
+// checking LocalPlainAvatarProvider first before falling back to cached disk blobs.
+func (a *AvatarStore) OpenReadSeeker(hash string) (io.ReadSeeker, io.Closer, int64, time.Time, error) {
+	if !IsValidSHA256(hash) {
+		return nil, nil, 0, time.Time{}, ErrInvalidAvatarHash
+	}
+	a.mu.Lock()
+	provider := a.plainProvider
+	a.mu.Unlock()
+	if provider != nil {
+		ct, modTime, ok, err := provider.ReadConvergentBlob(hash)
+		if ok {
+			if err != nil {
+				return nil, nil, 0, time.Time{}, err
+			}
+			return bytes.NewReader(ct), nil, int64(len(ct)), modTime, nil
+		}
+	}
+	f, sz, modTime, err := a.Open(hash)
+	if err != nil {
+		return nil, nil, 0, time.Time{}, err
+	}
+	return f, f, sz, modTime, nil
 }
 
 // Open returns an open read-only file handle and its size for streaming over HTTP.

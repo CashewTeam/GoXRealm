@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 type localBridge struct {
 	client     *clientcore.Client
 	configPath string
+	embedded   *embeddedServerHost
 
 	cfgMu      sync.Mutex
 	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
@@ -154,6 +156,17 @@ func newLocalBridge(configPath string) *localBridge {
 			b.broadcastBinary(rawFrame)
 		},
 	})
+	var embCfg clientcore.EmbeddedServerConfig
+	if store.EmbeddedServer != nil {
+		embCfg = *store.EmbeddedServer
+	} else {
+		embCfg = clientcore.DefaultEmbeddedServerConfig()
+	}
+	b.embedded = newEmbeddedServerHost(
+		b.client.AvatarCache(),
+		filepath.Join(".", "cache", "embedded_server_avatars"),
+		embCfg,
+	)
 	return b
 }
 
@@ -171,6 +184,11 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("DELETE /bridge/profiles/{uuid}", b.handleProfileDelete)
 	mux.HandleFunc("POST /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarSave)
 	mux.HandleFunc("DELETE /bridge/profiles/{uuid}/avatar", b.handleProfileAvatarClear)
+
+	mux.HandleFunc("GET /bridge/embedded-server/status", b.handleEmbeddedServerStatus)
+	mux.HandleFunc("PUT /bridge/embedded-server/config", b.handleEmbeddedServerConfig)
+	mux.HandleFunc("POST /bridge/embedded-server/start", b.handleEmbeddedServerStart)
+	mux.HandleFunc("POST /bridge/embedded-server/stop", b.handleEmbeddedServerStop)
 
 	mux.HandleFunc("POST /bridge/connect", b.handleConnect)
 	mux.HandleFunc("POST /bridge/disconnect", b.handleDisconnect)
@@ -208,6 +226,9 @@ func (b *localBridge) Start() (string, error) {
 
 func (b *localBridge) Stop() {
 	b.client.Disconnect()
+	if b.embedded != nil {
+		_ = b.embedded.Stop()
+	}
 	b.mu.Lock()
 	srv := b.httpSrv
 	b.httpSrv = nil
@@ -444,6 +465,66 @@ func (b *localBridge) handleProfileAvatarClear(w http.ResponseWriter, r *http.Re
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
 	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleEmbeddedServerStatus(w http.ResponseWriter, r *http.Request) {
+	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
+}
+
+func (b *localBridge) handleEmbeddedServerConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg clientcore.EmbeddedServerConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	cfg.Normalize()
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	cfgCopy := cfg
+	store.EmbeddedServer = &cfgCopy
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	b.cfgMu.Unlock()
+
+	b.embedded.SetConfig(cfg)
+	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
+}
+
+func (b *localBridge) handleEmbeddedServerStart(w http.ResponseWriter, r *http.Request) {
+	var cfg clientcore.EmbeddedServerConfig
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+			return
+		}
+	} else {
+		cfg = b.embedded.Status().Config
+	}
+	cfg.Normalize()
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	cfgCopy := cfg
+	store.EmbeddedServer = &cfgCopy
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	b.cfgMu.Unlock()
+
+	status, err := b.embedded.Start(cfg)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  err.Error(),
+			"status": status,
+		})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, status)
+}
+
+func (b *localBridge) handleEmbeddedServerStop(w http.ResponseWriter, r *http.Request) {
+	if err := b.embedded.Stop(); err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
 }
 
 type connectRequest struct {

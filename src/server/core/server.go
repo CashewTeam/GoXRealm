@@ -83,6 +83,12 @@ func (s *Server) AvatarStore() *AvatarStore {
 	return s.avatarStore
 }
 
+func (s *Server) SetAvatarPlainProvider(p LocalPlainAvatarProvider) {
+	if s.avatarStore != nil {
+		s.avatarStore.SetPlainProvider(p)
+	}
+}
+
 func (s *Server) inUseAvatarHashes() map[string]struct{} {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

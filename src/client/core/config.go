@@ -26,10 +26,53 @@ type ClientProfile struct {
 // ClientConfig is an alias kept for backwards compatibility with callers referencing ClientConfig.
 type ClientConfig = ClientProfile
 
-// ClientProfileStore holds multiple saved player profiles and tracks the last selected active UUID.
+// EmbeddedServerConfig holds settings for the client's built-in VRM server.
+type EmbeddedServerConfig struct {
+	ServerName         string  `json:"serverName"`
+	Port               int     `json:"port"`
+	MaxPlayers         int     `json:"maxPlayers"`
+	RoomPassword       string  `json:"roomPassword"`
+	VoiceMaxDistance   float32 `json:"voiceMaxDistance"`
+	EnableLANDiscovery bool    `json:"enableLanDiscovery"`
+	AvatarCacheTTLDays int     `json:"avatarCacheTtlDays"`
+}
+
+func DefaultEmbeddedServerConfig() EmbeddedServerConfig {
+	return EmbeddedServerConfig{
+		ServerName:         "VRMLan Embedded",
+		Port:               25545,
+		MaxPlayers:         32,
+		EnableLANDiscovery: true,
+		AvatarCacheTTLDays: 7,
+	}
+}
+
+func (c *EmbeddedServerConfig) Normalize() {
+	def := DefaultEmbeddedServerConfig()
+	c.ServerName = strings.TrimSpace(c.ServerName)
+	if c.ServerName == "" {
+		c.ServerName = def.ServerName
+	}
+	if c.Port < 1 || c.Port > 65535 {
+		c.Port = def.Port
+	}
+	if c.MaxPlayers <= 0 {
+		c.MaxPlayers = def.MaxPlayers
+	}
+	if c.VoiceMaxDistance < 0 {
+		c.VoiceMaxDistance = 0
+	}
+	if c.AvatarCacheTTLDays < 0 {
+		c.AvatarCacheTTLDays = 0
+	}
+}
+
+// ClientProfileStore holds multiple saved player profiles, tracks the last selected active UUID,
+// and persists optional embedded server configuration.
 type ClientProfileStore struct {
-	ActiveUUID string          `json:"activeUuid"`
-	Profiles   []ClientProfile `json:"profiles"`
+	ActiveUUID     string                `json:"activeUuid"`
+	Profiles       []ClientProfile       `json:"profiles"`
+	EmbeddedServer *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
 }
 
 func DefaultClientProfile() ClientProfile {
@@ -87,6 +130,13 @@ func (s *ClientProfileStore) Normalize() {
 	s.ActiveUUID = protocol.NormalizeUUID(s.ActiveUUID)
 	if _, ok := seen[s.ActiveUUID]; !ok {
 		s.ActiveUUID = s.Profiles[0].UUID
+	}
+
+	if s.EmbeddedServer == nil {
+		def := DefaultEmbeddedServerConfig()
+		s.EmbeddedServer = &def
+	} else {
+		s.EmbeddedServer.Normalize()
 	}
 }
 

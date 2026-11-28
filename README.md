@@ -37,10 +37,10 @@
 
 | 产物 / 目录 | 说明 |
 | :--- | :--- |
-| `bin/vrm-server-ui.exe` (`src/server/cmd/desktop`) | 服务端桌面管理端（MyGo Native UI，无黑框） |
-| `bin/vrm-server.exe` (`src/server/cmd/headless`) | 服务端无头命令行版 |
-| `bin/vrm-client-desktop.exe` (`src/client/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，无黑框） |
-| `bin/vrm-bot.exe` (`src/client/headless`) | 无头 AI / 联机压测机器人（复用 `src/client/core`） |
+| `bin/server/vrm-server-ui.exe` (`src/server/cmd/desktop`) | 服务端桌面管理端（MyGo Native UI，无黑框） |
+| `bin/server/vrm-server.exe` (`src/server/cmd/headless`) | 服务端无头命令行版 |
+| `bin/client/vrm-client-desktop.exe` (`src/client/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，内置快速开房服务端，无黑框） |
+| `bin/client/vrm-bot.exe` (`src/client/headless`) | 无头 AI / 联机压测机器人（复用 `src/client/core`） |
 | `src/server/mobile` | Android / PICO `gomobile` 嵌入式服务端外观包 |
 
 ---
@@ -60,16 +60,16 @@ Push-Location src\client\desktop\frontend
 bun install
 Pop-Location
 
-# 一键构建前端与全部 4 个 Go 可执行文件至 bin/
+# 一键构建前端与全部 4 个 Go 可执行文件（分目录输出至 bin/server/ 与 bin/client/）
 .\scripts\build.ps1
 ```
 
 ### 2. 启动服务端与客户端
-1. **启动服务端**：双击 `bin\vrm-server-ui.exe`（或命令行运行 `.\bin\vrm-server.exe`），默认监听 `:25545`，首次启动自动生成 `config.json`。
-2. **启动客户端**：双击 `bin\vrm-client-desktop.exe`（支持本地多开测试），选择或新建玩家配置，输入服务器 IP（默认 `127.0.0.1`）与端口（默认 `25545`）或点击「扫描」，点击连接进入大厅。
+1. **启动服务端**（可选：也可直接在客户端登录页启动内置服务端）：双击 `bin\server\vrm-server-ui.exe`（或命令行运行 `.\bin\server\vrm-server.exe`），默认监听 `:25545`，首次启动自动生成 `config.json`。
+2. **启动客户端**：双击 `bin\client\vrm-client-desktop.exe`（支持本地多开测试），选择或新建玩家配置，输入服务器 IP（默认 `127.0.0.1`）与端口（默认 `25545`）或点击「扫描」，点击连接进入大厅。
 3. **可选启动测试机器人**：
    ```powershell
-   .\bin\vrm-bot.exe -server 127.0.0.1:25545 -bots 2 -name Bot
+   .\bin\client\vrm-bot.exe -server 127.0.0.1:25545 -bots 2 -name Bot
    ```
 
 ---
@@ -132,4 +132,5 @@ Pop-Location
 
 - [系统架构设计 (docs/architecture.md)](docs/architecture.md)
 - [通信协议规范 (docs/protocol.md)](docs/protocol.md)
-- [开发计划归档 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)
+- [下一阶段开发计划 v2.0 (docs/dev-plan.md)](docs/dev-plan.md)
+- [第一阶段开发计划归档 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)

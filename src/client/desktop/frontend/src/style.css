@@ -634,6 +634,83 @@ body {
   width: 34px;
 }
 
+.embedded-card {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(10, 14, 24, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.embedded-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.embedded-header strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.emb-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.emb-sub.online {
+  color: #7ee787;
+}
+
+.embedded-fields {
+  display: flex;
+  gap: 6px;
+}
+
+.embedded-fields input {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(8, 12, 20, 0.85);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+  min-width: 0;
+}
+
+.embedded-fields input#emb-name {
+  flex: 1.2;
+}
+
+.embedded-fields input#emb-password {
+  flex: 1;
+}
+
+.embedded-running {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(63, 185, 80, 0.12);
+  border: 1px solid rgba(63, 185, 80, 0.35);
+}
+
+.emb-addr {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #9be9a8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .controls-card kbd {
   padding: 1px 5px;
   border-radius: 4px;

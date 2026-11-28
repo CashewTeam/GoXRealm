@@ -91,6 +91,12 @@ func (c *Client) SetAvatarCacheDir(dir string) error {
 	return nil
 }
 
+func (c *Client) AvatarCache() *AvatarCache {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.avatarCache
+}
+
 // NormalizeServerURLs parses user input ("127.0.0.1:8080", "localhost:8080", "ws://...", "https://...")
 // into matching HTTP base URL and WebSocket URL.
 func NormalizeServerURLs(raw string) (httpBase string, wsURL string, err error) {

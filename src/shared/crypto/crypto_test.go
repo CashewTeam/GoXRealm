@@ -117,4 +117,10 @@ func TestConvergentAvatarEncryptionDeterministicAcrossRoomKeys(t *testing.T) {
 	if err != nil || !bytes.Equal(decrypted, vrmPlain) {
 		t.Fatalf("decrypt convergent failed: err=%v", err)
 	}
+
+	// Verify ConvergentCiphertextFromPlain matches EncryptAvatarConvergent
+	plainHex, blobHex, ctC, err := ConvergentCiphertextFromPlain(vrmPlain)
+	if err != nil || plainHex != plainHashA || !bytes.Equal(ctC, ctA) || len(blobHex) != 64 {
+		t.Fatalf("ConvergentCiphertextFromPlain mismatch: plain=%s/%s blob=%s err=%v", plainHex, plainHashA, blobHex, err)
+	}
 }

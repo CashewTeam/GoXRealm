@@ -5,6 +5,8 @@ import {
   decodeBinaryFrame,
   decodeTransformPayload,
   DiscoveryServer,
+  EmbeddedServerConfig,
+  EmbeddedServerStatus,
   encodeTransformFrame,
   encodeVmcFrame,
   encodeVoiceFrame,
@@ -138,6 +140,33 @@ export class BridgeClient {
     });
     if (!res.ok) return null;
     return (await res.json()) as ClientProfileStore;
+  }
+
+  public async getEmbeddedServerStatus(): Promise<EmbeddedServerStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/embedded-server/status`);
+    if (!res.ok) return null;
+    return (await res.json()) as EmbeddedServerStatus;
+  }
+
+  public async startEmbeddedServer(cfg: EmbeddedServerConfig): Promise<EmbeddedServerStatus> {
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/embedded-server/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(body.error || `启动内置服务端失败 (${res.status})`);
+    }
+    return body as EmbeddedServerStatus;
+  }
+
+  public async stopEmbeddedServer(): Promise<EmbeddedServerStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/embedded-server/stop`, { method: "POST" });
+    if (!res.ok) return null;
+    return (await res.json()) as EmbeddedServerStatus;
   }
 
   public async connect(serverAddr: string, name: string, password = "", uuid = ""): Promise<WelcomeData> {

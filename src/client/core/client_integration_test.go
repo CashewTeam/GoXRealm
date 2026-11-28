@@ -450,3 +450,137 @@ func TestConvergentAvatarDedupAcrossServerRestartAndZeroClientDup(t *testing.T) 
 		}
 	}
 }
+
+func TestEmbeddedServerZeroDuplicateAvatarCache(t *testing.T) {
+	srvDiskDir := t.TempDir()
+	hostClientDir := t.TempDir()
+	remoteClientDir := t.TempDir()
+	thirdClientDir := t.TempDir()
+
+	hostAvatarCh := make(chan protocol.AvatarUpdatedData, 8)
+	host := clientcore.NewClient(clientcore.Callbacks{
+		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
+			hostAvatarCh <- ev
+		},
+	})
+	if err := host.SetAvatarCacheDir(hostClientDir); err != nil {
+		t.Fatalf("set host cache dir: %v", err)
+	}
+	if err := host.AvatarCache().EnableConvergentIndex(); err != nil {
+		t.Fatalf("enable convergent index: %v", err)
+	}
+
+	// Spin up an embedded server wired to host's AvatarCache
+	cfg := servercore.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AvatarCacheDir = srvDiskDir
+	cfg.EnableLANDiscovery = false
+	srv := servercore.NewServer(cfg)
+	srv.SetAvatarPlainProvider(host.AvatarCache())
+	srv.AvatarStore().PurgeCoveredByPlainProvider()
+	host.AvatarCache().SetOnBlobIndexed(func(blobHash string) {
+		srv.AvatarStore().RemoveCachedBlob(blobHash)
+	})
+
+	gw := transport.NewServer(srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("start embedded gw: %v", err)
+	}
+	defer func() {
+		host.AvatarCache().SetOnBlobIndexed(nil)
+		_ = gw.Stop(context.Background())
+	}()
+
+	// 1. Host connects & uploads model A -> MUST skip PUT (uploaded=false) & keep 0 files in server dir
+	if _, err := host.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "HostPlayer",
+		ClientType: protocol.ClientTypeDesktop,
+	}); err != nil {
+		t.Fatalf("host connect: %v", err)
+	}
+	defer host.Disconnect()
+
+	vrmA := bytes.Repeat([]byte("HOST-MODEL-A-ZERO-DUP-"), 1024)
+	hashA, uploadedA, err := host.UploadAndAnnounceAvatar(ctx, vrmA, "ModelA.vrm")
+	if err != nil {
+		t.Fatalf("host upload A: %v", err)
+	}
+	if uploadedA {
+		t.Fatal("expected host upload A to hit local plaintext provider without HTTP PUT")
+	}
+	if diskCnt, _ := srv.AvatarStore().Stats(); diskCnt != 0 {
+		t.Fatalf("expected 0 ciphertext files on embedded server after host upload, got %d", diskCnt)
+	}
+	select {
+	case ev := <-hostAvatarCh:
+		if ev.AvatarHash != hashA {
+			t.Fatalf("expected avatarA event, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for host avatarA broadcast")
+	}
+
+	// 2. Remote client B connects and downloads model A served straight from host plaintext
+	cliB := clientcore.NewClient(clientcore.Callbacks{})
+	_ = cliB.SetAvatarCacheDir(remoteClientDir)
+	defer cliB.Disconnect()
+	welcomeB, err := cliB.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "RemoteB",
+		ClientType: protocol.ClientTypeDesktop,
+	})
+	if err != nil || len(welcomeB.Players) != 1 {
+		t.Fatalf("cliB connect: players=%d err=%v", len(welcomeB.Players), err)
+	}
+	gotA, _, err := cliB.GetAvatarBytes(ctx, hashA, welcomeB.Players[0].AvatarEncrypted, welcomeB.Players[0].AvatarIV)
+	if err != nil || !bytes.Equal(gotA, vrmA) {
+		t.Fatalf("cliB download A from host plaintext provider failed: match=%v err=%v", bytes.Equal(gotA, vrmA), err)
+	}
+
+	// 3. Remote client B uploads model B -> temporarily cached on server disk (1 file)
+	vrmB := bytes.Repeat([]byte("REMOTE-MODEL-B-PAYLOAD-"), 1024)
+	hashB, uploadedB, err := cliB.UploadAndAnnounceAvatar(ctx, vrmB, "ModelB.vrm")
+	if err != nil || !uploadedB {
+		t.Fatalf("cliB upload B: uploaded=%v err=%v", uploadedB, err)
+	}
+	if diskCnt, _ := srv.AvatarStore().Stats(); diskCnt != 1 {
+		t.Fatalf("expected 1 ciphertext file on embedded server after remote upload B, got %d", diskCnt)
+	}
+
+	// 4. Wait for avatar_updated broadcast for B, then host downloads/decrypts B -> embedded server auto-purges duplicate!
+	var evB protocol.AvatarUpdatedData
+	select {
+	case evB = <-hostAvatarCh:
+		if evB.AvatarHash != hashB {
+			t.Fatalf("expected avatarB event (%s), got %+v", hashB, evB)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cliB avatar_updated broadcast")
+	}
+	gotBByHost, _, err := host.GetAvatarBytes(ctx, evB.AvatarHash, evB.Encrypted, evB.IV)
+	if err != nil || !bytes.Equal(gotBByHost, vrmB) {
+		t.Fatalf("host download B failed: match=%v err=%v", bytes.Equal(gotBByHost, vrmB), err)
+	}
+	if diskCnt, _ := srv.AvatarStore().Stats(); diskCnt != 0 {
+		t.Fatalf("expected embedded server disk cache to auto-purge back to 0 files once host cached B, got %d", diskCnt)
+	}
+
+	// 5. Third client C joins and can still download model B seamlessly via host's convergent provider!
+	cliC := clientcore.NewClient(clientcore.Callbacks{})
+	_ = cliC.SetAvatarCacheDir(thirdClientDir)
+	defer cliC.Disconnect()
+	if _, err := cliC.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: gw.Addr(),
+		Name:       "RemoteC",
+		ClientType: protocol.ClientTypeDesktop,
+	}); err != nil {
+		t.Fatalf("cliC connect: %v", err)
+	}
+	gotBByC, _, err := cliC.GetAvatarBytes(ctx, evB.AvatarHash, evB.Encrypted, evB.IV)
+	if err != nil || !bytes.Equal(gotBByC, vrmB) {
+		t.Fatalf("cliC download B via host provider failed: match=%v err=%v", bytes.Equal(gotBByC, vrmB), err)
+	}
+}

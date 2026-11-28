@@ -11,22 +11,24 @@ bun run build
 Pop-Location
 
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
-$binDir = Join-Path $root "bin"
-New-Item -ItemType Directory -Force $binDir | Out-Null
+$binServerDir = Join-Path $root "bin\server"
+$binClientDir = Join-Path $root "bin\client"
+New-Item -ItemType Directory -Force $binServerDir | Out-Null
+New-Item -ItemType Directory -Force $binClientDir | Out-Null
 
 Push-Location $root
-Write-Host "==> Building vrm-server.exe (CLI headless)..." -ForegroundColor Cyan
-go build -o (Join-Path $binDir "vrm-server.exe") ./src/server/cmd/headless
+Write-Host "==> Building bin/server/vrm-server.exe (CLI headless)..." -ForegroundColor Cyan
+go build -o (Join-Path $binServerDir "vrm-server.exe") ./src/server/cmd/headless
 
-Write-Host "==> Building vrm-server-ui.exe (MyGo Native UI, no console window)..." -ForegroundColor Cyan
-go build -ldflags="-H=windowsgui" -o (Join-Path $binDir "vrm-server-ui.exe") ./src/server/cmd/desktop
+Write-Host "==> Building bin/server/vrm-server-ui.exe (MyGo Native UI, no console window)..." -ForegroundColor Cyan
+go build -ldflags="-H=windowsgui" -o (Join-Path $binServerDir "vrm-server-ui.exe") ./src/server/cmd/desktop
 
-Write-Host "==> Building vrm-client-desktop.exe (MyGo WebUI, no console window)..." -ForegroundColor Cyan
-go build -ldflags="-H=windowsgui" -o (Join-Path $binDir "vrm-client-desktop.exe") ./src/client/desktop
+Write-Host "==> Building bin/client/vrm-client-desktop.exe (MyGo WebUI, no console window)..." -ForegroundColor Cyan
+go build -ldflags="-H=windowsgui" -o (Join-Path $binClientDir "vrm-client-desktop.exe") ./src/client/desktop
 
-Write-Host "==> Building vrm-bot.exe (Headless AI/Load-test client)..." -ForegroundColor Cyan
-go build -o (Join-Path $binDir "vrm-bot.exe") ./src/client/headless
+Write-Host "==> Building bin/client/vrm-bot.exe (Headless AI/Load-test client)..." -ForegroundColor Cyan
+go build -o (Join-Path $binClientDir "vrm-bot.exe") ./src/client/headless
 Pop-Location
 
 Write-Host "==> Build complete:" -ForegroundColor Green
-Get-ChildItem (Join-Path $binDir "*.exe")
+Get-ChildItem -Path $binServerDir, $binClientDir -Filter "*.exe" | Select-Object DirectoryName, Name, Length, LastWriteTime

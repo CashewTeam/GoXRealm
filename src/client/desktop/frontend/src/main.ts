@@ -1,6 +1,6 @@
 import "./style.css";
 import { BridgeClient } from "./bridge/BridgeClient";
-import { ClientProfile, ClientProfileStore } from "./bridge/protocol";
+import { ClientProfile, ClientProfileStore, EmbeddedServerStatus } from "./bridge/protocol";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
 import { World } from "./scene/World";
 
@@ -30,6 +30,15 @@ const btnDiscover = document.getElementById("btn-discover") as HTMLButtonElement
 const discoveredList = document.getElementById("discovered-list")!;
 const loginError = document.getElementById("login-error")!;
 const btnConnect = document.getElementById("btn-connect") as HTMLButtonElement;
+const embStatusText = document.getElementById("emb-status-text")!;
+const btnEmbToggle = document.getElementById("btn-emb-toggle") as HTMLButtonElement;
+const embName = document.getElementById("emb-name") as HTMLInputElement;
+const embPort = document.getElementById("emb-port") as HTMLInputElement;
+const embPassword = document.getElementById("emb-password") as HTMLInputElement;
+const embRunningRow = document.getElementById("emb-running-row")!;
+const embAddrLabel = document.getElementById("emb-addr-label")!;
+const btnEmbFill = document.getElementById("btn-emb-fill") as HTMLButtonElement;
+const embError = document.getElementById("emb-error")!;
 
 const hud = document.getElementById("hud")!;
 const hudRoom = document.getElementById("hud-room")!;
@@ -203,12 +212,65 @@ function renderProfileStore(store: ClientProfileStore, preserveTypingFocus = fal
   }
 }
 
+let lastEmbeddedStatus: EmbeddedServerStatus | null = null;
+
+function renderEmbeddedServerStatus(st: EmbeddedServerStatus | null, syncInputs = false): void {
+  lastEmbeddedStatus = st;
+  if (!st) return;
+
+  if (syncInputs) {
+    if (document.activeElement !== embName) embName.value = st.config.serverName;
+    if (document.activeElement !== embPort) embPort.value = String(st.config.port);
+    if (document.activeElement !== embPassword) embPassword.value = st.config.roomPassword ?? "";
+  }
+
+  embName.disabled = st.running;
+  embPort.disabled = st.running;
+  embPassword.disabled = st.running;
+
+  if (st.running) {
+    btnEmbToggle.textContent = "停止服务端";
+    btnEmbToggle.classList.add("active");
+    embStatusText.classList.add("online");
+    embStatusText.textContent = `● 运行中 · 在线 ${st.onlinePlayers} 人 · 共享明文 ${st.sharedPlainCount} / 临时密文 ${st.diskCacheCount}`;
+    const addrText = st.lanAddresses.length > 0 ? st.lanAddresses[0] : `127.0.0.1:${st.port}`;
+    embAddrLabel.textContent = st.lanAddresses.length > 1 ? `${addrText} (+${st.lanAddresses.length - 1})` : addrText;
+    embAddrLabel.title = st.lanAddresses.join("\n");
+    embRunningRow.classList.remove("hidden");
+  } else {
+    btnEmbToggle.textContent = "启动服务端";
+    btnEmbToggle.classList.remove("active");
+    embStatusText.classList.remove("online");
+    embStatusText.textContent = `未运行 · 共享明文 ${st.sharedPlainCount} 个（零重复落盘）`;
+    embRunningRow.classList.add("hidden");
+  }
+
+  if (st.lastError) {
+    embError.textContent = st.lastError;
+    embError.classList.remove("hidden");
+  } else {
+    embError.classList.add("hidden");
+  }
+}
+
+async function refreshEmbeddedServerStatus(syncInputs = false): Promise<void> {
+  const st = await bridge.getEmbeddedServerStatus();
+  renderEmbeddedServerStatus(st, syncInputs);
+}
+
 async function loadSavedProfile(): Promise<void> {
   const store = await bridge.getProfiles();
   if (store) {
     renderProfileStore(store);
   }
+  await refreshEmbeddedServerStatus(true);
 }
+
+window.setInterval(() => {
+  if (!loginOverlay.classList.contains("hidden") && lastEmbeddedStatus?.running) {
+    void refreshEmbeddedServerStatus(false);
+  }
+}, 2000);
 
 function scheduleProfileAutoSave(): void {
   if (!mySavedProfile) return;
@@ -671,6 +733,49 @@ inputServer.addEventListener("input", () => {
   scheduleProfileAutoSave();
 });
 inputPort.addEventListener("input", scheduleProfileAutoSave);
+
+btnEmbToggle.addEventListener("click", async () => {
+  btnEmbToggle.disabled = true;
+  embError.classList.add("hidden");
+  try {
+    if (lastEmbeddedStatus?.running) {
+      const st = await bridge.stopEmbeddedServer();
+      renderEmbeddedServerStatus(st, false);
+    } else {
+      const rawPort = Number(embPort.value.trim());
+      const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 25545;
+      const baseCfg = lastEmbeddedStatus?.config ?? {
+        serverName: "VRMLan Embedded",
+        port: 25545,
+        maxPlayers: 32,
+        roomPassword: "",
+        voiceMaxDistance: 0,
+        enableLanDiscovery: true,
+        avatarCacheTtlDays: 7,
+      };
+      const st = await bridge.startEmbeddedServer({
+        ...baseCfg,
+        serverName: embName.value.trim() || "VRMLan Embedded",
+        port,
+        roomPassword: embPassword.value,
+      });
+      renderEmbeddedServerStatus(st, true);
+    }
+  } catch (err) {
+    embError.textContent = err instanceof Error ? err.message : String(err);
+    embError.classList.remove("hidden");
+  } finally {
+    btnEmbToggle.disabled = false;
+  }
+});
+
+btnEmbFill.addEventListener("click", () => {
+  if (!lastEmbeddedStatus?.running) return;
+  inputServer.value = "127.0.0.1";
+  inputPort.value = String(lastEmbeddedStatus.port);
+  inputPassword.value = embPassword.value;
+  scheduleProfileAutoSave();
+});
 
 btnLoginVrm.addEventListener("click", () => fileLoginVrm.click());
 fileLoginVrm.addEventListener("change", async () => {

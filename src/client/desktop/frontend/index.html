@@ -80,6 +80,26 @@
         <div class="login-hint">
           提示：连接后自动启用 X25519 + AES-256-GCM 零证书加密保护模型、聊天与语音。
         </div>
+
+        <div class="embedded-card">
+          <div class="embedded-header">
+            <div>
+              <strong>内置服务端（快速开房）</strong>
+              <div id="emb-status-text" class="emb-sub">未运行 · 共享客户端明文缓存，零重复落盘</div>
+            </div>
+            <button id="btn-emb-toggle" type="button" class="btn-scan">启动服务端</button>
+          </div>
+          <div class="embedded-fields">
+            <input id="emb-name" type="text" placeholder="服务名" value="VRMLan Embedded" title="内置服务端名称" />
+            <input id="emb-port" type="number" class="port-input" min="1" max="65535" value="25545" title="内置服务端端口" />
+            <input id="emb-password" type="password" placeholder="房间密码（可选）" title="内置服务端密码" />
+          </div>
+          <div id="emb-running-row" class="embedded-running hidden">
+            <span id="emb-addr-label" class="emb-addr">127.0.0.1:25545</span>
+            <button id="btn-emb-fill" type="button" class="btn-mini">填入登录栏</button>
+          </div>
+          <div id="emb-error" class="error-msg hidden"></div>
+        </div>
       </div>
     </div>
 

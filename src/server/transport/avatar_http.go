@@ -74,7 +74,7 @@ func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := strings.ToLower(r.PathValue("hash"))
-	f, _, modTime, err := store.Open(hash)
+	rs, closer, _, modTime, err := store.OpenReadSeeker(hash)
 	if err != nil {
 		switch {
 		case errors.Is(err, core.ErrInvalidAvatarHash):
@@ -86,9 +86,11 @@ func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	defer f.Close()
+	if closer != nil {
+		defer closer.Close()
+	}
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, hash+".vrm", modTime, f)
+	http.ServeContent(w, r, hash+".vrm", modTime, rs)
 }
