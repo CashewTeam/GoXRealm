@@ -24,6 +24,7 @@ import {
 } from "./oscVmc";
 import { CharacterAnimator } from "./animations/CharacterAnimator";
 import { LocomotionInput } from "./animations/types";
+import { BotExpressionMixer } from "../bot/BotController";
 
 function createVrmLoader(): GLTFLoader {
   const loader = new GLTFLoader();
@@ -396,6 +397,7 @@ export class VrmAvatarController {
   private targetLipLevel = 0;
   private currentLipLevel = 0;
   private manualExpressions = new Map<string, number>();
+  private botExpressionMixer = new BotExpressionMixer();
   private lastSentBlends = new Map<string, number>();
   private firstPersonSetupDone = false;
   private hasFirstPersonAnnotations = false;
@@ -607,12 +609,21 @@ export class VrmAvatarController {
     return this.vrmaName;
   }
 
-  public playVrma(anim: VRMAnimation, name: string): void {
+  public get activeAnimState(): string {
+    return this.currentAction ? "vrma" : this.animator.activeState;
+  }
+
+  public playVrma(anim: VRMAnimation, name: string, loop = true): void {
     this.stopVrma();
     const clip = createVRMAnimationClip(anim, this.vrm);
     const action = this.mixer.clipAction(clip);
     action.reset();
-    action.setLoop(THREE.LoopRepeat, Infinity);
+    if (loop) {
+      action.setLoop(THREE.LoopRepeat, Infinity);
+    } else {
+      action.setLoop(THREE.LoopOnce, 1);
+      action.clampWhenFinished = false;
+    }
     action.play();
     this.currentAction = action;
     this.vrmaPaused = false;
@@ -720,6 +731,29 @@ export class VrmAvatarController {
     this.manualExpressions.clear();
   }
 
+  public setBotExpressions(
+    blends: Record<string, number>,
+    durationMs = 0,
+    fadeMs = 250
+  ): Record<string, number> {
+    const snap = this.botExpressionMixer.setExpressions(blends, durationMs, fadeMs);
+    if (Object.keys(blends).length === 0 && fadeMs <= 0) {
+      const expr = this.vrm.expressionManager;
+      if (expr) {
+        for (const e of expr.expressions) {
+          if (!this.manualExpressions.has(e.expressionName) && e.expressionName !== "aa" && e.expressionName !== "blink") {
+            expr.setValue(e.expressionName, 0);
+          }
+        }
+      }
+    }
+    return snap;
+  }
+
+  public getBotExpressions(): Record<string, number> {
+    return this.botExpressionMixer.getActiveSnapshot();
+  }
+
   /**
    * Advances local animation (VRMA if loaded, otherwise data-driven procedural locomotion + auto-blink)
    * and updates VRM internal constraints & spring bones.
@@ -744,14 +778,29 @@ export class VrmAvatarController {
 
     if (this.currentAction) {
       this.mixer.update(dt);
+      if (!this.vrmaPaused && !this.currentAction.isRunning()) {
+        this.stopVrma();
+      }
     } else {
       this.animator.update(this.vrm, this.isVrm0, this.restHipsPos, dt, input);
     }
     this.applyAutoBlink(dt);
     this.applyLipSync(dt);
-    // Apply manual debug slider overrides on top so user can inspect & stream any expression live
+
     const expr = this.vrm.expressionManager;
+    const botExpr = this.botExpressionMixer.update(dt);
     if (expr) {
+      for (const name of botExpr.cleared) {
+        if (!this.manualExpressions.has(name) && name !== "aa" && name !== "blink") {
+          expr.setValue(name, 0);
+        }
+      }
+      for (const [name, val] of botExpr.values.entries()) {
+        if (!this.manualExpressions.has(name)) {
+          expr.setValue(name, val);
+        }
+      }
+      // Apply manual debug slider overrides on top so user can inspect & stream any expression live
       for (const [name, val] of this.manualExpressions.entries()) {
         expr.setValue(name, val);
       }

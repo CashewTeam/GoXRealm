@@ -21,15 +21,19 @@ func TestBridgeBotToggleAndClientTypeIsolation(t *testing.T) {
 	botCfg := filepath.Join(tmp, "bot_config.json")
 
 	humanWin := newLocalBridge(bridgeOptions{
-		ConfigPath:     clientCfg,
-		BotConfigPath:  botCfg,
-		StartInBotMode: false,
+		ConfigPath:      clientCfg,
+		BotConfigPath:   botCfg,
+		StartInBotMode:  false,
+		APIAddrOverride: "127.0.0.1:0",
 	})
+	defer humanWin.Stop()
 	botWin := newLocalBridge(bridgeOptions{
-		ConfigPath:     clientCfg,
-		BotConfigPath:  botCfg,
-		StartInBotMode: true,
+		ConfigPath:      clientCfg,
+		BotConfigPath:   botCfg,
+		StartInBotMode:  true,
+		APIAddrOverride: "127.0.0.1:0",
 	})
+	defer botWin.Stop()
 
 	if got := humanWin.effectiveClientType(); got != protocol.ClientTypeDesktop {
 		t.Fatalf("human window clientType = %v, want ClientTypeDesktop", got)

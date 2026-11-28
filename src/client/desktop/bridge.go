@@ -74,6 +74,7 @@ type localBridge struct {
 	botManualTakeover  bool
 	botAPIAddrOverride string
 	autoConnect        *botAutoConnect
+	botGateway         *botAPIGateway
 
 	rpcMu      sync.Mutex
 	rpcPending map[string]chan rpcResponse
@@ -188,36 +189,52 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		activeUUID:         store.ActiveUUID,
 		wsConns:            make(map[*bridgeWS]struct{}),
 	}
+	b.botGateway = newBotAPIGateway(b)
 	b.client = clientcore.NewClient(clientcore.Callbacks{
+		OnConnected: func(welcome protocol.WelcomeData) {
+			b.botGateway.PublishEvent("lifecycle", "connected", map[string]any{
+				"playerId":  welcome.PlayerID,
+				"room":      welcome.Room,
+				"seatIndex": welcome.SeatIndex,
+			})
+		},
 		OnPlayerJoin: func(p protocol.PlayerState) {
 			b.emitEvent("player_join", p)
+			b.botGateway.PublishEvent("players", "player_join", p)
 		},
 		OnPlayerLeave: func(ev protocol.PlayerLeaveData) {
 			b.emitEvent("player_leave", ev)
+			b.botGateway.PublishEvent("players", "player_leave", ev)
 		},
 		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
 			b.emitEvent("avatar_updated", ev)
+			b.botGateway.PublishEvent("players", "avatar_updated", ev)
 		},
 		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
 			b.emitEvent("room_switched", ev)
+			b.botGateway.PublishEvent("lifecycle", "room_switched", ev)
 		},
 		OnSeatUpdated: func(ev protocol.SeatUpdatedData) {
 			b.emitEvent("seat_updated", ev)
+			b.botGateway.PublishEvent("players", "seat_updated", ev)
 		},
 		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) {
 			b.emitEvent("room_layout_updated", ev)
+			b.botGateway.PublishEvent("lifecycle", "room_layout_updated", ev)
 		},
 		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
 			b.emitEvent("player_role_updated", ev)
 		},
 		OnChat: func(msg protocol.ChatBroadcastData) {
 			b.emitEvent("chat", msg)
+			b.botGateway.RecordChat(msg)
 		},
 		OnPong: func(rttMs int64) {
 			b.emitEvent("pong", map[string]int64{"rttMs": rttMs})
 		},
 		OnServerError: func(ev protocol.ErrorData) {
 			b.emitEvent("server_error", ev)
+			b.botGateway.PublishEvent("lifecycle", "server_error", ev)
 		},
 		OnDisconnected: func(err error) {
 			msg := ""
@@ -225,8 +242,12 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 				msg = err.Error()
 			}
 			b.emitEvent("disconnected", map[string]string{"reason": msg})
+			b.botGateway.PublishEvent("lifecycle", "disconnected", map[string]string{"reason": msg})
 		},
-		OnBinaryFrame: func(_ protocol.BinaryHeader, rawFrame []byte, _ []byte) {
+		OnBinaryFrame: func(hdr protocol.BinaryHeader, rawFrame []byte, _ []byte) {
+			if hdr.MsgType == protocol.MsgVoice {
+				b.botGateway.MarkPlayerSpeaking(hdr.PlayerID)
+			}
 			b.broadcastBinary(rawFrame)
 		},
 	})
@@ -314,6 +335,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("PUT /bridge/bot/config", b.handleBotConfigSave)
 	mux.HandleFunc("POST /bridge/bot/toggle", b.handleBotToggle)
 	mux.HandleFunc("POST /bridge/bot/takeover", b.handleBotTakeover)
+	mux.HandleFunc("GET /bridge/bot/vrma/{token}", b.handleBotVrmaGet)
 
 	mux.HandleFunc("POST /bridge/connect", b.handleConnect)
 	mux.HandleFunc("POST /bridge/disconnect", b.handleDisconnect)
@@ -348,10 +370,20 @@ func (b *localBridge) Start() (string, error) {
 		}
 	}()
 
+	if b.isBotActive() && b.botGateway != nil {
+		if _, err := b.botGateway.Start(b.effectiveBotListenAddr()); err != nil {
+			_ = srv.Close()
+			return "", err
+		}
+	}
+
 	return b.addr, nil
 }
 
 func (b *localBridge) Stop() {
+	if b.botGateway != nil {
+		_ = b.botGateway.Stop()
+	}
 	b.client.Disconnect()
 	if b.embedded != nil {
 		_ = b.embedded.Stop()
@@ -1254,16 +1286,39 @@ func (b *localBridge) effectiveClientType() protocol.ClientType {
 	return protocol.ClientTypeDesktop
 }
 
+func (b *localBridge) effectiveBotListenAddr() string {
+	b.botMu.RLock()
+	defer b.botMu.RUnlock()
+	if b.botAPIAddrOverride != "" {
+		return b.botAPIAddrOverride
+	}
+	return b.botConfig.ListenAddr
+}
+
+func (b *localBridge) botAuthToken() string {
+	b.botMu.RLock()
+	defer b.botMu.RUnlock()
+	return b.botConfig.AuthToken
+}
+
 func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
 	b.wsMu.Lock()
 	rpcReady := len(b.wsConns) > 0
 	b.wsMu.Unlock()
+
+	var boundAddr string
+	if b.botGateway != nil {
+		boundAddr = b.botGateway.Addr()
+	}
 
 	b.botMu.RLock()
 	defer b.botMu.RUnlock()
 	effAddr := b.botConfig.ListenAddr
 	if b.botAPIAddrOverride != "" {
 		effAddr = b.botAPIAddrOverride
+	}
+	if boundAddr != "" {
+		effAddr = boundAddr
 	}
 	var autoCopy *botAutoConnect
 	if b.autoConnect != nil {
@@ -1279,6 +1334,26 @@ func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
 		RPCConnected:        rpcReady,
 		AutoConnect:         autoCopy,
 	}
+}
+
+func (b *localBridge) handleBotVrmaGet(w http.ResponseWriter, r *http.Request) {
+	if b.botGateway == nil {
+		http.Error(w, "bot gateway unavailable", http.StatusNotFound)
+		return
+	}
+	ent, ok := b.botGateway.lookupTempVRMA(strings.TrimSpace(r.PathValue("token")))
+	if !ok {
+		http.Error(w, "vrma token not found", http.StatusNotFound)
+		return
+	}
+	data, err := os.ReadFile(ent.Path)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func (b *localBridge) handleBotStatus(w http.ResponseWriter, r *http.Request) {
@@ -1302,9 +1377,16 @@ func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request
 	}
 
 	b.botMu.Lock()
+	prevCfg := b.botConfig
 	cfg := b.botConfig
 	if req.ListenAddr != nil {
-		cfg.ListenAddr = *req.ListenAddr
+		normAddr, err := validateLoopbackListenAddr(*req.ListenAddr)
+		if err != nil {
+			b.botMu.Unlock()
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cfg.ListenAddr = normAddr
 	}
 	if req.AuthToken != nil {
 		cfg.AuthToken = *req.AuthToken
@@ -1334,7 +1416,23 @@ func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request
 		return
 	}
 	b.botConfig = cfg
+	active := b.botActive
+	override := b.botAPIAddrOverride
 	b.botMu.Unlock()
+
+	if active && override == "" && cfg.ListenAddr != prevCfg.ListenAddr && b.botGateway != nil {
+		_ = b.botGateway.Stop()
+		if _, err := b.botGateway.Start(cfg.ListenAddr); err != nil {
+			// Restore previous config & running listener so gateway isn't left broken
+			b.botMu.Lock()
+			b.botConfig = prevCfg
+			_ = clientcore.SaveBotConfig(b.botConfigPath, prevCfg)
+			b.botMu.Unlock()
+			_, _ = b.botGateway.Start(prevCfg.ListenAddr)
+			writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 
 	snap := b.botStatusSnapshot()
 	b.emitEvent("bot_state_changed", snap)
@@ -1350,12 +1448,25 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b.botMu.Lock()
-	b.botActive = req.Active
-	if !req.Active {
+	if req.Active {
+		if b.botGateway != nil && !b.botGateway.IsRunning() {
+			if _, err := b.botGateway.Start(b.effectiveBotListenAddr()); err != nil {
+				writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		b.botMu.Lock()
+		b.botActive = true
+		b.botMu.Unlock()
+	} else {
+		if b.botGateway != nil {
+			_ = b.botGateway.Stop()
+		}
+		b.botMu.Lock()
+		b.botActive = false
 		b.botManualTakeover = false
+		b.botMu.Unlock()
 	}
-	b.botMu.Unlock()
 
 	snap := b.botStatusSnapshot()
 	b.emitEvent("bot_state_changed", snap)

@@ -7,6 +7,7 @@ import { decodeVmcPacket } from "../vrm/oscVmc";
 import {
   computeCameraYawForSeat,
   computeSeatTransform,
+  extractYawFromQuat,
   normalizeRoomLayout,
   ROOM_LAYOUT_ROUND,
   ROOM_LAYOUT_SIDE_BY_SIDE,
@@ -21,6 +22,13 @@ import {
   VrmAvatarController,
 } from "../vrm/VrmAvatar";
 import { CharacterPosture, LocomotionInput } from "../vrm/animations/types";
+import {
+  BotController,
+  BotControllerState,
+  BotJoystickInput,
+  BotMoveCommand,
+  lerpAngle,
+} from "../bot/BotController";
 
 interface NameTagHandle {
   sprite: THREE.Sprite;
@@ -196,7 +204,7 @@ export class World {
   private localNameTag: NameTagHandle | null = null;
   private localChatBubble: ChatBubbleHandle | null = null;
   private localVrm: VrmAvatarController | null = null;
-  private pendingVrma: { anim: VRMAnimation; name: string } | null = null;
+  private pendingVrma: { anim: VRMAnimation; name: string; loop: boolean } | null = null;
 
   private localPos = new THREE.Vector3(0, 0, 0);
   private localVelY = 0;
@@ -240,6 +248,10 @@ export class World {
   private keys = new Set<string>();
   private inputEnabled = false;
   private userInputSuppressed = false;
+  private botController = new BotController();
+  private botControlActive = false;
+  private pendingBotJump = false;
+  private botLookPitch = 0;
   private sunLight: THREE.DirectionalLight | null = null;
   private lastFrameAt = performance.now();
   private bgLastTickAt = performance.now();
@@ -357,6 +369,9 @@ export class World {
       this.currentCameraHeightFactor = 1.0;
       this.currentThirdTargetY = 1.35;
       this.currentFirstForwardOffset = 0.12;
+      this.botController.stop();
+      this.pendingBotJump = false;
+      this.botLookPitch = 0;
       this.exitOperationMode();
       this.clearSeatGuides();
     }
@@ -416,6 +431,9 @@ export class World {
   }
 
   public resetToAssignedSeat(): number {
+    this.botController.stop();
+    this.pendingBotJump = false;
+    this.botLookPitch = 0;
     this.applySeatPose(this.assignedSeatIndex, this.assignedSpawnTransform, true);
     return this.assignedSeatIndex;
   }
@@ -664,6 +682,107 @@ export class World {
       this.isRightDragging = false;
       this.exitOperationMode();
     }
+  }
+
+  public setBotControlActive(active: boolean): void {
+    this.botControlActive = active;
+    this.botController.setPaused(!active);
+    if (!active) {
+      this.pendingBotJump = false;
+    }
+  }
+
+  public setBotMoveCommand(cmd: BotMoveCommand): BotControllerState {
+    if (!this.inputEnabled) {
+      throw new Error("当前未连接到房间，请先连接服务器后再执行移动指令");
+    }
+    return this.botController.setCommand(cmd);
+  }
+
+  public pushBotJoystickInput(input: BotJoystickInput): void {
+    if (!this.inputEnabled || !this.botControlActive) return;
+    this.botController.pushJoystick(input);
+  }
+
+  public getBotMotionState(): BotControllerState {
+    return this.botController.getState();
+  }
+
+  public setBotAction(opts: { posture?: CharacterPosture; jump?: boolean }): {
+    posture: CharacterPosture;
+    jumped: boolean;
+    animState: string;
+  } {
+    if (!this.inputEnabled) {
+      throw new Error("当前未连接到房间");
+    }
+    if (opts.posture && (opts.posture === "stand" || opts.posture === "crouch" || opts.posture === "prone")) {
+      this.posture = opts.posture;
+      this.applyCameraLayers();
+    }
+    let jumped = false;
+    if (opts.jump) {
+      this.pendingBotJump = true;
+      jumped = true;
+    }
+    return {
+      posture: this.posture,
+      jumped,
+      animState: this.localVrm?.activeAnimState ?? this.posture,
+    };
+  }
+
+  public setBotExpression(
+    blends: Record<string, number>,
+    durationMs = 0,
+    fadeMs = 250
+  ): Record<string, number> {
+    if (!this.localVrm) {
+      throw new Error("当前尚未加载 VRM 模型");
+    }
+    return this.localVrm.setBotExpressions(blends, durationMs, fadeMs);
+  }
+
+  public getBotWorldSnapshot() {
+    const yaw = extractYawFromQuat([this.localQuat.x, this.localQuat.y, this.localQuat.z, this.localQuat.w]);
+    const now = performance.now();
+    const remotePlayers = Array.from(this.remotes.values()).map((r) => ({
+      playerId: r.playerId,
+      name: r.name,
+      pos: [r.root.position.x, r.root.position.y, r.root.position.z] as [number, number, number],
+      rot: [r.root.quaternion.x, r.root.quaternion.y, r.root.quaternion.z, r.root.quaternion.w] as [
+        number,
+        number,
+        number,
+        number,
+      ],
+      speaking: r.speakingUntil > now,
+      hasVrm: r.vrmCtrl !== null,
+    }));
+    const exprs = this.getLocalExpressions();
+    return {
+      inWorld: this.inputEnabled,
+      localTransform: {
+        pos: [this.localPos.x, this.localPos.y, this.localPos.z] as [number, number, number],
+        rot: [this.localQuat.x, this.localQuat.y, this.localQuat.z, this.localQuat.w] as [
+          number,
+          number,
+          number,
+          number,
+        ],
+      },
+      yaw,
+      pitch: this.botControlActive ? this.botLookPitch : this.cameraMode === "first" ? this.camPitch : 0,
+      posture: this.posture,
+      animState: this.localVrm?.activeAnimState ?? (this.posture === "stand" ? "idle" : this.posture),
+      motion: this.botController.getState(),
+      hasLocalVrm: this.localVrm !== null,
+      vrmaPlaying: this.localVrm?.hasVrma ?? false,
+      vrmaName: this.localVrm?.activeVrmaName ?? "",
+      activeExpressions: this.localVrm ? this.localVrm.getBotExpressions() : {},
+      availableExpressions: [...exprs.presets, ...exprs.custom],
+      remotePlayers,
+    };
   }
 
   public setBotModeOptions(opts: { backgroundTick: boolean; lowPowerRender: boolean }): void {
@@ -919,15 +1038,15 @@ export class World {
     this.applyCameraLayers();
 
     if (this.pendingVrma) {
-      ctrl.playVrma(this.pendingVrma.anim, this.pendingVrma.name);
+      ctrl.playVrma(this.pendingVrma.anim, this.pendingVrma.name, this.pendingVrma.loop);
     }
   }
 
-  public async loadLocalVrma(buffer: ArrayBuffer, name: string): Promise<void> {
+  public async loadLocalVrma(buffer: ArrayBuffer, name: string, loop = true): Promise<void> {
     const anim = await loadVrmaFromBuffer(buffer);
-    this.pendingVrma = { anim, name };
+    this.pendingVrma = { anim, name, loop };
     if (this.localVrm) {
-      this.localVrm.playVrma(anim, name);
+      this.localVrm.playVrma(anim, name, loop);
     }
   }
 
@@ -1341,7 +1460,7 @@ export class World {
   private stepFrame(dt: number, now: number, renderScene: boolean): void {
     if (this.inputEnabled && this.localRoot) {
       const locomotion = this.updateLocalPlayer(dt);
-      this.localVrm?.setLookPitch(this.cameraMode === "first" ? this.camPitch : 0);
+      this.localVrm?.setLookPitch(locomotion.lookPitch ?? 0);
       this.localVrm?.updateLocal(dt, locomotion);
       this.updateCamera(dt);
 
@@ -1396,55 +1515,114 @@ export class World {
   }
 
   private updateLocalPlayer(dt: number): LocomotionInput {
-    let moveX = 0;
-    let moveZ = 0;
-    if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) moveZ += 1;
-    if (this.keys.has("KeyS") || this.keys.has("ArrowDown")) moveZ -= 1;
-    if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) moveX -= 1;
-    if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) moveX += 1;
-
-    const shiftHeld = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight");
-    const isMoving = moveX !== 0 || moveZ !== 0;
-    let speed = 3.6;
     let isSprinting = false;
-    if (this.posture === "prone") {
-      speed = 1.0;
-    } else if (this.posture === "crouch") {
-      speed = 1.9;
-    } else if (shiftHeld && isMoving) {
-      speed = 6.6;
-      isSprinting = true;
-    }
-    this.isSprinting = isSprinting;
     let activeSpeed = 0;
 
-    if (isMoving) {
-      activeSpeed = speed;
-      const forward = new THREE.Vector3(-Math.sin(this.camYaw), 0, -Math.cos(this.camYaw));
-      const right = new THREE.Vector3(Math.cos(this.camYaw), 0, -Math.sin(this.camYaw));
-      const dir = new THREE.Vector3()
-        .addScaledVector(forward, moveZ)
-        .addScaledVector(right, moveX)
-        .normalize();
+    if (this.botControlActive) {
+      const localYaw = extractYawFromQuat([
+        this.localQuat.x,
+        this.localQuat.y,
+        this.localQuat.z,
+        this.localQuat.w,
+      ]);
+      const eyeHeight = (this.localVrm ? this.localVrm.restEyeHeight : 1.52) * this.currentCameraHeightFactor;
+      const botOut = this.botController.step(dt, {
+        localPos: this.localPos,
+        localYaw,
+        eyeHeight,
+        getPlayerPos: (playerId) => {
+          const r = this.remotes.get(playerId);
+          return r ? r.root.position : null;
+        },
+      });
 
-      this.localPos.addScaledVector(dir, speed * dt);
+      const baseSpeed =
+        this.posture === "prone"
+          ? 1.0
+          : this.posture === "crouch"
+            ? 1.9
+            : botOut.sprint
+              ? 6.6
+              : 3.6;
+      const moveMag = Math.hypot(botOut.worldMoveX, botOut.worldMoveZ);
+      if (moveMag > 1e-4 && botOut.speedMultiplier > 0) {
+        const inv = 1 / moveMag;
+        const speed = baseSpeed * botOut.speedMultiplier;
+        activeSpeed = speed;
+        isSprinting = this.posture === "stand" && botOut.sprint;
+        this.localPos.x += botOut.worldMoveX * inv * speed * dt;
+        this.localPos.z += botOut.worldMoveZ * inv * speed * dt;
+      }
 
-      if (this.cameraMode === "third") {
-        const targetYaw = Math.atan2(dir.x, dir.z);
-        const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetYaw);
-        this.localQuat.slerp(targetQuat, 1 - Math.exp(-14 * dt));
+      if (botOut.targetBodyYaw !== null) {
+        const targetQuat = new THREE.Quaternion().setFromAxisAngle(
+          new THREE.Vector3(0, 1, 0),
+          botOut.targetBodyYaw
+        );
+        this.localQuat.slerp(targetQuat, 1 - Math.exp(-12 * dt));
+      }
+      if (botOut.targetCamYaw !== null && this.cameraMode === "first") {
+        this.camYaw = lerpAngle(this.camYaw, botOut.targetCamYaw, 1 - Math.exp(-12 * dt));
+      }
+      const nextPitch = botOut.targetLookPitch !== null ? botOut.targetLookPitch : 0;
+      this.botLookPitch += (nextPitch - this.botLookPitch) * (1 - Math.exp(-12 * dt));
+      if (this.cameraMode === "first") {
+        this.camPitch = this.botLookPitch;
+      }
+      this.isSprinting = isSprinting;
+    } else {
+      let moveX = 0;
+      let moveZ = 0;
+      if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) moveZ += 1;
+      if (this.keys.has("KeyS") || this.keys.has("ArrowDown")) moveZ -= 1;
+      if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) moveX -= 1;
+      if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) moveX += 1;
+
+      const shiftHeld = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight");
+      const isMoving = moveX !== 0 || moveZ !== 0;
+      let speed = 3.6;
+      if (this.posture === "prone") {
+        speed = 1.0;
+      } else if (this.posture === "crouch") {
+        speed = 1.9;
+      } else if (shiftHeld && isMoving) {
+        speed = 6.6;
+        isSprinting = true;
+      }
+      this.isSprinting = isSprinting;
+
+      if (isMoving) {
+        activeSpeed = speed;
+        const forward = new THREE.Vector3(-Math.sin(this.camYaw), 0, -Math.cos(this.camYaw));
+        const right = new THREE.Vector3(Math.cos(this.camYaw), 0, -Math.sin(this.camYaw));
+        const dir = new THREE.Vector3()
+          .addScaledVector(forward, moveZ)
+          .addScaledVector(right, moveX)
+          .normalize();
+
+        this.localPos.addScaledVector(dir, speed * dt);
+
+        if (this.cameraMode === "third") {
+          const targetYaw = Math.atan2(dir.x, dir.z);
+          const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), targetYaw);
+          this.localQuat.slerp(targetQuat, 1 - Math.exp(-14 * dt));
+        }
+      }
+
+      // In first-person, body always aligns smoothly with the camera facing direction.
+      if (this.cameraMode === "first") {
+        const faceYaw = this.camYaw + Math.PI;
+        const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), faceYaw);
+        this.localQuat.slerp(targetQuat, 1 - Math.exp(-20 * dt));
       }
     }
 
-    // In first-person, body always aligns smoothly with the camera facing direction.
-    if (this.cameraMode === "first") {
-      const faceYaw = this.camYaw + Math.PI;
-      const targetQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), faceYaw);
-      this.localQuat.slerp(targetQuat, 1 - Math.exp(-20 * dt));
-    }
-
     let justJumped = false;
-    if (this.keys.has("Space") && this.localPos.y <= 0.001) {
+    const wantsJump = this.keys.has("Space") || this.pendingBotJump;
+    if (this.pendingBotJump) {
+      this.pendingBotJump = false;
+    }
+    if (wantsJump && this.localPos.y <= 0.001) {
       if (this.posture === "prone") {
         // Space stands up smoothly from prone before jumping
         this.posture = "stand";
@@ -1487,7 +1665,7 @@ export class World {
       justJumped,
       justLanded,
       posture: this.posture,
-      lookPitch: this.cameraMode === "first" ? this.camPitch : 0,
+      lookPitch: this.botControlActive ? this.botLookPitch : this.cameraMode === "first" ? this.camPitch : 0,
     };
   }
 

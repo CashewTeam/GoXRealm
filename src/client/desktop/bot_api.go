@@ -1,0 +1,1285 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/coder/websocket"
+
+	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/shared/protocol"
+)
+
+const (
+	maxBotEventHistory = 500
+	maxBotChatHistory  = 200
+	maxBotVRMAFileSize = 30 * 1024 * 1024
+	maxBotVRMFileSize  = 100 * 1024 * 1024
+	maxBotWAVFileSize  = 20 * 1024 * 1024
+	maxTempVRMAEntries = 16
+)
+
+type botEvent struct {
+	Seq       uint64 `json:"seq"`
+	Topic     string `json:"topic"`
+	Type      string `json:"type"`
+	Timestamp int64  `json:"timestamp"`
+	Data      any    `json:"data,omitempty"`
+}
+
+type botChatRecord struct {
+	PlayerID  uint32 `json:"playerId"`
+	Name      string `json:"name"`
+	Text      string `json:"text"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+type tempVRMAEntry struct {
+	Token     string
+	Path      string
+	Name      string
+	CreatedAt time.Time
+}
+
+type botWSClient struct {
+	conn   *websocket.Conn
+	topics map[string]bool
+	all    bool
+	sendCh chan []byte
+	done   chan struct{}
+	once   sync.Once
+}
+
+func newBotWSClient(conn *websocket.Conn, topics []string) *botWSClient {
+	conn.SetReadLimit(1 << 20)
+	topicMap := make(map[string]bool, len(topics))
+	all := false
+	for _, t := range topics {
+		norm := strings.ToLower(strings.TrimSpace(t))
+		if norm == "" {
+			continue
+		}
+		if norm == "all" || norm == "*" {
+			all = true
+			continue
+		}
+		topicMap[norm] = true
+	}
+	if !all && len(topicMap) == 0 {
+		topicMap["chat"] = true
+		topicMap["players"] = true
+		topicMap["lifecycle"] = true
+	}
+	return &botWSClient{
+		conn:   conn,
+		topics: topicMap,
+		all:    all,
+		sendCh: make(chan []byte, 128),
+		done:   make(chan struct{}),
+	}
+}
+
+func (c *botWSClient) wants(topic string) bool {
+	if c.all {
+		return true
+	}
+	return c.topics[strings.ToLower(topic)]
+}
+
+func (c *botWSClient) sendJSON(v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	select {
+	case <-c.done:
+	case c.sendCh <- raw:
+	default:
+	}
+}
+
+func (c *botWSClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close(websocket.StatusNormalClosure, "bot_ws_close")
+	})
+}
+
+func (c *botWSClient) writeLoop(ctx context.Context) {
+	defer c.close()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.done:
+			return
+		case msg := <-c.sendCh:
+			wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err := c.conn.Write(wctx, websocket.MessageText, msg)
+			cancel()
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+// botAPIGateway serves the loopback-only, Bearer-authenticated HTTP REST + WebSocket automation API.
+type botAPIGateway struct {
+	bridge *localBridge
+	mux    *http.ServeMux
+
+	mu         sync.Mutex
+	listener   net.Listener
+	httpSrv    *http.Server
+	listenAddr string
+
+	stateMu       sync.RWMutex
+	seqCounter    atomic.Uint64
+	events        []botEvent
+	chats         []botChatRecord
+	speakingUntil map[uint32]time.Time
+
+	wsMu      sync.Mutex
+	wsClients map[*botWSClient]struct{}
+
+	vrmaMu    sync.Mutex
+	vrmaOrder []string
+	vrmaFiles map[string]tempVRMAEntry
+}
+
+func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
+	g := &botAPIGateway{
+		bridge:        bridge,
+		speakingUntil: make(map[uint32]time.Time),
+		wsClients:     make(map[*botWSClient]struct{}),
+		vrmaFiles:     make(map[string]tempVRMAEntry),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/bot/state", g.handleStateGet)
+	mux.HandleFunc("GET /api/v1/bot/events", g.handleEventsGet)
+	mux.HandleFunc("POST /api/v1/bot/session", g.handleSessionPost)
+	mux.HandleFunc("POST /api/v1/bot/seat", g.handleSeatPost)
+	mux.HandleFunc("POST /api/v1/bot/avatar", g.handleAvatarPost)
+	mux.HandleFunc("POST /api/v1/bot/motion/move", g.handleMotionMovePost)
+	mux.HandleFunc("POST /api/v1/bot/motion/action", g.handleMotionActionPost)
+	mux.HandleFunc("POST /api/v1/bot/expression", g.handleExpressionPost)
+	mux.HandleFunc("POST /api/v1/bot/vrma", g.handleVrmaPost)
+	mux.HandleFunc("POST /api/v1/bot/chat", g.handleChatPost)
+	mux.HandleFunc("/api/v1/bot/ws", g.handleBotWS)
+	g.mux = mux
+	return g
+}
+
+// Handler returns the HTTP handler wrapped with Bearer token authentication (no permissive CORS).
+func (g *botAPIGateway) Handler() http.Handler {
+	return g.requireAuth(g.mux)
+}
+
+func (g *botAPIGateway) Start(addr string) (string, error) {
+	normAddr, err := validateLoopbackListenAddr(addr)
+	if err != nil {
+		return "", err
+	}
+
+	g.mu.Lock()
+	if g.httpSrv != nil {
+		cur := g.listenAddr
+		g.mu.Unlock()
+		return cur, nil
+	}
+	ln, err := net.Listen("tcp", normAddr)
+	if err != nil {
+		g.mu.Unlock()
+		return "", fmt.Errorf("监听 Bot 网关 %s 失败: %w", normAddr, err)
+	}
+	srv := &http.Server{
+		Handler:           g.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	boundAddr := ln.Addr().String()
+	g.listener = ln
+	g.httpSrv = srv
+	g.listenAddr = boundAddr
+	g.mu.Unlock()
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Printf("bot api gateway stopped: %v\n", err)
+		}
+	}()
+
+	g.PublishEvent("lifecycle", "gateway_started", map[string]any{"listenAddr": boundAddr})
+	return boundAddr, nil
+}
+
+func (g *botAPIGateway) Stop() error {
+	g.mu.Lock()
+	srv := g.httpSrv
+	g.httpSrv = nil
+	g.listener = nil
+	g.listenAddr = ""
+	g.mu.Unlock()
+
+	g.wsMu.Lock()
+	clients := make([]*botWSClient, 0, len(g.wsClients))
+	for c := range g.wsClients {
+		clients = append(clients, c)
+	}
+	g.wsClients = make(map[*botWSClient]struct{})
+	g.wsMu.Unlock()
+	for _, c := range clients {
+		c.close()
+	}
+
+	if srv == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return srv.Shutdown(ctx)
+}
+
+func (g *botAPIGateway) IsRunning() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.httpSrv != nil
+}
+
+func (g *botAPIGateway) Addr() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.listenAddr
+}
+
+func validateLoopbackListenAddr(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("listenAddr 不能为空")
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("无效监听地址 %q: %w", raw, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", fmt.Errorf("无效端口号: %q", portStr)
+	}
+	hLower := strings.ToLower(strings.Trim(host, "[]"))
+	if hLower != "127.0.0.1" && hLower != "localhost" && hLower != "::1" {
+		return "", fmt.Errorf("安全策略限制：Bot 网关仅允许绑定回环地址 (127.0.0.1 / localhost / ::1)，拒绝 %q", host)
+	}
+	return net.JoinHostPort(hLower, strconv.Itoa(port)), nil
+}
+
+func validateBotLocalFile(rawPath string, allowedExts []string, maxBytes int64) (string, os.FileInfo, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", nil, errors.New("filePath 不能为空")
+	}
+	absPath, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return "", nil, fmt.Errorf("无效文件路径: %w", err)
+	}
+	ext := strings.ToLower(filepath.Ext(absPath))
+	allowed := false
+	for _, want := range allowedExts {
+		if ext == strings.ToLower(want) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return "", nil, fmt.Errorf("不支持的文件扩展名 %q（仅允许 %s）", ext, strings.Join(allowedExts, ", "))
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("无法读取本地文件: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, errors.New("路径必须是常规文件")
+	}
+	if info.Size() <= 0 {
+		return "", nil, errors.New("文件内容为空")
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return "", nil, fmt.Errorf("文件大小 %.2f MB 超出 %.2f MB 安全上限", float64(info.Size())/(1024*1024), float64(maxBytes)/(1024*1024))
+	}
+	return absPath, info, nil
+}
+
+func (g *botAPIGateway) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expected := g.bridge.botAuthToken()
+		provided := ""
+
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authHdr) >= 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+			provided = strings.TrimSpace(authHdr[7:])
+		} else if r.URL.Path == "/api/v1/bot/ws" {
+			provided = strings.TrimSpace(r.URL.Query().Get("token"))
+		}
+
+		if expected == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="vrm-bot"`)
+			writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": "unauthorized: invalid or missing Bearer token",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *botAPIGateway) PublishEvent(topic, evType string, data any) uint64 {
+	seq := g.seqCounter.Add(1)
+	ev := botEvent{
+		Seq:       seq,
+		Topic:     topic,
+		Type:      evType,
+		Timestamp: time.Now().UnixMilli(),
+		Data:      data,
+	}
+
+	g.stateMu.Lock()
+	g.events = append(g.events, ev)
+	if len(g.events) > maxBotEventHistory {
+		trim := len(g.events) - maxBotEventHistory
+		g.events = append([]botEvent(nil), g.events[trim:]...)
+	}
+	g.stateMu.Unlock()
+
+	g.wsMu.Lock()
+	clients := make([]*botWSClient, 0, len(g.wsClients))
+	for c := range g.wsClients {
+		if c.wants(topic) {
+			clients = append(clients, c)
+		}
+	}
+	g.wsMu.Unlock()
+
+	for _, c := range clients {
+		c.sendJSON(ev)
+	}
+	return seq
+}
+
+func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
+	rec := botChatRecord{
+		PlayerID:  msg.PlayerID,
+		Name:      msg.Name,
+		Text:      msg.Text,
+		Timestamp: msg.Timestamp,
+	}
+	g.stateMu.Lock()
+	g.chats = append(g.chats, rec)
+	if len(g.chats) > maxBotChatHistory {
+		trim := len(g.chats) - maxBotChatHistory
+		g.chats = append([]botChatRecord(nil), g.chats[trim:]...)
+	}
+	g.stateMu.Unlock()
+
+	g.PublishEvent("chat", "chat", rec)
+}
+
+func (g *botAPIGateway) MarkPlayerSpeaking(playerID uint32) {
+	if playerID == 0 {
+		return
+	}
+	g.stateMu.Lock()
+	g.speakingUntil[playerID] = time.Now().Add(350 * time.Millisecond)
+	g.stateMu.Unlock()
+}
+
+func (g *botAPIGateway) registerTempVRMA(cleanPath string) string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		b[0] = byte(time.Now().UnixNano())
+	}
+	token := hex.EncodeToString(b[:])
+
+	g.vrmaMu.Lock()
+	defer g.vrmaMu.Unlock()
+	g.vrmaFiles[token] = tempVRMAEntry{
+		Token:     token,
+		Path:      cleanPath,
+		Name:      filepath.Base(cleanPath),
+		CreatedAt: time.Now(),
+	}
+	g.vrmaOrder = append(g.vrmaOrder, token)
+	for len(g.vrmaOrder) > maxTempVRMAEntries {
+		oldest := g.vrmaOrder[0]
+		g.vrmaOrder = g.vrmaOrder[1:]
+		delete(g.vrmaFiles, oldest)
+	}
+	return token
+}
+
+func (g *botAPIGateway) lookupTempVRMA(token string) (tempVRMAEntry, bool) {
+	g.vrmaMu.Lock()
+	defer g.vrmaMu.Unlock()
+	ent, ok := g.vrmaFiles[token]
+	return ent, ok
+}
+
+type feBotSnapshot struct {
+	InWorld              bool                 `json:"inWorld"`
+	LocalTransform       protocol.Transform   `json:"localTransform"`
+	Yaw                  float64              `json:"yaw"`
+	Pitch                float64              `json:"pitch"`
+	Posture              string               `json:"posture"`
+	AnimState            string               `json:"animState"`
+	Motion               map[string]any       `json:"motion"`
+	HasLocalVRM          bool                 `json:"hasLocalVrm"`
+	VRMAPlaying          bool                 `json:"vrmaPlaying"`
+	VRMAName             string               `json:"vrmaName"`
+	ActiveExpressions    map[string]float64   `json:"activeExpressions"`
+	AvailableExpressions []string             `json:"availableExpressions"`
+	RemotePlayers        []feRemotePlayerSnap `json:"remotePlayers"`
+}
+
+type feRemotePlayerSnap struct {
+	PlayerID uint32     `json:"playerId"`
+	Name     string     `json:"name"`
+	Pos      [3]float32 `json:"pos"`
+	Rot      [4]float32 `json:"rot"`
+	Speaking bool       `json:"speaking"`
+	HasVRM   bool       `json:"hasVrm"`
+}
+
+func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, includeAssets bool) map[string]any {
+	status := g.bridge.botStatusSnapshot()
+	connected := g.bridge.client.IsConnected()
+	selfID := g.bridge.client.PlayerID()
+	selfUUID := g.bridge.client.PlayerUUID()
+	room := g.bridge.client.Room()
+	seatIdx := g.bridge.client.SeatIndex()
+	spawnTf := g.bridge.client.SpawnTransform()
+
+	var fe feBotSnapshot
+	feAvailable := false
+	if status.RPCConnected {
+		rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.get_state", nil)
+		cancel()
+		if err == nil && len(raw) > 0 {
+			if json.Unmarshal(raw, &fe) == nil {
+				feAvailable = true
+			}
+		}
+	}
+
+	selfTf := spawnTf
+	yaw := 0.0
+	pitch := 0.0
+	posture := "stand"
+	animState := "idle"
+	if feAvailable {
+		selfTf = fe.LocalTransform
+		yaw = fe.Yaw
+		pitch = fe.Pitch
+		if fe.Posture != "" {
+			posture = fe.Posture
+		}
+		if fe.AnimState != "" {
+			animState = fe.AnimState
+		}
+	} else {
+		q := selfTf.Rot
+		yaw = math.Atan2(2*float64(q[3]*q[1]+q[0]*q[2]), 1-2*float64(q[1]*q[1]+q[2]*q[2]))
+	}
+
+	feRemoteMap := make(map[uint32]feRemotePlayerSnap, len(fe.RemotePlayers))
+	for _, r := range fe.RemotePlayers {
+		feRemoteMap[r.PlayerID] = r
+	}
+
+	rawPlayers := g.bridge.client.Players()
+	now := time.Now()
+	g.stateMu.RLock()
+	speakingMap := make(map[uint32]bool, len(g.speakingUntil))
+	for pid, until := range g.speakingUntil {
+		if now.Before(until) {
+			speakingMap[pid] = true
+		}
+	}
+	chatStart := 0
+	if chatLimit > 0 && len(g.chats) > chatLimit {
+		chatStart = len(g.chats) - chatLimit
+	}
+	var recentChat []botChatRecord
+	if chatLimit != 0 {
+		recentChat = append([]botChatRecord(nil), g.chats[chatStart:]...)
+	} else {
+		recentChat = []botChatRecord{}
+	}
+	g.stateMu.RUnlock()
+
+	occupiedSeats := make(map[int]bool)
+	if seatIdx > 0 {
+		occupiedSeats[seatIdx] = true
+	}
+
+	fwdX := math.Sin(yaw)
+	fwdZ := math.Cos(yaw)
+	rightX := -math.Cos(yaw)
+	rightZ := math.Sin(yaw)
+
+	playersOut := make([]map[string]any, 0, len(rawPlayers))
+	for _, p := range rawPlayers {
+		if p.PlayerID == selfID {
+			continue
+		}
+		if p.SeatIndex > 0 {
+			occupiedSeats[p.SeatIndex] = true
+		}
+		pos := p.Transform.Pos
+		rot := p.Transform.Rot
+		speaking := speakingMap[p.PlayerID]
+		if feR, ok := feRemoteMap[p.PlayerID]; ok {
+			pos = feR.Pos
+			rot = feR.Rot
+			if feR.Speaking {
+				speaking = true
+			}
+		}
+		dx := float64(pos[0] - selfTf.Pos[0])
+		dz := float64(pos[2] - selfTf.Pos[2])
+		dist := math.Sqrt(dx*dx + dz*dz)
+		fwdComp := dx*fwdX + dz*fwdZ
+		rightComp := dx*rightX + dz*rightZ
+		bearingDeg := math.Atan2(rightComp, fwdComp) * 180 / math.Pi
+
+		playersOut = append(playersOut, map[string]any{
+			"playerId":   p.PlayerID,
+			"uuid":       p.UUID,
+			"name":       p.Name,
+			"clientType": int(p.ClientType),
+			"seatIndex":  p.SeatIndex,
+			"isAdmin":    p.IsAdmin,
+			"avatarHash": p.AvatarHash,
+			"pos":        pos,
+			"rot":        rot,
+			"distance":   math.Round(dist*1000) / 1000,
+			"bearingDeg": math.Round(bearingDeg*10) / 10,
+			"speaking":   speaking,
+		})
+	}
+	sort.Slice(playersOut, func(i, j int) bool {
+		return playersOut[i]["playerId"].(uint32) < playersOut[j]["playerId"].(uint32)
+	})
+
+	maxPlayers := room.MaxPlayers
+	if maxPlayers <= 0 {
+		maxPlayers = 7
+	}
+	freeSeats := make([]int, 0, maxPlayers)
+	for s := 1; s <= maxPlayers; s++ {
+		if !occupiedSeats[s] {
+			freeSeats = append(freeSeats, s)
+		}
+	}
+
+	resp := map[string]any{
+		"bot": map[string]any{
+			"active":         status.Active,
+			"manualTakeover": status.ManualTakeover,
+			"listenAddr":     status.EffectiveListenAddr,
+			"mcpUrl":         status.MCPURL,
+			"rpcConnected":   status.RPCConnected,
+		},
+		"connected": connected,
+		"self": map[string]any{
+			"playerId":          selfID,
+			"uuid":              selfUUID,
+			"clientType":        int(g.bridge.effectiveClientType()),
+			"isAdmin":           g.bridge.client.IsAdmin(),
+			"seatIndex":         seatIdx,
+			"pos":               selfTf.Pos,
+			"rot":               selfTf.Rot,
+			"yaw":               math.Round(yaw*10000) / 10000,
+			"pitch":             math.Round(pitch*10000) / 10000,
+			"posture":           posture,
+			"animState":         animState,
+			"motion":            fe.Motion,
+			"hasLocalVrm":       fe.HasLocalVRM,
+			"vrmaPlaying":       fe.VRMAPlaying,
+			"vrmaName":          fe.VRMAName,
+			"activeExpressions": fe.ActiveExpressions,
+		},
+		"room": map[string]any{
+			"roomId":     room.RoomID,
+			"name":       room.Name,
+			"layoutType": room.LayoutType,
+			"maxPlayers": maxPlayers,
+			"freeSeats":  freeSeats,
+		},
+		"players":    playersOut,
+		"recentChat": recentChat,
+		"lastSeq":    g.seqCounter.Load(),
+	}
+
+	if includeAssets {
+		g.bridge.cfgMu.Lock()
+		store := g.bridge.loadStoreLocked()
+		models := make([]map[string]any, 0, len(store.Models))
+		for _, m := range store.Models {
+			models = append(models, map[string]any{
+				"id":        m.ID,
+				"alias":     m.Alias,
+				"fileName":  m.FileName,
+				"plainHash": m.PlainHash,
+				"available": g.bridge.modelAvailable(m),
+			})
+		}
+		g.bridge.cfgMu.Unlock()
+
+		exprs := fe.AvailableExpressions
+		if exprs == nil {
+			exprs = []string{}
+		}
+		resp["assets"] = map[string]any{
+			"models":      models,
+			"expressions": exprs,
+		}
+	}
+	return resp
+}
+
+func (g *botAPIGateway) handleStateGet(w http.ResponseWriter, r *http.Request) {
+	chatLimit := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("chatLimit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n < 0 {
+				n = 0
+			}
+			if n > maxBotChatHistory {
+				n = maxBotChatHistory
+			}
+			chatLimit = n
+		}
+	}
+	includeAssets := r.URL.Query().Get("includeAssets") == "true" || r.URL.Query().Get("includeAssets") == "1"
+	writeBridgeJSON(w, http.StatusOK, g.buildStatePayload(r.Context(), chatLimit, includeAssets))
+}
+
+func (g *botAPIGateway) handleEventsGet(w http.ResponseWriter, r *http.Request) {
+	var sinceSeq uint64
+	if raw := strings.TrimSpace(r.URL.Query().Get("sinceSeq")); raw != "" {
+		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			sinceSeq = n
+		}
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			limit = n
+		}
+	}
+
+	g.stateMu.RLock()
+	matched := make([]botEvent, 0, limit)
+	hasMore := false
+	for _, ev := range g.events {
+		if ev.Seq <= sinceSeq {
+			continue
+		}
+		if len(matched) >= limit {
+			hasMore = true
+			break
+		}
+		matched = append(matched, ev)
+	}
+	lastSeq := g.seqCounter.Load()
+	g.stateMu.RUnlock()
+
+	if len(matched) > 0 {
+		lastSeq = matched[len(matched)-1].Seq
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"events":  matched,
+		"lastSeq": lastSeq,
+		"hasMore": hasMore,
+	})
+}
+
+func (g *botAPIGateway) handleSessionPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action     string  `json:"action"`
+		ServerAddr string  `json:"serverAddr"`
+		Password   string  `json:"password"`
+		RoomID     *uint32 `json:"roomId"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "connect":
+		addr := strings.TrimSpace(req.ServerAddr)
+		if addr == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "serverAddr is required for connect"})
+			return
+		}
+		rpcCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		params := map[string]any{
+			"serverAddr": addr,
+			"password":   req.Password,
+		}
+		if req.RoomID != nil {
+			params["roomId"] = *req.RoomID
+		}
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "session.connect", params)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		var out any
+		_ = json.Unmarshal(raw, &out)
+		writeBridgeJSON(w, http.StatusOK, out)
+
+	case "disconnect":
+		if g.bridge.botStatusSnapshot().RPCConnected {
+			rpcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			raw, err := g.bridge.CallFrontendRPC(rpcCtx, "session.disconnect", nil)
+			cancel()
+			if err == nil {
+				var out any
+				_ = json.Unmarshal(raw, &out)
+				writeBridgeJSON(w, http.StatusOK, out)
+				return
+			}
+		}
+		g.bridge.client.Disconnect()
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"disconnected": true})
+
+	case "switch_room":
+		if !g.bridge.client.IsConnected() {
+			writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected; call action=connect first"})
+			return
+		}
+		if req.RoomID == nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "roomId is required for switch_room"})
+			return
+		}
+		if err := g.bridge.client.SwitchRoom(*req.RoomID); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "roomId": *req.RoomID})
+
+	default:
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be one of connect, disconnect, switch_room"})
+	}
+}
+
+func (g *botAPIGateway) handleSeatPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action    string `json:"action"`
+		SeatIndex int    `json:"seatIndex"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if !g.bridge.client.IsConnected() {
+		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected; call /api/v1/bot/session first"})
+		return
+	}
+
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "select":
+		room := g.bridge.client.Room()
+		maxSeats := room.MaxPlayers
+		if maxSeats <= 0 {
+			maxSeats = 7
+		}
+		if req.SeatIndex < 1 || req.SeatIndex > maxSeats {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("seatIndex must be between 1 and %d", maxSeats),
+			})
+			return
+		}
+		occupied := make(map[int]uint32)
+		selfID := g.bridge.client.PlayerID()
+		for _, p := range g.bridge.client.Players() {
+			if p.PlayerID != selfID && p.SeatIndex > 0 {
+				occupied[p.SeatIndex] = p.PlayerID
+			}
+		}
+		if occupantID, taken := occupied[req.SeatIndex]; taken {
+			freeSeats := make([]int, 0, maxSeats)
+			selfSeat := g.bridge.client.SeatIndex()
+			for s := 1; s <= maxSeats; s++ {
+				if occupied[s] == 0 && s != selfSeat {
+					freeSeats = append(freeSeats, s)
+				}
+			}
+			writeBridgeJSON(w, http.StatusConflict, map[string]any{
+				"error":     fmt.Sprintf("seat #%d is occupied by player #%d", req.SeatIndex, occupantID),
+				"freeSeats": freeSeats,
+			})
+			return
+		}
+		if err := g.bridge.client.SelectSeat(req.SeatIndex); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "seatIndex": req.SeatIndex})
+
+	case "reset":
+		rpcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.seat.reset", nil)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		var out any
+		_ = json.Unmarshal(raw, &out)
+		writeBridgeJSON(w, http.StatusOK, out)
+
+	default:
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be select or reset"})
+	}
+}
+
+func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ModelID  string `json:"modelId"`
+		FilePath string `json:"filePath"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	modelID := protocol.NormalizeUUID(req.ModelID)
+	filePath := strings.TrimSpace(req.FilePath)
+	if modelID == "" && filePath == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "either modelId or filePath is required"})
+		return
+	}
+
+	var (
+		data      []byte
+		fileName  string
+		plainHash string
+		alias     string
+	)
+
+	if modelID != "" {
+		g.bridge.cfgMu.Lock()
+		store := g.bridge.loadStoreLocked()
+		idx := store.FindModelIndex(modelID)
+		if idx < 0 {
+			g.bridge.cfgMu.Unlock()
+			writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "modelId not found in client library"})
+			return
+		}
+		m := store.Models[idx]
+		bytesRead, foundName, err := g.bridge.readModelBytes(store, m.ID, m.PlainHash)
+		if err != nil {
+			g.bridge.cfgMu.Unlock()
+			writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "saved model file is missing or unreadable"})
+			return
+		}
+		data = bytesRead
+		fileName = m.FileName
+		if fileName == "" {
+			fileName = foundName
+		}
+		plainHash = m.PlainHash
+		alias = m.Alias
+		if profIdx := store.FindIndex(g.bridge.activeUUID); profIdx >= 0 {
+			p := store.Profiles[profIdx]
+			p.AvatarModelID = m.ID
+			p.AvatarPlainHash = m.PlainHash
+			p.AvatarFileName = fileName
+			store.UpsertProfile(p)
+			_ = clientcore.SaveProfileStore(g.bridge.configPath, store)
+		}
+		g.bridge.cfgMu.Unlock()
+	} else {
+		cleanPath, info, err := validateBotLocalFile(filePath, []string{".vrm"}, maxBotVRMFileSize)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		bytesRead, err := os.ReadFile(cleanPath)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		data = bytesRead
+		fileName = filepath.Base(cleanPath)
+		plainHash = clientcore.ComputeSHA256(data)
+		alias = clientcore.DefaultModelAlias(fileName)
+
+		if cache := g.bridge.client.AvatarCache(); cache != nil {
+			cache.RegisterExternalPath(plainHash, cleanPath)
+		}
+		g.bridge.cfgMu.Lock()
+		store := g.bridge.loadStoreLocked()
+		saved := store.UpsertModel(clientcore.SavedModel{
+			Alias:      alias,
+			FileName:   fileName,
+			SourcePath: cleanPath,
+			PlainHash:  plainHash,
+			FileSize:   info.Size(),
+		})
+		modelID = saved.ID
+		if profIdx := store.FindIndex(g.bridge.activeUUID); profIdx >= 0 {
+			p := store.Profiles[profIdx]
+			p.AvatarModelID = saved.ID
+			p.AvatarPlainHash = plainHash
+			p.AvatarFileName = fileName
+			store.UpsertProfile(p)
+		}
+		_ = clientcore.SaveProfileStore(g.bridge.configPath, store)
+		g.bridge.cfgMu.Unlock()
+	}
+
+	var hash string
+	var uploaded bool
+	if g.bridge.client.IsConnected() {
+		upHash, upFlag, err := g.bridge.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		hash = upHash
+		uploaded = upFlag
+	}
+
+	var rpcResult any
+	if g.bridge.botStatusSnapshot().RPCConnected && g.bridge.client.IsConnected() {
+		rpcCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.avatar.load", map[string]any{
+			"plainHash": plainHash,
+			"fileName":  fileName,
+			"modelId":   modelID,
+			"alias":     alias,
+		})
+		cancel()
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = json.Unmarshal(raw, &rpcResult)
+	}
+
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"modelId":   modelID,
+		"alias":     alias,
+		"fileName":  fileName,
+		"plainHash": plainHash,
+		"hash":      hash,
+		"uploaded":  uploaded,
+		"frontend":  rpcResult,
+	})
+}
+
+func (g *botAPIGateway) handleMotionMovePost(w http.ResponseWriter, r *http.Request) {
+	var req map[string]any
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	mode, _ := req["mode"].(string)
+	switch mode {
+	case "move_to", "follow", "look_at", "stop":
+	default:
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be move_to, follow, look_at, or stop"})
+		return
+	}
+
+	rpcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.motion.move", req)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	var out any
+	_ = json.Unmarshal(raw, &out)
+	writeBridgeJSON(w, http.StatusOK, out)
+}
+
+func (g *botAPIGateway) handleMotionActionPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Posture string `json:"posture"`
+		Jump    bool   `json:"jump"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if req.Posture != "" && req.Posture != "stand" && req.Posture != "crouch" && req.Posture != "prone" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "posture must be stand, crouch, or prone"})
+		return
+	}
+
+	rpcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.motion.action", req)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	var out any
+	_ = json.Unmarshal(raw, &out)
+	writeBridgeJSON(w, http.StatusOK, out)
+}
+
+func (g *botAPIGateway) handleExpressionPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Blends     map[string]float64 `json:"blends"`
+		DurationMs float64            `json:"durationMs"`
+		FadeMs     *float64           `json:"fadeMs"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if req.Blends == nil {
+		req.Blends = map[string]float64{}
+	}
+	fadeMs := 250.0
+	if req.FadeMs != nil {
+		fadeMs = *req.FadeMs
+	}
+	if fadeMs < 0 {
+		fadeMs = 0
+	} else if fadeMs > 5000 {
+		fadeMs = 5000
+	}
+
+	rpcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.expression.set", map[string]any{
+		"blends":     req.Blends,
+		"durationMs": req.DurationMs,
+		"fadeMs":     fadeMs,
+	})
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	var out any
+	_ = json.Unmarshal(raw, &out)
+	writeBridgeJSON(w, http.StatusOK, out)
+}
+
+func (g *botAPIGateway) handleVrmaPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action   string `json:"action"`
+		FilePath string `json:"filePath"`
+		Loop     *bool  `json:"loop"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "play"
+	}
+	switch action {
+	case "stop":
+		rpcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.vrma", map[string]any{"action": "stop"})
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		var out any
+		_ = json.Unmarshal(raw, &out)
+		writeBridgeJSON(w, http.StatusOK, out)
+
+	case "play":
+		cleanPath, _, err := validateBotLocalFile(req.FilePath, []string{".vrma"}, maxBotVRMAFileSize)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		token := g.registerTempVRMA(cleanPath)
+		loop := true
+		if req.Loop != nil {
+			loop = *req.Loop
+		}
+		rpcCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.vrma", map[string]any{
+			"action": "play",
+			"token":  token,
+			"name":   filepath.Base(cleanPath),
+			"loop":   loop,
+		})
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		var out any
+		_ = json.Unmarshal(raw, &out)
+		writeBridgeJSON(w, http.StatusOK, out)
+
+	default:
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be play or stop"})
+	}
+}
+
+func (g *botAPIGateway) handleChatPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
+		return
+	}
+	if utf8.RuneCountInString(text) > 500 {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "text exceeds 500 characters limit"})
+		return
+	}
+	if !g.bridge.client.IsConnected() {
+		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected to server"})
+		return
+	}
+	if err := g.bridge.client.SendChat(text); err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "text": text})
+}
+
+func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
+	// Strict default origin policy (no InsecureSkipVerify) blocks cross-origin browser hijacking
+	// while still permitting direct loopback CLI/Python/Agent clients without an Origin header.
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	rawTopics := strings.Split(r.URL.Query().Get("topics"), ",")
+	client := newBotWSClient(conn, rawTopics)
+
+	g.wsMu.Lock()
+	g.wsClients[client] = struct{}{}
+	g.wsMu.Unlock()
+
+	defer func() {
+		g.wsMu.Lock()
+		delete(g.wsClients, client)
+		g.wsMu.Unlock()
+		client.close()
+	}()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go client.writeLoop(ctx)
+
+	if client.wants("state") {
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-client.done:
+					return
+				case <-ticker.C:
+					client.sendJSON(map[string]any{
+						"topic":     "state",
+						"type":      "state",
+						"timestamp": time.Now().UnixMilli(),
+						"data":      g.buildStatePayload(ctx, 0, false),
+					})
+				}
+			}
+		}()
+	}
+
+	for {
+		mt, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		if mt == websocket.MessageText {
+			var msg struct {
+				Type  string         `json:"type"`
+				MoveX *float64       `json:"moveX"`
+				MoveZ *float64       `json:"moveZ"`
+				Yaw   *float64       `json:"yaw"`
+				Pitch *float64       `json:"pitch"`
+				Sprint bool          `json:"sprint"`
+				TTLMs *float64       `json:"ttlMs"`
+				Data  map[string]any `json:"data"`
+			}
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg.Type {
+			case "ping":
+				client.sendJSON(map[string]any{"type": "pong", "timestamp": time.Now().UnixMilli()})
+			case "move_input":
+				payload := map[string]any{"sprint": msg.Sprint}
+				if msg.Data != nil {
+					payload = msg.Data
+				} else {
+					if msg.MoveX != nil {
+						payload["moveX"] = *msg.MoveX
+					}
+					if msg.MoveZ != nil {
+						payload["moveZ"] = *msg.MoveZ
+					}
+					if msg.Yaw != nil {
+						payload["yaw"] = *msg.Yaw
+					}
+					if msg.Pitch != nil {
+						payload["pitch"] = *msg.Pitch
+					}
+					if msg.TTLMs != nil {
+						payload["ttlMs"] = *msg.TTLMs
+					}
+				}
+				g.bridge.emitEvent("bot_move_input", payload)
+			}
+		}
+	}
+}
+
+func decodeJSONBody(body io.Reader, dst any) error {
+	return json.NewDecoder(io.LimitReader(body, 2<<20)).Decode(dst)
+}

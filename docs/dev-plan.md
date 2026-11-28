@@ -28,7 +28,7 @@
 | 阶段 | 名称 | 核心目标 | 状态 |
 | :--- | :--- | :--- | :---: |
 | **Phase 10** | 独立 `bot_config.json`、窗口级开关、双向 RPC 与后台驱动 | 独立的精简 `bot_config.json`；主页「Bot 自动化」窗口级开关与设置弹窗；局内 AI 托管条与人工接管；Go<->WebView 双向 RPC；后台 25Hz 保底驱动与省电渲染 | `[x]` 已完成 |
-| **Phase 11** | 自动化网关（HTTP REST + 流式 WS）与动作/表情控制 | `bot_api.go` 本机鉴权网关（`:25600`）；`BotController.ts` 实现寻路/跟随/注视/蹲趴跳/座位/VRMA/带时长表情与聊天订阅 | `[ ]` 待开始 |
+| **Phase 11** | 自动化网关（HTTP REST + 流式 WS）与动作/表情控制 | `bot_api.go` 本机鉴权网关（`:25600`）；`BotController.ts` 实现寻路/跟随/注视/蹲趴跳/座位/VRMA/带时长表情与聊天订阅 | `[x]` 已完成 |
 | **Phase 12** | Go 无声卡语音管线（带防爆内存上限）与透传式 UDP VMC | 绕开本机声卡在 Go 层收发 `MsgVoice`（分轨 PCM + 25s 强切 VAD 分句 + 20ms 发声打断）；WebView 仅静默放音保留口型 RMS；UDP VMC 直透复用前端解码与 3 层混合 | `[ ]` 待开始 |
 | **Phase 13** | 离屏纯净视觉感知与全链路验收 | 复用 `WebGLRenderTarget` 异步导出纯净 3D JPEG（带 3s 超时与视野玩家元数据）；单测、Python 示例与实机多窗验收 | `[ ]` 待开始 |
 | **Phase 14** | 精简内置 MCP Server（12 个高内聚 `vrm_bot_*` 工具） | 同网关 `POST /mcp`（Streamable HTTP JSON-RPC 2.0，零外部运行时依赖），提供 12 个高内聚工具直连 AI Agent 与一键复制配置 | `[ ]` 待开始 |
@@ -146,9 +146,9 @@ type BotConfig struct {
 - 驱动平滑寻路（Arrival 减速收刹）、目标跟随、头部/身体注视与表情寿命管理；人工接管时安全暂停自动指令。
 
 - **任务项**
-  - [ ] 实现 `src/client/desktop/bot_api.go` 鉴权中间件、路径白名单校验、HTTP 接口与 `/api/v1/bot/ws` 主题流。
-  - [ ] 实现 `src/client/desktop/frontend/src/bot/BotController.ts`，扩展 `VrmAvatarController` 支持自动化表情淡入淡出通道。
-  - [ ] 补全 Go 网关鉴权/路径安全/事件轮询单测与 TS `BotController` 寻路状态单测。
+  - [x] 实现 `src/client/desktop/bot_api.go` 鉴权中间件、路径白名单校验、HTTP 接口与 `/api/v1/bot/ws` 主题流。
+  - [x] 实现 `src/client/desktop/frontend/src/bot/BotController.ts`，扩展 `VrmAvatarController` 支持自动化表情淡入淡出通道。
+  - [x] 补全 Go 网关鉴权/路径安全/事件轮询单测与 TS `BotController` 寻路状态单测。
 
 ---
 

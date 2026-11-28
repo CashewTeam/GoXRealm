@@ -1257,6 +1257,7 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     lowPowerRender: active && st.config.lowPowerRender,
   });
   world.setUserInputSuppressed(active && !takeover);
+  world.setBotControlActive(active && !takeover);
 }
 
 function readBotConfigFromInputs(): Partial<BotConfig> {
@@ -1906,6 +1907,18 @@ const bridge = new BridgeClient({
   onBotStateChanged(st) {
     renderBotStatus(st, !botModal.classList.contains("hidden"));
   },
+  onBotMoveInput(input) {
+    const moveX = typeof input.moveX === "number" ? input.moveX : 0;
+    const moveZ = typeof input.moveZ === "number" ? input.moveZ : 0;
+    world.pushBotJoystickInput({
+      moveX,
+      moveZ,
+      yaw: typeof input.yaw === "number" ? input.yaw : undefined,
+      pitch: typeof input.pitch === "number" ? input.pitch : undefined,
+      sprint: Boolean(input.sprint),
+      ttlMs: typeof input.ttlMs === "number" ? input.ttlMs : undefined,
+    });
+  },
 });
 
 bridge.setRpcHandler(async (method, params) => {
@@ -1930,6 +1943,9 @@ bridge.setRpcHandler(async (method, params) => {
       return {
         connected: true,
         playerId: myPlayerId,
+        uuid: myFullUuid,
+        clientType: botStatus?.active ? 0 : 2,
+        room: currentRoomInfo,
         roomId: currentRoomInfo.roomId,
         seatIndex: mySeatIndex,
       };
@@ -1938,6 +1954,118 @@ bridge.setRpcHandler(async (method, params) => {
       bridge.disconnect();
       showHome();
       return { disconnected: true };
+    case "bot.get_state":
+      return world.getBotWorldSnapshot();
+    case "bot.seat.reset": {
+      if (homeOverlay.classList.contains("hidden")) {
+        throw new Error("当前未在房间内，请先连接服务器");
+      }
+      const seatIndex = world.resetToAssignedSeat();
+      appendSystemMessage(`Bot 已复位到座位 #${seatIndex}`);
+      return { seatIndex };
+    }
+    case "bot.avatar.load": {
+      const plainHash = typeof params.plainHash === "string" ? params.plainHash : "";
+      const fileName = typeof params.fileName === "string" ? params.fileName : "avatar.vrm";
+      if (!plainHash) {
+        throw new Error("plainHash is required");
+      }
+      const resp = await fetch(bridge.getLocalPlainAvatarUrl(plainHash));
+      if (!resp.ok) {
+        throw new Error(`加载本地缓存 VRM 失败 (${resp.status})`);
+      }
+      const buf = await resp.arrayBuffer();
+      await world.setLocalVrm(buf);
+      rebuildExpressionDebugSliders();
+      if (typeof params.modelId === "string" && mySavedProfile) {
+        mySavedProfile.avatarModelId = params.modelId;
+        mySavedProfile.avatarPlainHash = plainHash;
+        mySavedProfile.avatarFileName = fileName;
+        mySavedProfile.hasCachedAvatar = true;
+      }
+      avatarStatus.textContent = `模型：${fileName} (Bot)`;
+      return {
+        loaded: true,
+        plainHash,
+        fileName,
+        expressions: world.getLocalExpressions(),
+      };
+    }
+    case "bot.motion.move": {
+      const mode = typeof params.mode === "string" ? params.mode : "stop";
+      if (mode !== "move_to" && mode !== "follow" && mode !== "look_at" && mode !== "stop") {
+        throw new Error(`invalid move mode: ${mode}`);
+      }
+      if (botStatus?.active && botStatus.manualTakeover) {
+        throw new Error("当前处于人工接管模式，请先恢复 AI 托管后再执行移动指令");
+      }
+      return world.setBotMoveCommand({
+        mode,
+        x: typeof params.x === "number" ? params.x : undefined,
+        z: typeof params.z === "number" ? params.z : undefined,
+        playerId: typeof params.playerId === "number" ? params.playerId : undefined,
+        distance: typeof params.distance === "number" ? params.distance : undefined,
+        yaw: typeof params.yaw === "number" ? params.yaw : undefined,
+        pitch: typeof params.pitch === "number" ? params.pitch : undefined,
+        sprint: typeof params.sprint === "boolean" ? params.sprint : undefined,
+      });
+    }
+    case "bot.motion.action": {
+      if (botStatus?.active && botStatus.manualTakeover) {
+        throw new Error("当前处于人工接管模式，请先恢复 AI 托管后再执行动作指令");
+      }
+      const postureRaw = typeof params.posture === "string" ? params.posture : undefined;
+      let posture: "stand" | "crouch" | "prone" | undefined;
+      if (postureRaw === "stand" || postureRaw === "crouch" || postureRaw === "prone") {
+        posture = postureRaw;
+      } else if (postureRaw) {
+        throw new Error(`invalid posture: ${postureRaw}`);
+      }
+      return world.setBotAction({
+        posture,
+        jump: Boolean(params.jump),
+      });
+    }
+    case "bot.expression.set": {
+      const rawBlends =
+        params.blends && typeof params.blends === "object"
+          ? (params.blends as Record<string, unknown>)
+          : {};
+      const blends: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawBlends)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          blends[k] = v;
+        }
+      }
+      const durationMs = typeof params.durationMs === "number" ? params.durationMs : 0;
+      const fadeMs = typeof params.fadeMs === "number" ? params.fadeMs : 250;
+      const active = world.setBotExpression(blends, durationMs, fadeMs);
+      return { active };
+    }
+    case "bot.vrma": {
+      const action = typeof params.action === "string" ? params.action : "play";
+      if (action === "stop") {
+        world.stopLocalVrma();
+        vrmaControls.classList.add("hidden");
+        btnVrmaPause.textContent = "暂停动画";
+        return { playing: false };
+      }
+      const token = typeof params.token === "string" ? params.token : "";
+      const name = typeof params.name === "string" ? params.name : "bot_anim.vrma";
+      const loop = params.loop !== false;
+      if (!token) {
+        throw new Error("vrma token is required");
+      }
+      const resp = await fetch(bridge.getTempVrmaUrl(token));
+      if (!resp.ok) {
+        throw new Error(`读取 VRMA 文件失败 (${resp.status})`);
+      }
+      const buf = await resp.arrayBuffer();
+      await world.loadLocalVrma(buf, name, loop);
+      vrmaControls.classList.remove("hidden");
+      btnVrmaPause.textContent = "暂停动画";
+      return { playing: true, name, loop };
+    }
     default:
       throw new Error(`unknown RPC method: ${method}`);
   }

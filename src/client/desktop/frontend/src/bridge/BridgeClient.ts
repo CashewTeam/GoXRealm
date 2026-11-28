@@ -45,6 +45,7 @@ export interface BridgeHandlers {
   onPong: (rttMs: number) => void;
   onDisconnected: (reason: string) => void;
   onBotStateChanged?: (status: BotRuntimeStatus) => void;
+  onBotMoveInput?: (input: Record<string, unknown>) => void;
 }
 
 export type BridgeRpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -654,6 +655,10 @@ export class BridgeClient {
     return `http://${this.bridgeAddr}/bridge/avatar/local/${encodeURIComponent(plainHash)}`;
   }
 
+  public getTempVrmaUrl(token: string): string {
+    return `http://${this.bridgeAddr}/bridge/bot/vrma/${encodeURIComponent(token)}`;
+  }
+
   public async restoreSavedAvatar(): Promise<UploadAvatarResult | null> {
     if (!this.bridgeAddr) return null;
     const res = await fetch(`http://${this.bridgeAddr}/bridge/avatar/restore`, { method: "POST" });
@@ -781,6 +786,9 @@ export class BridgeClient {
             break;
           case "bot_state_changed":
             this.handlers.onBotStateChanged?.(env.data as BotRuntimeStatus);
+            break;
+          case "bot_move_input":
+            this.handlers.onBotMoveInput?.((env.data ?? {}) as Record<string, unknown>);
             break;
         }
       } catch {
