@@ -188,6 +188,15 @@ const botVmcUdp = document.getElementById("bot-vmc-udp") as HTMLInputElement;
 const botVmcAddr = document.getElementById("bot-vmc-addr") as HTMLInputElement;
 const botMuteOutput = document.getElementById("bot-mute-output") as HTMLInputElement;
 const botLowPower = document.getElementById("bot-low-power") as HTMLInputElement;
+const botAsrEnabled = document.getElementById("bot-asr-enabled") as HTMLInputElement;
+const botAsrStatus = document.getElementById("bot-asr-status")!;
+const botAsrBinPath = document.getElementById("bot-asr-bin-path") as HTMLInputElement;
+const botAsrModelDir = document.getElementById("bot-asr-model-dir") as HTMLInputElement;
+const botAsrVadThreshold = document.getElementById("bot-asr-vad-threshold") as HTMLInputElement;
+const botAsrMinSpeechMs = document.getElementById("bot-asr-min-speech-ms") as HTMLInputElement;
+const botAsrVadMs = document.getElementById("bot-asr-vad-ms") as HTMLInputElement;
+const botAsrThreads = document.getElementById("bot-asr-threads") as HTMLInputElement;
+const botAsrWsUrl = document.getElementById("bot-asr-ws-url") as HTMLInputElement;
 const botModalError = document.getElementById("bot-modal-error")!;
 const btnBotSave = document.getElementById("btn-bot-save") as HTMLButtonElement;
 const btnBotModalToggle = document.getElementById("btn-bot-modal-toggle") as HTMLButtonElement;
@@ -1278,6 +1287,26 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     botVmcMode.value = st.config.vmcBlendMode === "full" ? "full" : "upper_body";
     botMuteOutput.checked = st.config.muteOutputAudio;
     botLowPower.checked = st.config.lowPowerRender;
+    botAsrEnabled.checked = Boolean(st.config.asrEnabled);
+    botAsrBinPath.value = st.config.asrBinPath ?? "assets/asr/sherpa-onnx-online-websocket-server.exe";
+    botAsrModelDir.value = st.config.asrModelDir ?? "assets/asr/streaming-zipformer-zh-en";
+    botAsrVadThreshold.value = String(st.config.asrVadThreshold ?? 0.035);
+    botAsrMinSpeechMs.value = String(st.config.asrMinSpeechMs ?? 300);
+    botAsrVadMs.value = String(st.config.asrVadSilenceMs ?? 700);
+    botAsrThreads.value = String(st.config.asrNumThreads ?? 2);
+    botAsrWsUrl.value = st.config.asrWsUrl ?? "";
+  }
+
+  if (st.asr) {
+    if (!st.asr.enabled) {
+      botAsrStatus.textContent = "未启用";
+    } else if (st.asr.lastError) {
+      botAsrStatus.textContent = `异常: ${st.asr.lastError}`;
+    } else if (st.asr.running) {
+      botAsrStatus.textContent = `运行中 [流式] (${st.asr.modelFile || "Zipformer"} · 已转写 ${st.asr.totalCount} 条)`;
+    } else {
+      botAsrStatus.textContent = "待机中（开启 Bot 后自动拉起）";
+    }
   }
 
   if (active) {
@@ -1304,6 +1333,10 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
 }
 
 function readBotConfigFromInputs(): Partial<BotConfig> {
+  const vadMs = Number.parseInt(botAsrVadMs.value, 10);
+  const threads = Number.parseInt(botAsrThreads.value, 10);
+  const vadThreshold = Number.parseFloat(botAsrVadThreshold.value);
+  const minSpeechMs = Number.parseInt(botAsrMinSpeechMs.value, 10);
   return {
     listenAddr: botListenAddr.value.trim() || "127.0.0.1:25600",
     vmcUdpEnabled: botVmcUdp.checked,
@@ -1311,6 +1344,14 @@ function readBotConfigFromInputs(): Partial<BotConfig> {
     vmcBlendMode: botVmcMode.value === "full" ? "full" : "upper_body",
     muteOutputAudio: botMuteOutput.checked,
     lowPowerRender: botLowPower.checked,
+    asrEnabled: botAsrEnabled.checked,
+    asrBinPath: botAsrBinPath.value.trim() || "assets/asr/sherpa-onnx-online-websocket-server.exe",
+    asrModelDir: botAsrModelDir.value.trim() || "assets/asr/streaming-zipformer-zh-en",
+    asrVadThreshold: Number.isFinite(vadThreshold) ? vadThreshold : 0.035,
+    asrMinSpeechMs: Number.isFinite(minSpeechMs) ? minSpeechMs : 300,
+    asrVadSilenceMs: Number.isFinite(vadMs) ? vadMs : 700,
+    asrNumThreads: Number.isFinite(threads) ? threads : 2,
+    asrWsUrl: botAsrWsUrl.value.trim(),
   };
 }
 

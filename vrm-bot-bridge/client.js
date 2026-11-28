@@ -37,6 +37,7 @@ window.__ModuleLoader__.load({
         tokenReadOnly: 'This token is managed by the host.',
         tokenUnavailable: 'Could not read the token status.',
         invalidUrl: 'Enter an HTTP or HTTPS endpoint.',
+        voiceAsr: 'Forward room voice transcripts (voice_asr)',
       },
       zh: {
         nav: 'VRM Bridge',
@@ -64,6 +65,7 @@ window.__ModuleLoader__.load({
         tokenReadOnly: '此 Token 由 DSH 主机管理。',
         tokenUnavailable: '读取 Token 状态失败。',
         invalidUrl: '请输入 HTTP 或 HTTPS 服务地址。',
+        voiceAsr: '转发房间语音转写消息 (voice_asr)',
       },
     }
 
@@ -109,11 +111,13 @@ window.__ModuleLoader__.load({
       const mcp = useSnapshot(mcpForm)
       const list = useSnapshot(sessions)
       const [sessionDraft, setSessionDraft] = React.useState(undefined)
+      const [voiceAsrDraft, setVoiceAsrDraft] = React.useState(undefined)
       const [urlDraft, setUrlDraft] = React.useState(undefined)
       const [tokenDraft, setTokenDraft] = React.useState('')
       const [credential, setCredential] = React.useState(undefined)
       const [status, setStatus] = React.useState('')
       const sessionId = React.useId()
+      const voiceAsrId = React.useId()
       const urlId = React.useId()
       const tokenId = React.useId()
 
@@ -134,18 +138,21 @@ window.__ModuleLoader__.load({
       const mcpWritable = mcp.status === 'ready' && mcp.writable
       const current = bridge.value?.sessionId ?? ''
       const selected = sessionDraft ?? current
+      const currentVoiceAsr = bridge.value?.enableVoiceAsr !== false
+      const nextVoiceAsr = voiceAsrDraft ?? currentVoiceAsr
       const currentName = list.byId[current]?.displayTitle || current
       const url = mcp.value?.url ?? ''
       const nextUrl = (urlDraft ?? url).trim()
       const token = tokenDraft.trim()
       const sessionChanged = bridgeWritable && selected !== current
+      const voiceAsrChanged = bridgeWritable && nextVoiceAsr !== currentVoiceAsr
       const urlChanged = mcpWritable && nextUrl !== url
       const tokenChanged = mcpWritable && tokenInfo?.writable && Boolean(token)
       const saving = status === 'saving'
 
       async function save(event) {
         event.preventDefault()
-        if (saving || !(sessionChanged || urlChanged || tokenChanged)) return
+        if (saving || !(sessionChanged || voiceAsrChanged || urlChanged || tokenChanged)) return
 
         let endpoint
         let bridgeBaseUrl
@@ -211,9 +218,13 @@ window.__ModuleLoader__.load({
                     : { op: 'unset', path: ['sessionId'] }
                 )
               }
+              if (voiceAsrChanged) {
+                bridgeOps.push({ op: 'set', path: ['enableVoiceAsr'], value: nextVoiceAsr })
+              }
               if (bridgeOps.length > 0) {
                 if (!await bridgeForm.mutate(bridgeOps, bridge.revision)) throw new Error('Session binding write refused')
                 if (sessionChanged) setSessionDraft(undefined)
+                if (voiceAsrChanged) setVoiceAsrDraft(undefined)
               }
             }
           })
@@ -256,6 +267,16 @@ window.__ModuleLoader__.load({
               disabled: saving || (!rows.length && !current),
               onChange: event => { setSessionDraft(event.target.value); setStatus('') },
             }, ...options)),
+            h('label', { htmlFor: voiceAsrId, style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' } },
+              h('input', {
+                id: voiceAsrId,
+                type: 'checkbox',
+                checked: nextVoiceAsr,
+                disabled: saving,
+                onChange: event => { setVoiceAsrDraft(event.target.checked); setStatus('') },
+              }),
+              h('span', null, t('voiceAsr')),
+            ),
           ) : hint(bridge.status === 'loading' ? 'loading' : 'unavailable'),
         ),
         h('section', { style: boxStyle },
@@ -289,7 +310,7 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'submit',
             style: buttonStyle,
-            disabled: saving || !(sessionChanged || urlChanged || tokenChanged),
+            disabled: saving || !(sessionChanged || voiceAsrChanged || urlChanged || tokenChanged),
           }, t(saving ? 'saving' : 'save')),
           status && !saving ? h('span', { role: 'status', style: hintStyle }, t(status)) : null,
         ),

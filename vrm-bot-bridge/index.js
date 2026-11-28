@@ -32,10 +32,18 @@ const DEFAULTS = {
   roomSessions: {},
   /** 同一房间短时间连发的合并窗口。 */
   debounceMs: 350,
+  /** 语音流式转写静默合并窗口（等待玩家说完再送入上下文）。 */
+  voiceDebounceMs: 1200,
+  /** 单次缓冲保留的最大消息行数，超出时丢弃最早记录。 */
+  maxPendingLines: 20,
+  /** 语音缓冲最大存活时间（ms），避免过期语音堆积触发过时回复。 */
+  maxVoiceAgeMs: 60000,
   /** true 时把 Agent 的最终文本回复 POST 回 /api/v1/bot/chat。 */
   autoReplyViaRest: false,
   /** 可选：lastSeq 持久化文件，热重载/重启后从断点续传。 */
   stateFile: '',
+  /** 是否同步订阅 Bot 端本地语音识别 (voice_asr / voice_transcript)。 */
+  enableVoiceAsr: true,
   /** 心跳间隔；服务端 pong 应答。 */
   heartbeatMs: 25000,
   /** 注入文本里每条消息的最大字符数。 */
@@ -62,8 +70,12 @@ export const Config = Schema.object({
     .description('绑定到哪个 DSH 会话（留空 = 最新的根 Agent）').volatile(),
   roomSessions: Schema.dict(Schema.string()).default(DEFAULTS.roomSessions),
   debounceMs: Schema.number().default(DEFAULTS.debounceMs),
+  voiceDebounceMs: Schema.number().default(DEFAULTS.voiceDebounceMs),
+  maxPendingLines: Schema.number().default(DEFAULTS.maxPendingLines),
+  maxVoiceAgeMs: Schema.number().default(DEFAULTS.maxVoiceAgeMs),
   autoReplyViaRest: Schema.boolean().default(DEFAULTS.autoReplyViaRest),
   stateFile: Schema.string().default(DEFAULTS.stateFile),
+  enableVoiceAsr: Schema.boolean().default(DEFAULTS.enableVoiceAsr),
   heartbeatMs: Schema.number().default(DEFAULTS.heartbeatMs),
   maxTextChars: Schema.number().default(DEFAULTS.maxTextChars),
   marker: Schema.string().default(DEFAULTS.marker),
@@ -156,8 +168,12 @@ export function apply(ctx, config) {
   let lastAuthProbeAt = 0
   let authProbeNotified = false
   let stopped = false
-  /** roomId -> { lines: string[], timer } */
+  /** roomId -> { items: Array<{ line: string, kind: string, ts: number }>, timer, busyRetryTimer, lastVoiceActivityAt } */
   const pending = new Map()
+  /** 因 Agent 繁忙而延后合并的 Session ID */
+  const deferredSessions = new Set()
+  /** turn/end 后短暂延迟触发的定时器集合 */
+  const turnEndTimers = new Set()
   /** 已注入过的 session id -> true，用于 autoReplyViaRest 过滤。 */
   const injectedSessions = new Set()
   /** 最近一次 assistant 文本，按 session 记录。 */
@@ -224,37 +240,103 @@ export function apply(ctx, config) {
   }
 
   // ---- 注入 -----------------------------------------------------------------
-  function enqueueChat(data) {
+  function scheduleFlush(id, delayMs) {
+    const buffer = pending.get(id)
+    if (!buffer) return
+    if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+    buffer.timer = setTimeout(() => {
+      buffer.timer = undefined
+      flushRoom(id)
+    }, Math.max(0, delayMs))
+  }
+
+  function enqueueMessage(data, kind = 'chat', sourceTag = '') {
     const id = data?.roomId ?? roomId ?? 0
     const who = String(data?.name ?? `player ${data?.playerId ?? '?'}`)
-    const seat = data?.seatIndex === undefined || data?.seatIndex === null ? '' : `, seat=#${data.seatIndex}`
-    const text = String(data?.text ?? '').slice(0, cfg.maxTextChars)
+    const seat = !data?.seatIndex ? '' : `, seat=#${data.seatIndex}`
+    const text = String(data?.text ?? '').trim().slice(0, cfg.maxTextChars)
     if (!text) return
-    const line = `${cfg.marker} #${id}] ${who} (playerId=${data?.playerId ?? '?'}${seat}): ${text}`
+    const tag = sourceTag ? `[${sourceTag}] ` : ''
+    const line = `${cfg.marker} #${id}] ${tag}${who} (playerId=${data?.playerId ?? '?'}${seat}): ${text}`
 
-    const buffer = pending.get(id) ?? { lines: [], timer: undefined }
-    buffer.lines.push(line)
-    if (buffer.timer !== undefined) clearTimeout(buffer.timer)
-    buffer.timer = setTimeout(() => flushRoom(id), Math.max(0, Number(cfg.debounceMs) || 0))
+    const now = Date.now()
+    const buffer = pending.get(id) ?? {
+      items: [],
+      timer: undefined,
+      busyRetryTimer: undefined,
+      lastVoiceActivityAt: 0,
+    }
+    buffer.items.push({ line, kind, ts: now })
+    const maxLines = Math.max(1, Number(cfg.maxPendingLines) || DEFAULTS.maxPendingLines)
+    if (buffer.items.length > maxLines) {
+      buffer.items.splice(0, buffer.items.length - maxLines)
+    }
+    if (kind === 'voice') {
+      buffer.lastVoiceActivityAt = now
+    }
     pending.set(id, buffer)
+
+    const delay = kind === 'voice'
+      ? Math.max(0, Number(cfg.voiceDebounceMs) || DEFAULTS.voiceDebounceMs)
+      : Math.max(0, Number(cfg.debounceMs) || 0)
+    scheduleFlush(id, delay)
+  }
+
+  function enqueueChat(data) {
+    enqueueMessage(data, 'chat', '')
   }
 
   function flushRoom(id) {
     const buffer = pending.get(id)
     if (!buffer) return
-    if (buffer.timer !== undefined) clearTimeout(buffer.timer)
-    pending.delete(id)
-    if (buffer.lines.length === 0) return
+
+    const now = Date.now()
+    const maxVoiceAgeMs = Math.max(5000, Number(cfg.maxVoiceAgeMs) || DEFAULTS.maxVoiceAgeMs)
+    buffer.items = buffer.items.filter(item => item.kind !== 'voice' || (now - item.ts) <= maxVoiceAgeMs)
+    if (buffer.items.length === 0) {
+      if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+      if (buffer.busyRetryTimer !== undefined) clearTimeout(buffer.busyRetryTimer)
+      pending.delete(id)
+      return
+    }
+
+    const hasVoice = buffer.items.some(item => item.kind === 'voice')
+    const voiceDebounceMs = Math.max(0, Number(cfg.voiceDebounceMs) || DEFAULTS.voiceDebounceMs)
+    if (hasVoice && buffer.lastVoiceActivityAt > 0) {
+      const remaining = (buffer.lastVoiceActivityAt + voiceDebounceMs) - now
+      if (remaining > 25) {
+        scheduleFlush(id, remaining)
+        return
+      }
+    }
 
     const agent = pickAgent(id)
     if (!agent) {
-      warn('房间聊天到达，但没有可用的活跃 Agent')
+      warn('房间消息到达，但没有可用的活跃 Agent')
       return
     }
     const sessionId = agent.session?.id ?? agent.session?.header?.id
-    const text = buffer.lines.join('\n')
+    if (agent.status && agent.status !== 'idle') {
+      if (sessionId) deferredSessions.add(sessionId)
+      if (buffer.busyRetryTimer === undefined) {
+        buffer.busyRetryTimer = setTimeout(() => {
+          buffer.busyRetryTimer = undefined
+          flushRoom(id)
+        }, 1500)
+      }
+      return
+    }
+
+    if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+    if (buffer.busyRetryTimer !== undefined) clearTimeout(buffer.busyRetryTimer)
+    pending.delete(id)
+    if (sessionId) deferredSessions.delete(sessionId)
+
+    let text = buffer.items.map(item => item.line).join('\n')
+    if (buffer.items.length > 1 && hasVoice) {
+      text += '\n（以上为近期累积的房间对话记录，请结合前文上下文，优先针对最新一条发言回应。）'
+    }
     try {
-      // followup 在 Agent 正在生成时会自然排队到下一个 turn，不会并发打断当前回合。
       agent.followup({
         id: randomUUID(),
         role: 'user',
@@ -265,7 +347,7 @@ export function apply(ctx, config) {
         injectedSessions.add(sessionId)
         if (cfg.autoReplyViaRest) awaitingReply.set(sessionId, true)
       }
-      log(`注入 room #${id} → session ${sessionId}`, `(${buffer.lines.length} 条)`)
+      log(`注入 room #${id} → session ${sessionId}`, `(${buffer.items.length} 条)`)
     } catch (error) {
       warn('followup 失败:', error?.message ?? error)
     }
@@ -307,6 +389,30 @@ export function apply(ctx, config) {
     }
     if (data.roomId !== undefined) roomId = data.roomId
     enqueueChat(data)
+  }
+
+  function handleVoiceTranscriptFrame(frame) {
+    if (!cfg.enableVoiceAsr || frame.topic !== 'voice_asr') return
+    const data = frame.data ?? {}
+    if (data.isSelf ?? (selfPlayerId > 0 && data.playerId === selfPlayerId)) return
+    if (Number.isSafeInteger(frame.seq) && frame.seq > 0) {
+      if (lastSeq !== undefined && frame.seq <= lastSeq) return
+      lastSeq = frame.seq
+      persistSeq()
+    }
+    if (data.roomId !== undefined) roomId = data.roomId
+    enqueueMessage(data, 'voice', '语音')
+  }
+
+  function handleVoicePartialFrame(frame) {
+    if (!cfg.enableVoiceAsr || frame.topic !== 'voice_asr') return
+    const data = frame.data ?? {}
+    if (data.isSelf ?? (selfPlayerId > 0 && data.playerId === selfPlayerId)) return
+    const id = data?.roomId ?? roomId ?? 0
+    const buffer = pending.get(id)
+    if (!buffer || buffer.items.length === 0) return
+    buffer.lastVoiceActivityAt = Date.now()
+    scheduleFlush(id, Math.max(0, Number(cfg.voiceDebounceMs) || DEFAULTS.voiceDebounceMs))
   }
 
   function handleFrame(raw, ws) {
@@ -370,6 +476,12 @@ export function apply(ctx, config) {
       }
       case 'chat':
         handleChatFrame(frame)
+        return
+      case 'voice_transcript':
+        handleVoiceTranscriptFrame(frame)
+        return
+      case 'voice_partial':
+        handleVoicePartialFrame(frame)
         return
       case 'lagged': {
         const dropped = frame.data?.dropped ?? '?'
@@ -454,7 +566,7 @@ export function apply(ctx, config) {
     if (stopped) return
     const url = new URL('/api/v1/bot/ws', baseUrl)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    url.searchParams.set('topics', 'chat')
+    url.searchParams.set('topics', cfg.enableVoiceAsr ? 'chat,voice_asr' : 'chat')
     url.searchParams.set('excludeSelf', 'true')
     if (lastSeq !== undefined) {
       url.searchParams.set('sinceSeq', String(lastSeq))
@@ -514,11 +626,11 @@ export function apply(ctx, config) {
     })
   }
 
-  // ---- autoReplyViaRest -----------------------------------------------------
-  if (cfg.autoReplyViaRest) {
-    ctx.on('session/event', (session, event) => {
-      const sessionId = session?.id
-      if (!sessionId || !injectedSessions.has(sessionId)) return
+  // ---- 会话事件监听（turn/end 释放延后合并 + autoReplyViaRest） ----------------
+  ctx.on('session/event', (session, event) => {
+    const sessionId = session?.id
+    if (!sessionId) return
+    if (cfg.autoReplyViaRest && injectedSessions.has(sessionId)) {
       if (event?.type === 'assistant/message') {
         const blocks = event.message?.content ?? []
         const text = blocks.filter(block => block?.type === 'text').map(block => block.text).join('\n')
@@ -531,16 +643,33 @@ export function apply(ctx, config) {
         lastAssistantText.delete(sessionId)
         if (text) void postReply(text)
       }
-    })
-  }
+    }
+    if (event?.type === 'turn/end' && (injectedSessions.has(sessionId) || deferredSessions.has(sessionId))) {
+      const timer = setTimeout(() => {
+        turnEndTimers.delete(timer)
+        if (stopped) return
+        for (const id of [...pending.keys()]) {
+          const agent = pickAgent(id)
+          const targetId = agent?.session?.id ?? agent?.session?.header?.id
+          if (!targetId || targetId === sessionId) flushRoom(id)
+        }
+      }, 150)
+      turnEndTimers.add(timer)
+    }
+  })
 
   // ---- 生命周期托管 ---------------------------------------------------------
   ctx.effect(() => () => {
     stopped = true
     log('正在关闭桥')
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
+    for (const timer of turnEndTimers) {
+      clearTimeout(timer)
+    }
+    turnEndTimers.clear()
     for (const [id, buffer] of pending) {
       if (buffer.timer !== undefined) clearTimeout(buffer.timer)
+      if (buffer.busyRetryTimer !== undefined) clearTimeout(buffer.busyRetryTimer)
       pending.delete(id)
     }
     teardownSocket()

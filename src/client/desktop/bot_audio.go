@@ -17,10 +17,12 @@ const (
 	botVoiceSampleRate       = 16000
 	botVoiceFrameSamples     = 320
 	botVoiceFrameBytes       = botVoiceFrameSamples * 2 // 640 bytes = 20ms mono 16kHz PCM16LE
-	botVADThreshold          = 0.015
+	botVADThreshold          = 0.035
+	botVADMinSpeechMs        = 300
 	botVADSilenceTimeout     = 500 * time.Millisecond
+	botVADTrailingKeepBytes  = 6 * botVoiceFrameBytes      // keep 120ms trailing silence after last voiced frame
 	botVADMaxUtteranceBytes  = 25 * botVoiceSampleRate * 2 // 25s max single utterance = 800,000 bytes
-	botVADMinUtteranceBytes  = 3 * botVoiceFrameBytes      // >= 60ms to filter transient clicks
+	botVADMinUtteranceBytes  = 3 * botVoiceFrameBytes      // >= 60ms hard byte floor
 	botMaxUtterances         = 20
 	botMaxUtteranceTotalSize = 10 * 1024 * 1024 // 10 MB cap across all stored WAVs
 )
@@ -45,11 +47,13 @@ type storedBotUtterance struct {
 }
 
 type vadPlayerBuffer struct {
-	playerID    uint32
-	active      bool
-	pcm         []byte
-	startedAt   time.Time
-	lastVoiceAt time.Time
+	playerID      uint32
+	active        bool
+	pcm           []byte
+	voicedBytes   int
+	lastVoicedEnd int
+	startedAt     time.Time
+	lastVoiceAt   time.Time
 }
 
 type ttsClip struct {
@@ -67,6 +71,7 @@ func (c *ttsClip) stop() {
 type botAudioOptions struct {
 	FrameInterval      time.Duration
 	VADThreshold       float64
+	VADMinSpeech       time.Duration
 	VADSilenceTimeout  time.Duration
 	VADMaxBytes        int
 	VADMinBytes        int
@@ -84,6 +89,7 @@ type botAudioOptions struct {
 type botAudioPipeline struct {
 	frameInterval     time.Duration
 	vadThreshold      float64
+	vadMinVoicedBytes int
 	vadSilenceTimeout time.Duration
 	vadMaxBytes       int
 	vadMinBytes       int
@@ -147,6 +153,16 @@ func newBotAudioPipeline(opts botAudioOptions) *botAudioPipeline {
 	}
 	if p.vadMinBytes <= 0 {
 		p.vadMinBytes = botVADMinUtteranceBytes
+	}
+	if opts.VADMinSpeech > 0 {
+		p.vadMinVoicedBytes = int(opts.VADMinSpeech.Milliseconds()) * botVoiceSampleRate * 2 / 1000
+		if p.vadMinVoicedBytes < botVoiceFrameBytes {
+			p.vadMinVoicedBytes = botVoiceFrameBytes
+		}
+	} else if opts.VADMinBytes > 0 {
+		p.vadMinVoicedBytes = opts.VADMinBytes
+	} else {
+		p.vadMinVoicedBytes = botVADMinSpeechMs * botVoiceSampleRate * 2 / 1000
 	}
 	if p.maxUtterances <= 0 {
 		p.maxUtterances = botMaxUtterances
@@ -237,10 +253,14 @@ func (p *botAudioPipeline) ingestVADAt(playerID uint32, pcm []byte, rms float64,
 		if !buf.active {
 			buf.active = true
 			buf.pcm = buf.pcm[:0]
+			buf.voicedBytes = 0
+			buf.lastVoicedEnd = 0
 			buf.startedAt = now
 		}
 		buf.lastVoiceAt = now
+		buf.voicedBytes += len(pcm)
 		buf.pcm = append(buf.pcm, pcm...)
+		buf.lastVoicedEnd = len(buf.pcm)
 		if len(buf.pcm) >= p.vadMaxBytes {
 			finalized = p.finalizeBufferLocked(buf, "max_duration", now)
 		}
@@ -259,6 +279,52 @@ func (p *botAudioPipeline) ingestVADAt(playerID uint32, pcm []byte, rms float64,
 	if finalized != nil {
 		p.storeUtterance(finalized)
 	}
+}
+
+// SetVADSilenceTimeout updates the trailing silence cut threshold dynamically.
+func (p *botAudioPipeline) SetVADSilenceTimeout(d time.Duration) {
+	if d < 250*time.Millisecond {
+		d = 250 * time.Millisecond
+	} else if d > 3000*time.Millisecond {
+		d = 3000 * time.Millisecond
+	}
+	p.vadMu.Lock()
+	p.vadSilenceTimeout = d
+	p.vadMu.Unlock()
+}
+
+// SetVADParams updates RMS gate, minimum voiced duration, and trailing silence timeout.
+func (p *botAudioPipeline) SetVADParams(threshold float64, minSpeech, silenceTimeout time.Duration) {
+	if threshold <= 0 {
+		threshold = botVADThreshold
+	} else if threshold < 0.005 {
+		threshold = 0.005
+	} else if threshold > 0.5 {
+		threshold = 0.5
+	}
+	if minSpeech <= 0 {
+		minSpeech = botVADMinSpeechMs * time.Millisecond
+	} else if minSpeech < 100*time.Millisecond {
+		minSpeech = 100 * time.Millisecond
+	} else if minSpeech > 2000*time.Millisecond {
+		minSpeech = 2000 * time.Millisecond
+	}
+	if silenceTimeout <= 0 {
+		silenceTimeout = botVADSilenceTimeout
+	} else if silenceTimeout < 250*time.Millisecond {
+		silenceTimeout = 250 * time.Millisecond
+	} else if silenceTimeout > 3000*time.Millisecond {
+		silenceTimeout = 3000 * time.Millisecond
+	}
+	minVoicedBytes := int(minSpeech.Milliseconds()) * botVoiceSampleRate * 2 / 1000
+	if minVoicedBytes < botVoiceFrameBytes {
+		minVoicedBytes = botVoiceFrameBytes
+	}
+	p.vadMu.Lock()
+	p.vadThreshold = threshold
+	p.vadMinVoicedBytes = minVoicedBytes
+	p.vadSilenceTimeout = silenceTimeout
+	p.vadMu.Unlock()
 }
 
 // FlushExpired finalizes any active VAD buffers whose trailing silence exceeded vadSilenceTimeout.
@@ -286,7 +352,11 @@ func (p *botAudioPipeline) finalizeBufferLocked(buf *vadPlayerBuffer, reason str
 		return nil
 	}
 	buf.active = false
-	if len(buf.pcm) < p.vadMinBytes {
+	voicedBytes := buf.voicedBytes
+	lastVoicedEnd := buf.lastVoicedEnd
+	buf.voicedBytes = 0
+	buf.lastVoicedEnd = 0
+	if voicedBytes < p.vadMinVoicedBytes || len(buf.pcm) < p.vadMinBytes {
 		buf.pcm = nil
 		return nil
 	}
@@ -294,6 +364,9 @@ func (p *botAudioPipeline) finalizeBufferLocked(buf *vadPlayerBuffer, reason str
 	startedAt := buf.startedAt
 	buf.pcm = nil
 
+	if lastVoicedEnd > 0 && lastVoicedEnd+botVADTrailingKeepBytes < len(pcmCopy) {
+		pcmCopy = pcmCopy[:lastVoicedEnd+botVADTrailingKeepBytes]
+	}
 	if len(pcmCopy) > p.vadMaxBytes {
 		pcmCopy = pcmCopy[:p.vadMaxBytes]
 	}

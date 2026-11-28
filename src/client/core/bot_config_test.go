@@ -22,15 +22,38 @@ func TestBotConfigDefaultsAndNormalize(t *testing.T) {
 	if !def.MuteOutputAudio || !def.LowPowerRender {
 		t.Fatalf("expected MuteOutputAudio & LowPowerRender true by default, got %+v", def)
 	}
+	if def.AsrEnabled || def.AsrNumThreads != 2 || def.AsrVadSilenceMs != 700 ||
+		def.AsrVadThreshold != 0.035 || def.AsrMinSpeechMs != 300 ||
+		def.AsrBinPath != defaultAsrBinPath || def.AsrModelDir != defaultAsrModelDir {
+		t.Fatalf("unexpected ASR defaults: %+v", def)
+	}
 
 	custom := BotConfig{
-		ListenAddr:   "",
-		AuthToken:    "",
-		VmcBlendMode: "INVALID",
+		ListenAddr:      "",
+		AuthToken:       "",
+		VmcBlendMode:    "INVALID",
+		AsrBinPath:      `assets\asr\sherpa-onnx-offline-websocket-server.exe`,
+		AsrModelDir:     "assets/asr/sense-voice",
+		AsrNumThreads:   99,
+		AsrVadSilenceMs: 50,
+		AsrVadThreshold: 0.9,
+		AsrMinSpeechMs:  20,
 	}
 	custom.Normalize()
 	if custom.ListenAddr != "127.0.0.1:25600" || len(custom.AuthToken) != 32 || custom.VmcBlendMode != VmcBlendModeUpperBody {
 		t.Fatalf("unexpected normalized BotConfig: %+v", custom)
+	}
+	if custom.AsrNumThreads != 16 ||
+		custom.AsrVadSilenceMs != 250 || custom.AsrVadThreshold != 0.5 || custom.AsrMinSpeechMs != 100 ||
+		custom.AsrBinPath != defaultAsrBinPath || custom.AsrModelDir != defaultAsrModelDir {
+		t.Fatalf("unexpected normalized ASR fields: %+v", custom)
+	}
+
+	custom.AsrVadThreshold = 0.001
+	custom.AsrMinSpeechMs = 5000
+	custom.Normalize()
+	if custom.AsrVadThreshold != 0.005 || custom.AsrMinSpeechMs != 2000 {
+		t.Fatalf("unexpected clamped ASR fields: %+v", custom)
 	}
 
 	custom.VmcBlendMode = " FULL "
@@ -56,6 +79,14 @@ func TestBotConfigPersistence(t *testing.T) {
 	created.VmcBlendMode = VmcBlendModeFull
 	created.MuteOutputAudio = false
 	created.LowPowerRender = false
+	created.AsrEnabled = true
+	created.AsrWsUrl = "ws://127.0.0.1:6006"
+	created.AsrBinPath = "custom/online.exe"
+	created.AsrModelDir = "custom/zipformer"
+	created.AsrNumThreads = 4
+	created.AsrVadSilenceMs = 850
+	created.AsrVadThreshold = 0.045
+	created.AsrMinSpeechMs = 360
 	if err := SaveBotConfig(cfgPath, created); err != nil {
 		t.Fatalf("SaveBotConfig failed: %v", err)
 	}

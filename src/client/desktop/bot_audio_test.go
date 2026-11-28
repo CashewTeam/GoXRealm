@@ -128,6 +128,62 @@ func TestBotAudioVADSilenceMaxDurationAndBoundedStore(t *testing.T) {
 	}
 }
 
+func TestBotAudioVADNoiseAndShortSpikeFiltering(t *testing.T) {
+	var emitted []botUtteranceMeta
+	p := newBotAudioPipeline(botAudioOptions{
+		VADThreshold:      0.035,
+		VADMinSpeech:      300 * time.Millisecond,
+		VADSilenceTimeout: 500 * time.Millisecond,
+		OnUtteranceFn: func(meta botUtteranceMeta) {
+			emitted = append(emitted, meta)
+		},
+	})
+
+	quietNoise := makeLoudPCM16(1, 655) // RMS ~ 0.02 < 0.035
+	loudVoice := makeLoudPCM16(1, 8000) // RMS ~ 0.24 >= 0.035
+	silence := make([]byte, botVoiceFrameBytes)
+
+	t0 := time.Now()
+	// 1. Low-volume noise should never activate VAD
+	for i := 0; i < 20; i++ {
+		p.ingestVADAt(7, quietNoise, computePCM16RMS(quietNoise), t0.Add(time.Duration(i*20)*time.Millisecond))
+	}
+	p.FlushExpired(t0.Add(2 * time.Second))
+	if len(emitted) != 0 {
+		t.Fatalf("expected quiet noise to be ignored, got %+v", emitted)
+	}
+
+	// 2. Short 40ms spike + 400ms trailing silence + expiry should be discarded (voiced=40ms < 300ms)
+	t1 := t0.Add(3 * time.Second)
+	for i := 0; i < 2; i++ {
+		p.ingestVADAt(7, loudVoice, computePCM16RMS(loudVoice), t1.Add(time.Duration(i*20)*time.Millisecond))
+	}
+	for i := 2; i < 22; i++ {
+		p.ingestVADAt(7, silence, 0, t1.Add(time.Duration(i*20)*time.Millisecond))
+	}
+	p.FlushExpired(t1.Add(1500 * time.Millisecond))
+	if len(emitted) != 0 {
+		t.Fatalf("expected short 40ms spike to be discarded, got %+v", emitted)
+	}
+
+	// 3. >= 300ms voiced speech (16 frames = 320ms) + long trailing frames (450ms < 500ms) -> emitted & trimmed
+	t2 := t0.Add(6 * time.Second)
+	for i := 0; i < 16; i++ {
+		p.ingestVADAt(7, loudVoice, computePCM16RMS(loudVoice), t2.Add(time.Duration(i*20)*time.Millisecond))
+	}
+	for i := 0; i < 22; i++ {
+		p.ingestVADAt(7, silence, 0, t2.Add(time.Duration((16+i)*20)*time.Millisecond))
+	}
+	p.FlushExpired(t2.Add(2 * time.Second))
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 valid utterance, got %+v", emitted)
+	}
+	// 320ms voiced + max 120ms kept trailing silence = 440ms
+	if emitted[0].DurationMs > 460 || emitted[0].DurationMs < 320 {
+		t.Fatalf("expected trimmed utterance duration in [320, 460]ms, got %dms", emitted[0].DurationMs)
+	}
+}
+
 func TestBotAudioTTSPlaybackInterruptAndHTTPEndpoints(t *testing.T) {
 	var (
 		mu       sync.Mutex

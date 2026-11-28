@@ -30,12 +30,13 @@ import (
 )
 
 const (
-	maxBotEventHistory = 500
-	maxBotChatHistory  = 200
-	maxBotVRMAFileSize = 30 * 1024 * 1024
-	maxBotVRMFileSize  = 100 * 1024 * 1024
-	maxBotWAVFileSize  = 20 * 1024 * 1024
-	maxTempVRMAEntries = 16
+	maxBotEventHistory      = 500
+	maxBotChatHistory       = 200
+	maxBotTranscriptHistory = 100
+	maxBotVRMAFileSize      = 30 * 1024 * 1024
+	maxBotVRMFileSize       = 100 * 1024 * 1024
+	maxBotWAVFileSize       = 20 * 1024 * 1024
+	maxTempVRMAEntries      = 16
 )
 
 type botEvent struct {
@@ -238,6 +239,7 @@ type botAPIGateway struct {
 	seqCounter    atomic.Uint64
 	events        []botEvent
 	chats         []botChatRecord
+	transcripts   []botVoiceTranscript
 	speakingUntil map[uint32]time.Time
 
 	wsMu      sync.Mutex
@@ -516,6 +518,38 @@ func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
 	g.PublishEvent("chat", "chat", rec)
 }
 
+func (g *botAPIGateway) RecordTranscript(tr botVoiceTranscript) {
+	g.stateMu.Lock()
+	g.transcripts = append(g.transcripts, tr)
+	if len(g.transcripts) > maxBotTranscriptHistory {
+		trim := len(g.transcripts) - maxBotTranscriptHistory
+		g.transcripts = append([]botVoiceTranscript(nil), g.transcripts[trim:]...)
+	}
+	g.stateMu.Unlock()
+
+	g.PublishEvent("voice_asr", "voice_transcript", tr)
+}
+
+func (g *botAPIGateway) PublishVoicePartial(p botVoicePartial) {
+	msg := map[string]any{
+		"topic":     "voice_asr",
+		"type":      "voice_partial",
+		"timestamp": time.Now().UnixMilli(),
+		"data":      p,
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	g.wsMu.Lock()
+	for c := range g.wsClients {
+		if c.wants("voice_asr") {
+			c.sendRaw(raw)
+		}
+	}
+	g.wsMu.Unlock()
+}
+
 func (g *botAPIGateway) MarkPlayerSpeaking(playerID uint32) {
 	if playerID == 0 {
 		return
@@ -677,6 +711,20 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 	} else {
 		recentChat = []botChatRecord{}
 	}
+	trLimit := chatLimit
+	if trLimit < 0 {
+		trLimit = 30
+	}
+	trStart := 0
+	if trLimit > 0 && len(g.transcripts) > trLimit {
+		trStart = len(g.transcripts) - trLimit
+	}
+	var recentTranscripts []botVoiceTranscript
+	if chatLimit != 0 {
+		recentTranscripts = append([]botVoiceTranscript(nil), g.transcripts[trStart:]...)
+	} else {
+		recentTranscripts = []botVoiceTranscript{}
+	}
 	g.stateMu.RUnlock()
 
 	occupiedSeats := make(map[int]bool)
@@ -752,6 +800,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			"mcpUrl":         status.MCPURL,
 			"rpcConnected":   status.RPCConnected,
 			"gatewayId":      g.gatewayID,
+			"asr":            status.ASR,
 		},
 		"connected": connected,
 		"self": map[string]any{
@@ -779,9 +828,10 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			"maxPlayers": maxPlayers,
 			"freeSeats":  freeSeats,
 		},
-		"players":    playersOut,
-		"recentChat": recentChat,
-		"lastSeq":    g.seqCounter.Load(),
+		"players":           playersOut,
+		"recentChat":        recentChat,
+		"recentTranscripts": recentTranscripts,
+		"lastSeq":           g.seqCounter.Load(),
 	}
 
 	if includeAssets {

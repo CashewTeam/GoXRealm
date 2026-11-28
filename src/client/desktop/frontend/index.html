@@ -642,6 +642,49 @@
             <span>省电渲染模式（关闭阴影贴图、固定 1x 像素比；挂机建议勿最小化至任务栏）</span>
           </label>
 
+          <div class="field-row">
+            <label class="mac-checkbox-row flex-1">
+              <input id="bot-asr-enabled" type="checkbox" />
+              <span>启用本地流式语音识别 (sherpa-onnx Zipformer 100MB)</span>
+            </label>
+            <div id="bot-asr-status" class="emb-cache-sub">未启用</div>
+          </div>
+
+          <div class="field-row">
+            <label class="field flex-1">
+              <span class="field-label">sherpa-onnx 流式服务端路径</span>
+              <input id="bot-asr-bin-path" type="text" class="mac-input" placeholder="assets/asr/sherpa-onnx-online-websocket-server.exe" />
+            </label>
+            <label class="field flex-1">
+              <span class="field-label">Zipformer 流式模型目录</span>
+              <input id="bot-asr-model-dir" type="text" class="mac-input" placeholder="assets/asr/streaming-zipformer-zh-en" />
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label class="field flex-1">
+              <span class="field-label">VAD 音量阈值 (RMS)</span>
+              <input id="bot-asr-vad-threshold" type="number" class="mac-input" min="0.005" max="0.5" step="0.005" value="0.035" />
+            </label>
+            <label class="field flex-1">
+              <span class="field-label">最短有效语音 (ms)</span>
+              <input id="bot-asr-min-speech-ms" type="number" class="mac-input" min="100" max="2000" step="50" value="300" />
+            </label>
+            <label class="field flex-1">
+              <span class="field-label">VAD 断句静音 (ms)</span>
+              <input id="bot-asr-vad-ms" type="number" class="mac-input" min="250" max="3000" step="50" value="700" />
+            </label>
+            <label class="field flex-1">
+              <span class="field-label">识别线程</span>
+              <input id="bot-asr-threads" type="number" class="mac-input" min="1" max="16" value="2" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">外部 ASR WebSocket（可选，留空则由 Bot 自动拉起本地进程）</span>
+            <input id="bot-asr-ws-url" type="text" class="mac-input" placeholder="留空自动托管；或 ws://127.0.0.1:6006" />
+          </label>
+
           <div id="bot-modal-error" class="error-msg hidden"></div>
         </div>
 

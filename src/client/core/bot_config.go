@@ -13,18 +13,33 @@ import (
 const (
 	VmcBlendModeUpperBody = "upper_body"
 	VmcBlendModeFull      = "full"
+
+	defaultAsrBinPath      = "assets/asr/sherpa-onnx-online-websocket-server.exe"
+	defaultAsrModelDir     = "assets/asr/streaming-zipformer-zh-en"
+	legacyOfflineAsrBin    = "assets/asr/sherpa-onnx-offline-websocket-server.exe"
+	legacyOfflineModelDir  = "assets/asr/sense-voice"
+	defaultAsrVadThreshold = 0.035
+	defaultAsrMinSpeechMs  = 300
 )
 
 // BotConfig stores automation settings for the desktop Bot / AI Agent hosting mode.
 // Persisted in an independent bot_config.json file so normal desktop profiles never collide.
 type BotConfig struct {
-	ListenAddr      string `json:"listenAddr"`
-	AuthToken       string `json:"authToken"`
-	VmcUdpEnabled   bool   `json:"vmcUdpEnabled"`
-	VmcUdpAddr      string `json:"vmcUdpAddr"`
-	VmcBlendMode    string `json:"vmcBlendMode"`
-	MuteOutputAudio bool   `json:"muteOutputAudio"`
-	LowPowerRender  bool   `json:"lowPowerRender"`
+	ListenAddr      string  `json:"listenAddr"`
+	AuthToken       string  `json:"authToken"`
+	VmcUdpEnabled   bool    `json:"vmcUdpEnabled"`
+	VmcUdpAddr      string  `json:"vmcUdpAddr"`
+	VmcBlendMode    string  `json:"vmcBlendMode"`
+	MuteOutputAudio bool    `json:"muteOutputAudio"`
+	LowPowerRender  bool    `json:"lowPowerRender"`
+	AsrEnabled      bool    `json:"asrEnabled"`
+	AsrWsUrl        string  `json:"asrWsUrl"`
+	AsrBinPath      string  `json:"asrBinPath"`
+	AsrModelDir     string  `json:"asrModelDir"`
+	AsrNumThreads   int     `json:"asrNumThreads"`
+	AsrVadSilenceMs int     `json:"asrVadSilenceMs"`
+	AsrVadThreshold float64 `json:"asrVadThreshold"`
+	AsrMinSpeechMs  int     `json:"asrMinSpeechMs"`
 }
 
 // GenerateBotAuthToken creates a 32-character lowercase hex Bearer token.
@@ -52,6 +67,14 @@ func DefaultBotConfig() BotConfig {
 		VmcBlendMode:    VmcBlendModeUpperBody,
 		MuteOutputAudio: true,
 		LowPowerRender:  true,
+		AsrEnabled:      false,
+		AsrWsUrl:        "",
+		AsrBinPath:      defaultAsrBinPath,
+		AsrModelDir:     defaultAsrModelDir,
+		AsrNumThreads:   2,
+		AsrVadSilenceMs: 700,
+		AsrVadThreshold: defaultAsrVadThreshold,
+		AsrMinSpeechMs:  defaultAsrMinSpeechMs,
 	}
 }
 
@@ -69,6 +92,41 @@ func (c *BotConfig) Normalize() {
 		c.VmcUdpAddr = "127.0.0.1:39539"
 	}
 	c.VmcBlendMode = NormalizeVmcBlendMode(c.VmcBlendMode)
+	c.AsrWsUrl = strings.TrimSpace(c.AsrWsUrl)
+	c.AsrBinPath = strings.TrimSpace(c.AsrBinPath)
+	if c.AsrBinPath == "" || strings.EqualFold(filepath.ToSlash(c.AsrBinPath), legacyOfflineAsrBin) {
+		c.AsrBinPath = defaultAsrBinPath
+	}
+	c.AsrModelDir = strings.TrimSpace(c.AsrModelDir)
+	if c.AsrModelDir == "" || strings.EqualFold(filepath.ToSlash(c.AsrModelDir), legacyOfflineModelDir) {
+		c.AsrModelDir = defaultAsrModelDir
+	}
+	if c.AsrNumThreads <= 0 {
+		c.AsrNumThreads = 2
+	} else if c.AsrNumThreads > 16 {
+		c.AsrNumThreads = 16
+	}
+	if c.AsrVadSilenceMs <= 0 {
+		c.AsrVadSilenceMs = 700
+	} else if c.AsrVadSilenceMs < 250 {
+		c.AsrVadSilenceMs = 250
+	} else if c.AsrVadSilenceMs > 3000 {
+		c.AsrVadSilenceMs = 3000
+	}
+	if c.AsrVadThreshold <= 0 {
+		c.AsrVadThreshold = defaultAsrVadThreshold
+	} else if c.AsrVadThreshold < 0.005 {
+		c.AsrVadThreshold = 0.005
+	} else if c.AsrVadThreshold > 0.5 {
+		c.AsrVadThreshold = 0.5
+	}
+	if c.AsrMinSpeechMs <= 0 {
+		c.AsrMinSpeechMs = defaultAsrMinSpeechMs
+	} else if c.AsrMinSpeechMs < 100 {
+		c.AsrMinSpeechMs = 100
+	} else if c.AsrMinSpeechMs > 2000 {
+		c.AsrMinSpeechMs = 2000
+	}
 }
 
 func LoadOrCreateBotConfig(path string) (BotConfig, error) {

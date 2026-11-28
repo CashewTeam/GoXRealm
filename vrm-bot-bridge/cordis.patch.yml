@@ -9,8 +9,10 @@
         sessionId: ''
         roomSessions: {}
         debounceMs: 350
+        voiceDebounceMs: 1200
         autoReplyViaRest: false
         stateFile: ''
+        enableVoiceAsr: true
         heartbeatMs: 25000
         promptSection: true
         logRoomState: true

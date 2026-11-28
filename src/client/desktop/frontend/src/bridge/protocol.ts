@@ -108,6 +108,24 @@ export interface BotConfig {
   vmcBlendMode: VmcBlendMode;
   muteOutputAudio: boolean;
   lowPowerRender: boolean;
+  asrEnabled?: boolean;
+  asrWsUrl?: string;
+  asrBinPath?: string;
+  asrModelDir?: string;
+  asrNumThreads?: number;
+  asrVadSilenceMs?: number;
+  asrVadThreshold?: number;
+  asrMinSpeechMs?: number;
+}
+
+export interface BotASRStatus {
+  enabled: boolean;
+  running: boolean;
+  managed: boolean;
+  endpoint?: string;
+  modelFile?: string;
+  lastError?: string;
+  totalCount: number;
 }
 
 export interface BotAutoConnectConfig {
@@ -125,6 +143,7 @@ export interface BotRuntimeStatus {
   mcpUrl: string;
   rpcConnected: boolean;
   autoConnect?: BotAutoConnectConfig;
+  asr?: BotASRStatus;
 }
 
 export interface PlayerState {

@@ -46,14 +46,15 @@ type rpcResponse struct {
 }
 
 type botRuntimeStatus struct {
-	Edition             string                `json:"edition,omitempty"`
-	Active              bool                  `json:"active"`
-	ManualTakeover      bool                  `json:"manualTakeover"`
-	Config              clientcore.BotConfig  `json:"config"`
-	EffectiveListenAddr string                `json:"effectiveListenAddr"`
-	MCPURL              string                `json:"mcpUrl"`
-	RPCConnected        bool                  `json:"rpcConnected"`
-	AutoConnect         *botAutoConnect       `json:"autoConnect,omitempty"`
+	Edition             string               `json:"edition,omitempty"`
+	Active              bool                 `json:"active"`
+	ManualTakeover      bool                 `json:"manualTakeover"`
+	Config              clientcore.BotConfig `json:"config"`
+	EffectiveListenAddr string               `json:"effectiveListenAddr"`
+	MCPURL              string               `json:"mcpUrl"`
+	RPCConnected        bool                 `json:"rpcConnected"`
+	AutoConnect         *botAutoConnect      `json:"autoConnect,omitempty"`
+	ASR                 botASRStatus         `json:"asr"`
 }
 
 // localBridge runs on 127.0.0.1:<ephemeralPort> so the Three.js WebView talks
@@ -79,6 +80,7 @@ type localBridge struct {
 	autoConnect        *botAutoConnect
 	botGateway         *botAPIGateway
 	botAudio           *botAudioPipeline
+	botASR             *botASRManager
 	botVMC             *botVMCReceiver
 
 	rpcMu      sync.Mutex
@@ -204,7 +206,11 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		wsConns:            make(map[*bridgeWS]struct{}),
 	}
 	b.botGateway = newBotAPIGateway(b)
+	b.botASR = newBotASRManager(b.botGateway.RecordTranscript, b.botGateway.PublishVoicePartial)
 	b.botAudio = newBotAudioPipeline(botAudioOptions{
+		VADThreshold:      botCfg.AsrVadThreshold,
+		VADMinSpeech:      time.Duration(botCfg.AsrMinSpeechMs) * time.Millisecond,
+		VADSilenceTimeout: time.Duration(botCfg.AsrVadSilenceMs) * time.Millisecond,
 		OnLocalRMSFn: func(rms float64, speaking bool) {
 			b.emitEvent("bot_voice_rms", map[string]any{
 				"rms":      rms,
@@ -213,6 +219,21 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		},
 		OnVoicePCMFn: func(playerID uint32, seq uint32, pcm []byte, rms float64) {
 			b.botGateway.PublishVoicePCM(playerID, seq, pcm, rms)
+			if b.botASR != nil && b.botASR.IsRunning() {
+				roomID := b.client.Room().RoomID
+				name := fmt.Sprintf("Player #%d", playerID)
+				seatIndex := 0
+				for _, p := range b.client.Players() {
+					if p.PlayerID == playerID {
+						if p.Name != "" {
+							name = p.Name
+						}
+						seatIndex = p.SeatIndex
+						break
+					}
+				}
+				b.botASR.IngestVoiceFrame(playerID, name, roomID, seatIndex, pcm, rms)
+			}
 		},
 		OnUtteranceFn: func(meta botUtteranceMeta) {
 			b.botGateway.PublishEvent("voice_utterance", "voice_utterance", meta)
@@ -418,8 +439,15 @@ func (b *localBridge) Start() (string, error) {
 			return "", err
 		}
 		b.botAudio.Start()
-		if cfg := b.botConfigCopy(); cfg.VmcUdpEnabled {
+		cfg := b.botConfigCopy()
+		if cfg.AsrEnabled && b.botASR != nil {
+			_ = b.botASR.Start(cfg)
+		}
+		if cfg.VmcUdpEnabled {
 			if _, err := b.botVMC.Start(cfg.VmcUdpAddr); err != nil {
+				if b.botASR != nil {
+					b.botASR.Stop()
+				}
 				_ = b.botGateway.Stop()
 				b.botAudio.Stop()
 				_ = srv.Close()
@@ -434,6 +462,9 @@ func (b *localBridge) Start() (string, error) {
 func (b *localBridge) Stop() {
 	if b.botVMC != nil {
 		_ = b.botVMC.Stop()
+	}
+	if b.botASR != nil {
+		b.botASR.Stop()
 	}
 	if b.botAudio != nil {
 		b.botAudio.Stop()
@@ -1388,6 +1419,11 @@ func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
 		boundAddr = b.botGateway.Addr()
 	}
 
+	var asrStatus botASRStatus
+	if b.botASR != nil {
+		asrStatus = b.botASR.Status()
+	}
+
 	b.botMu.RLock()
 	defer b.botMu.RUnlock()
 	effAddr := b.botConfig.ListenAddr
@@ -1411,6 +1447,7 @@ func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
 		MCPURL:              fmt.Sprintf("http://%s/mcp", effAddr),
 		RPCConnected:        rpcReady,
 		AutoConnect:         autoCopy,
+		ASR:                 asrStatus,
 	}
 }
 
@@ -1440,14 +1477,22 @@ func (b *localBridge) handleBotStatus(w http.ResponseWriter, r *http.Request) {
 
 func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ListenAddr      *string `json:"listenAddr"`
-		AuthToken       *string `json:"authToken"`
-		VmcUdpEnabled   *bool   `json:"vmcUdpEnabled"`
-		VmcUdpAddr      *string `json:"vmcUdpAddr"`
-		VmcBlendMode    *string `json:"vmcBlendMode"`
-		MuteOutputAudio *bool   `json:"muteOutputAudio"`
-		LowPowerRender  *bool   `json:"lowPowerRender"`
-		RegenerateToken bool    `json:"regenerateToken"`
+		ListenAddr      *string  `json:"listenAddr"`
+		AuthToken       *string  `json:"authToken"`
+		VmcUdpEnabled   *bool    `json:"vmcUdpEnabled"`
+		VmcUdpAddr      *string  `json:"vmcUdpAddr"`
+		VmcBlendMode    *string  `json:"vmcBlendMode"`
+		MuteOutputAudio *bool    `json:"muteOutputAudio"`
+		LowPowerRender  *bool    `json:"lowPowerRender"`
+		AsrEnabled      *bool    `json:"asrEnabled"`
+		AsrWsUrl        *string  `json:"asrWsUrl"`
+		AsrBinPath      *string  `json:"asrBinPath"`
+		AsrModelDir     *string  `json:"asrModelDir"`
+		AsrNumThreads   *int     `json:"asrNumThreads"`
+		AsrVadSilenceMs *int     `json:"asrVadSilenceMs"`
+		AsrVadThreshold *float64 `json:"asrVadThreshold"`
+		AsrMinSpeechMs  *int     `json:"asrMinSpeechMs"`
+		RegenerateToken bool     `json:"regenerateToken"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
@@ -1493,6 +1538,30 @@ func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request
 	if req.LowPowerRender != nil {
 		cfg.LowPowerRender = *req.LowPowerRender
 	}
+	if req.AsrEnabled != nil {
+		cfg.AsrEnabled = *req.AsrEnabled
+	}
+	if req.AsrWsUrl != nil {
+		cfg.AsrWsUrl = *req.AsrWsUrl
+	}
+	if req.AsrBinPath != nil {
+		cfg.AsrBinPath = *req.AsrBinPath
+	}
+	if req.AsrModelDir != nil {
+		cfg.AsrModelDir = *req.AsrModelDir
+	}
+	if req.AsrNumThreads != nil {
+		cfg.AsrNumThreads = *req.AsrNumThreads
+	}
+	if req.AsrVadSilenceMs != nil {
+		cfg.AsrVadSilenceMs = *req.AsrVadSilenceMs
+	}
+	if req.AsrVadThreshold != nil {
+		cfg.AsrVadThreshold = *req.AsrVadThreshold
+	}
+	if req.AsrMinSpeechMs != nil {
+		cfg.AsrMinSpeechMs = *req.AsrMinSpeechMs
+	}
 	cfg.Normalize()
 	if err := clientcore.SaveBotConfig(b.botConfigPath, cfg); err != nil {
 		b.botMu.Unlock()
@@ -1537,6 +1606,29 @@ func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if b.botAudio != nil {
+		b.botAudio.SetVADParams(
+			cfg.AsrVadThreshold,
+			time.Duration(cfg.AsrMinSpeechMs)*time.Millisecond,
+			time.Duration(cfg.AsrVadSilenceMs)*time.Millisecond,
+		)
+	}
+	if active && b.botASR != nil {
+		needRestart := !cfg.AsrEnabled ||
+			cfg.AsrEnabled != prevCfg.AsrEnabled ||
+			cfg.AsrWsUrl != prevCfg.AsrWsUrl ||
+			cfg.AsrBinPath != prevCfg.AsrBinPath ||
+			cfg.AsrModelDir != prevCfg.AsrModelDir ||
+			cfg.AsrNumThreads != prevCfg.AsrNumThreads ||
+			cfg.AsrVadSilenceMs != prevCfg.AsrVadSilenceMs ||
+			!b.botASR.IsRunning()
+		if needRestart {
+			_ = b.botASR.Reconfigure(cfg)
+		} else {
+			b.botASR.UpdateVADSettings(cfg)
+		}
+	}
+
 	snap := b.botStatusSnapshot()
 	b.emitEvent("bot_state_changed", snap)
 	writeBridgeJSON(w, http.StatusOK, snap)
@@ -1570,8 +1662,15 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 		if b.botAudio != nil {
 			b.botAudio.Start()
 		}
-		if cfg := b.botConfigCopy(); cfg.VmcUdpEnabled && b.botVMC != nil && !b.botVMC.IsRunning() {
+		cfg := b.botConfigCopy()
+		if cfg.AsrEnabled && b.botASR != nil {
+			_ = b.botASR.Reconfigure(cfg)
+		}
+		if cfg.VmcUdpEnabled && b.botVMC != nil && !b.botVMC.IsRunning() {
 			if _, err := b.botVMC.Start(cfg.VmcUdpAddr); err != nil {
+				if b.botASR != nil {
+					b.botASR.Stop()
+				}
 				_ = b.botGateway.Stop()
 				if b.botAudio != nil {
 					b.botAudio.Stop()
@@ -1586,6 +1685,9 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if b.botVMC != nil {
 			_ = b.botVMC.Stop()
+		}
+		if b.botASR != nil {
+			b.botASR.Stop()
 		}
 		if b.botAudio != nil {
 			b.botAudio.Stop()

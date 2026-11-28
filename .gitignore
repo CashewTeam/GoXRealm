@@ -26,6 +26,10 @@ node_modules/
 vrm-bot-bridge/bridge.log
 vrm-bot-bridge/.check.cjs
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # OS & Editor
 .DS_Store
 Thumbs.db

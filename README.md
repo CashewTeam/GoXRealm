@@ -138,7 +138,7 @@ AI Bot 已拆分为独立编译入口 **`bin/client/vrm-bot.exe`**（`src/client
   - **HTTP REST**：`/api/v1/bot/{state,events,session,seat,avatar,motion/move,motion/action,expression,vrma,chat,voice/*,vision}`（`events` 支持 `sinceSeq`、`topics`、`excludeSelf=true` 增量过滤）
   - **流式 WebSocket**：`GET /api/v1/bot/ws?topics=chat,players,state,voice_pcm,voice_utterance,lifecycle`（支持 `sinceSeq` 断线无间隙补发、`excludeSelf=true` 屏蔽 Bot 自身广播，并附带 `hello` / `lagged` 生命周期帧）
   - **内置 MCP Server（`POST /mcp`）**：同端口挂载无状态 Streamable HTTP JSON-RPC 2.0 端点，零外部依赖提供 12 个高内聚工具（`vrm_bot_get_state`、`vrm_bot_get_vision`、`vrm_bot_poll_events`、`vrm_bot_session`、`vrm_bot_seat`、`vrm_bot_set_avatar`、`vrm_bot_move`、`vrm_bot_action`、`vrm_bot_expression`、`vrm_bot_vrma`、`vrm_bot_send_chat`、`vrm_bot_voice`），主页 Bot 设置弹窗支持「一键复制 MCP 配置 JSON」。
-  - **无声卡语音**：Go 层直收远端 PCM 与 25s 强切有界 VAD 分句（最多 20 条 / 10 MB），并按 20ms 切片发声联动本地 `aa` 口型。
+  - **无声卡语音与本地流式 ASR（`bot_audio.go` + `bot_asr.go`）**：Go 层直收远端 PCM 与 25s 强切有界 VAD 分句（最多 20 条 / 10 MB），支持 RMS 音量阈值与最短有效语音门控防误触，并按 20ms 切片发声联动本地 `aa` 口型；内置零 CGO 托管本机 `sherpa-onnx-online-websocket-server.exe` + 双语 Zipformer 100MB 流式小模型（默认路径 `assets/asr/sherpa-onnx-online-websocket-server.exe` 与 `assets/asr/streaming-zipformer-zh-en/`），支持多人并发实时流式转写、`recentTranscripts` 后台上下文记录，以及 `voice_asr`（`voice_partial` / `voice_transcript`）事件推送。DSH 插件 `vrm-bot-bridge` 开启 `enableVoiceAsr: true` 后会在后台持续缓存并按静默窗口合并投递（Agent 忙碌时不排队积压），唤醒后优先结合上下文回复最新发言。
   - **离屏纯净视觉**：`GET /api/v1/bot/vision?mode=first_person|look_at|overview`（及 MCP `vrm_bot_get_vision` 多模态图像块）导出无 HUD 纯 3D JPEG 与视锥体内玩家归一化坐标包围盒。
 - **零依赖 Python 示例**（无需 `pip install` 第三方包）：
   ```powershell
