@@ -1,6 +1,8 @@
 import "./style.css";
 import { BridgeClient } from "./bridge/BridgeClient";
 import {
+  BotConfig,
+  BotRuntimeStatus,
   ClientProfile,
   ClientProfileStore,
   DiscoveryServer,
@@ -27,6 +29,8 @@ const homeEmbText = document.getElementById("home-emb-text")!;
 const btnHomeEmbToggle = document.getElementById("btn-home-emb-toggle") as HTMLButtonElement;
 const btnHomeEmbJoin = document.getElementById("btn-home-emb-join") as HTMLButtonElement;
 const btnOpenEmbModal = document.getElementById("btn-open-emb-modal") as HTMLButtonElement;
+const btnHomeBotToggle = document.getElementById("btn-home-bot-toggle") as HTMLButtonElement;
+const btnOpenBotModal = document.getElementById("btn-open-bot-modal") as HTMLButtonElement;
 
 const homeBanner = document.getElementById("home-banner")!;
 const homeBannerText = document.getElementById("home-banner-text")!;
@@ -162,6 +166,32 @@ const roomCreateLayout = document.getElementById("room-create-layout") as HTMLSe
 const btnRoomCreateCancel = document.getElementById("btn-room-create-cancel") as HTMLButtonElement;
 const btnRoomCreateCancel2 = document.getElementById("btn-room-create-cancel-2") as HTMLButtonElement;
 
+// Bot Automation Modal & In-World Bar
+const botModal = document.getElementById("bot-modal")!;
+const btnBotModalClose = document.getElementById("btn-bot-modal-close") as HTMLButtonElement;
+const btnBotModalCancel = document.getElementById("btn-bot-modal-cancel") as HTMLButtonElement;
+const botStatusBanner = document.getElementById("bot-status-banner")!;
+const botStatusTitle = document.getElementById("bot-status-title")!;
+const botStatusSub = document.getElementById("bot-status-sub")!;
+const btnBotCopyMcp = document.getElementById("btn-bot-copy-mcp") as HTMLButtonElement;
+const botListenAddr = document.getElementById("bot-listen-addr") as HTMLInputElement;
+const botVmcMode = document.getElementById("bot-vmc-mode") as HTMLSelectElement;
+const botAuthToken = document.getElementById("bot-auth-token") as HTMLInputElement;
+const btnBotCopyToken = document.getElementById("btn-bot-copy-token") as HTMLButtonElement;
+const btnBotRegenToken = document.getElementById("btn-bot-regen-token") as HTMLButtonElement;
+const botVmcUdp = document.getElementById("bot-vmc-udp") as HTMLInputElement;
+const botVmcAddr = document.getElementById("bot-vmc-addr") as HTMLInputElement;
+const botMuteOutput = document.getElementById("bot-mute-output") as HTMLInputElement;
+const botLowPower = document.getElementById("bot-low-power") as HTMLInputElement;
+const botModalError = document.getElementById("bot-modal-error")!;
+const btnBotSave = document.getElementById("btn-bot-save") as HTMLButtonElement;
+const btnBotModalToggle = document.getElementById("btn-bot-modal-toggle") as HTMLButtonElement;
+const botHudBar = document.getElementById("bot-hud-bar")!;
+const botHudDot = document.getElementById("bot-hud-dot")!;
+const botHudText = document.getElementById("bot-hud-text")!;
+const btnBotTakeover = document.getElementById("btn-bot-takeover") as HTMLButtonElement;
+const btnBotDisconnect = document.getElementById("btn-bot-disconnect") as HTMLButtonElement;
+
 const btnImportVrm = document.getElementById("btn-import-vrm") as HTMLButtonElement;
 const btnHudModels = document.getElementById("btn-hud-models") as HTMLButtonElement;
 const btnImportVrma = document.getElementById("btn-import-vrma") as HTMLButtonElement;
@@ -221,6 +251,8 @@ let lanServers: DiscoveryServer[] = [];
 let editingServerId: string | null = null;
 let editingModelId: string | null = null;
 let lastEmbeddedStatus: EmbeddedServerStatus | null = null;
+let botStatus: BotRuntimeStatus | null = null;
+let autoConnectAttempted = false;
 let pendingPasswordTarget: { addr: string; label: string } | null = null;
 let pendingConfirmAction: (() => Promise<void>) | null = null;
 let isConnecting = false;
@@ -357,6 +389,7 @@ function hideAllModals(): void {
   passwordModal.classList.add("hidden");
   confirmModal.classList.add("hidden");
   roomCreateModal.classList.add("hidden");
+  botModal.classList.add("hidden");
   deleteConfirmBox.classList.add("hidden");
 }
 
@@ -1170,12 +1203,87 @@ function clientTypeLabel(t: number): string {
   }
 }
 
+function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void {
+  botStatus = st;
+  if (!st) {
+    btnHomeBotToggle.textContent = "Bot 模式：关";
+    btnHomeBotToggle.classList.remove("active");
+    botHudBar.classList.add("hidden");
+    btnBotDisconnect.classList.add("hidden");
+    return;
+  }
+
+  const active = st.active;
+  const takeover = st.manualTakeover;
+
+  btnHomeBotToggle.textContent = active ? "Bot 模式：开" : "Bot 模式：关";
+  btnHomeBotToggle.classList.toggle("active", active);
+
+  botStatusBanner.classList.toggle("online", active);
+  botStatusTitle.textContent = active
+    ? `当前窗口：AI Bot 托管模式 (${st.effectiveListenAddr})`
+    : "当前窗口：普通玩家模式 (Desktop)";
+  botStatusSub.textContent = active
+    ? `握手类型 Headless (0) · MCP 端点 ${st.mcpUrl}`
+    : "窗口级运行开关 · 开启后独立读取 bot_config.json 并以 Headless 类型进房";
+  btnBotModalToggle.textContent = active ? "关闭当前窗口 Bot 模式" : "开启当前窗口 Bot 模式";
+  btnBotModalToggle.classList.toggle("active", active);
+
+  if (syncInputs) {
+    botListenAddr.value = st.config.listenAddr;
+    botAuthToken.value = st.config.authToken;
+    botVmcUdp.checked = st.config.vmcUdpEnabled;
+    botVmcAddr.value = st.config.vmcUdpAddr;
+    botVmcMode.value = st.config.vmcBlendMode === "full" ? "full" : "upper_body";
+    botMuteOutput.checked = st.config.muteOutputAudio;
+    botLowPower.checked = st.config.lowPowerRender;
+  }
+
+  if (active) {
+    botHudBar.classList.remove("hidden");
+    botHudBar.classList.toggle("takeover", takeover);
+    botHudDot.className = takeover ? "status-dot pending" : "status-dot online";
+    botHudText.textContent = takeover
+      ? `人工接管中 · ${st.effectiveListenAddr}`
+      : `AI 托管中 · ${st.effectiveListenAddr}`;
+    btnBotTakeover.textContent = takeover ? "恢复 AI 托管" : "人工接管";
+  } else {
+    botHudBar.classList.add("hidden");
+  }
+  btnBotDisconnect.classList.toggle("hidden", !active);
+
+  world.setBotModeOptions({
+    backgroundTick: active,
+    lowPowerRender: active && st.config.lowPowerRender,
+  });
+  world.setUserInputSuppressed(active && !takeover);
+}
+
+function readBotConfigFromInputs(): Partial<BotConfig> {
+  return {
+    listenAddr: botListenAddr.value.trim() || "127.0.0.1:25600",
+    vmcUdpEnabled: botVmcUdp.checked,
+    vmcUdpAddr: botVmcAddr.value.trim() || "127.0.0.1:39539",
+    vmcBlendMode: botVmcMode.value === "full" ? "full" : "upper_body",
+    muteOutputAudio: botMuteOutput.checked,
+    lowPowerRender: botLowPower.checked,
+  };
+}
+
+async function loadBotStatus(syncInputs = false): Promise<BotRuntimeStatus | null> {
+  const st = await bridge.getBotStatus();
+  renderBotStatus(st, syncInputs);
+  return st;
+}
+
 function setHudMenuOpen(open: boolean): void {
   hudMenuOpen = open;
   hudTopCenter.classList.toggle("hud-open", open);
   hudTopRight.classList.toggle("hud-open", open);
   hudBottomRight.classList.toggle("hud-open", open);
   chatForm.classList.toggle("hud-open", open);
+  botHudBar.classList.toggle("menu-offset", open);
+  btnBotDisconnect.classList.toggle("menu-hidden", open);
 
   if (!open) {
     exprDebugPanel.classList.remove("hud-open");
@@ -1313,7 +1421,8 @@ async function connectToServer(
   addr: string,
   password: string,
   displayLabel?: string,
-  errEl?: HTMLElement
+  errEl?: HTMLElement,
+  roomId?: number
 ): Promise<boolean> {
   if (isConnecting) return false;
   const active = mySavedProfile;
@@ -1329,7 +1438,7 @@ async function connectToServer(
   showHomeBanner(`正在连接到 ${displayLabel || addr}...`);
   try {
     await voice.resumeAudioContext();
-    const welcome = await bridge.connect(addr, name, password, uuid);
+    const welcome = await bridge.connect(addr, name, password, uuid, roomId);
     myPlayerId = welcome.playerId;
     chatLog.innerHTML = "";
     resetAvatarHud();
@@ -1380,7 +1489,9 @@ async function connectToServer(
     setHudMenuOpen(false);
     tabListOpen = false;
     playerListOverlay.classList.remove("hud-open");
-    void world.enterOperationMode();
+    if (!botStatus?.active || botStatus.manualTakeover) {
+      void world.enterOperationMode();
+    }
     void refreshRoomsList(welcome.room.roomId);
     void refreshMicDevices(true);
     void autoRestoreSavedAvatar();
@@ -1408,9 +1519,15 @@ async function loadHomeData(): Promise<void> {
   if (store) {
     renderProfileStore(store);
   }
-  await refreshEmbeddedServerStatus(true);
+  await Promise.all([refreshEmbeddedServerStatus(true), loadBotStatus(true)]);
   void pingAllSavedServers();
   void scanLanWorlds();
+
+  if (!autoConnectAttempted && botStatus?.autoConnect?.serverAddr && homeOverlay.classList.contains("hidden") === false) {
+    autoConnectAttempted = true;
+    const ac = botStatus.autoConnect;
+    void connectToServer(ac.serverAddr, ac.password ?? "", ac.serverAddr, undefined, ac.roomId);
+  }
 }
 
 window.setInterval(() => {
@@ -1786,7 +1903,46 @@ const bridge = new BridgeClient({
   onDisconnected(reason) {
     showHome(`已与服务器断开连接: ${reason}`);
   },
+  onBotStateChanged(st) {
+    renderBotStatus(st, !botModal.classList.contains("hidden"));
+  },
 });
+
+bridge.setRpcHandler(async (method, params) => {
+  switch (method) {
+    case "ping":
+      return {
+        pong: true,
+        inWorld: homeOverlay.classList.contains("hidden"),
+        botActive: Boolean(botStatus?.active),
+      };
+    case "session.connect": {
+      const serverAddr = typeof params.serverAddr === "string" ? params.serverAddr.trim() : "";
+      if (!serverAddr) {
+        throw new Error("serverAddr is required");
+      }
+      const password = typeof params.password === "string" ? params.password : "";
+      const roomId = typeof params.roomId === "number" ? params.roomId : undefined;
+      const ok = await connectToServer(serverAddr, password, serverAddr, undefined, roomId);
+      if (!ok) {
+        throw new Error("connect failed or rejected");
+      }
+      return {
+        connected: true,
+        playerId: myPlayerId,
+        roomId: currentRoomInfo.roomId,
+        seatIndex: mySeatIndex,
+      };
+    }
+    case "session.disconnect":
+      bridge.disconnect();
+      showHome();
+      return { disconnected: true };
+    default:
+      throw new Error(`unknown RPC method: ${method}`);
+  }
+});
+bridge.startControlChannel();
 
 const voice = new VoiceManager({
   onSendVoiceFrame(codecFlag, payload) {
@@ -1859,7 +2015,8 @@ const world = new World(canvasRoot, {
           modelLibraryModal.classList.contains("hidden") &&
           roomCreateModal.classList.contains("hidden") &&
           profileModal.classList.contains("hidden") &&
-          confirmModal.classList.contains("hidden");
+          confirmModal.classList.contains("hidden") &&
+          botModal.classList.contains("hidden");
         if (noModal) {
           setHudMenuOpen(true);
         }
@@ -1902,6 +2059,10 @@ window.addEventListener("keydown", (e) => {
     }
     if (!roomCreateModal.classList.contains("hidden")) {
       roomCreateModal.classList.add("hidden");
+      return;
+    }
+    if (!botModal.classList.contains("hidden")) {
+      botModal.classList.add("hidden");
       return;
     }
     if (homeOverlay.classList.contains("hidden")) {
@@ -2327,6 +2488,11 @@ btnDisconnect.addEventListener("click", () => {
   showHome();
 });
 
+btnBotDisconnect.addEventListener("click", () => {
+  bridge.disconnect();
+  showHome();
+});
+
 btnImportVrm.addEventListener("click", () => fileVrm.click());
 fileVrm.addEventListener("change", async () => {
   const file = fileVrm.files?.[0];
@@ -2538,4 +2704,109 @@ chatForm.addEventListener("submit", async (e) => {
   chatInput.value = "";
   await bridge.sendChat(text);
   chatInput.blur();
+});
+
+// Bot Automation Modal & Window Toggle
+async function toggleWindowBotMode(): Promise<void> {
+  const nextActive = !(botStatus?.active ?? false);
+  botModalError.classList.add("hidden");
+  btnHomeBotToggle.disabled = true;
+  btnBotModalToggle.disabled = true;
+  try {
+    const st = await bridge.setBotActive(nextActive);
+    renderBotStatus(st, true);
+    showHomeBanner(
+      nextActive
+        ? `当前窗口已开启 Bot 模式（独立配置 bot_config.json · 网关 ${st?.effectiveListenAddr ?? ""} · 进房显示为 Headless）`
+        : "已恢复当前窗口为普通玩家模式 (Desktop)"
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    botModalError.textContent = msg;
+    botModalError.classList.remove("hidden");
+    showHomeBanner(`Bot 模式切换失败：${msg}`, true);
+  } finally {
+    btnHomeBotToggle.disabled = false;
+    btnBotModalToggle.disabled = false;
+  }
+}
+
+btnHomeBotToggle.addEventListener("click", () => void toggleWindowBotMode());
+btnBotModalToggle.addEventListener("click", () => void toggleWindowBotMode());
+
+btnOpenBotModal.addEventListener("click", () => {
+  botModalError.classList.add("hidden");
+  void loadBotStatus(true);
+  botModal.classList.remove("hidden");
+});
+btnBotModalClose.addEventListener("click", () => botModal.classList.add("hidden"));
+btnBotModalCancel.addEventListener("click", () => botModal.classList.add("hidden"));
+botModal.addEventListener("click", (e) => {
+  if (e.target === botModal) botModal.classList.add("hidden");
+});
+
+btnBotSave.addEventListener("click", async () => {
+  btnBotSave.disabled = true;
+  botModalError.classList.add("hidden");
+  try {
+    const st = await bridge.saveBotConfig(readBotConfigFromInputs());
+    renderBotStatus(st, true);
+    showHomeBanner("已保存 Bot 配置到 bot_config.json");
+  } catch (err) {
+    botModalError.textContent = err instanceof Error ? err.message : String(err);
+    botModalError.classList.remove("hidden");
+  } finally {
+    btnBotSave.disabled = false;
+  }
+});
+
+btnBotCopyToken.addEventListener("click", async () => {
+  if (botAuthToken.value && (await copyText(botAuthToken.value))) {
+    showHomeBanner("已复制 Bot Bearer Token");
+  }
+});
+
+btnBotRegenToken.addEventListener("click", async () => {
+  btnBotRegenToken.disabled = true;
+  try {
+    const st = await bridge.saveBotConfig({ regenerateToken: true });
+    renderBotStatus(st, true);
+    showHomeBanner("已重新生成 Bearer Token 并写入 bot_config.json");
+  } finally {
+    btnBotRegenToken.disabled = false;
+  }
+});
+
+btnBotCopyMcp.addEventListener("click", async () => {
+  const mcpUrl = botStatus?.mcpUrl || `http://${botListenAddr.value.trim() || "127.0.0.1:25600"}/mcp`;
+  const token = botAuthToken.value.trim();
+  const snippet = JSON.stringify(
+    {
+      mcpServers: {
+        "vrm-bot": {
+          type: "http",
+          url: mcpUrl,
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
+      },
+    },
+    null,
+    2
+  );
+  if (await copyText(snippet)) {
+    showHomeBanner("已复制 MCP 客户端配置 JSON");
+  }
+});
+
+btnBotTakeover.addEventListener("click", async () => {
+  if (!botStatus?.active) return;
+  const nextTakeover = !botStatus.manualTakeover;
+  const st = await bridge.setBotManualTakeover(nextTakeover);
+  if (st) {
+    renderBotStatus(st, false);
+    if (!nextTakeover) {
+      setHudMenuOpen(false);
+    }
+    appendSystemMessage(nextTakeover ? "已进入人工接管（可自由走动或按鼠标操作）" : "已恢复 AI Bot 托管控制");
+  }
 });

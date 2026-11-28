@@ -1,5 +1,7 @@
 import {
   AvatarUpdatedData,
+  BotConfig,
+  BotRuntimeStatus,
   ChatBroadcastData,
   ClientProfileStore,
   decodeBinaryFrame,
@@ -42,7 +44,10 @@ export interface BridgeHandlers {
   onChat: (msg: ChatBroadcastData) => void;
   onPong: (rttMs: number) => void;
   onDisconnected: (reason: string) => void;
+  onBotStateChanged?: (status: BotRuntimeStatus) => void;
 }
+
+export type BridgeRpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 
 /**
  * BridgeClient connects the Three.js WebView to the local Go client/core
@@ -51,6 +56,10 @@ export interface BridgeHandlers {
 export class BridgeClient {
   private bridgeAddr: string | null;
   private ws: WebSocket | null = null;
+  private wsConnecting: Promise<void> | null = null;
+  private controlChannelActive = false;
+  private reconnectTimer: number | null = null;
+  private rpcHandler: BridgeRpcHandler | null = null;
   private directServerAddr: string | null = null;
   private handlers: BridgeHandlers;
   private playerId = 0;
@@ -68,6 +77,116 @@ export class BridgeClient {
 
   public get isLoopbackMode(): boolean {
     return Boolean(this.bridgeAddr);
+  }
+
+  public setRpcHandler(handler: BridgeRpcHandler | null): void {
+    this.rpcHandler = handler;
+  }
+
+  public startControlChannel(): void {
+    if (!this.bridgeAddr) return;
+    this.controlChannelActive = true;
+    void this.ensureGoBridgeSocket().catch(() => {});
+  }
+
+  private async ensureGoBridgeSocket(): Promise<void> {
+    if (!this.bridgeAddr) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return;
+    }
+    if (this.wsConnecting) {
+      return this.wsConnecting;
+    }
+    const addr = this.bridgeAddr;
+    this.wsConnecting = new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://${addr}/bridge/ws`);
+      ws.binaryType = "arraybuffer";
+      let settled = false;
+
+      ws.onopen = () => {
+        settled = true;
+        this.ws = ws;
+        this.wsConnecting = null;
+        if (this.reconnectTimer !== null) {
+          window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        resolve();
+      };
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          this.wsConnecting = null;
+          reject(new Error("无法连接到本地 Go Bridge WebSocket"));
+        }
+      };
+      ws.onmessage = (ev) => this.handleMessage(ev.data);
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        if (this.wsConnecting) {
+          this.wsConnecting = null;
+        }
+        if (this.controlChannelActive && this.reconnectTimer === null) {
+          this.reconnectTimer = window.setTimeout(() => {
+            this.reconnectTimer = null;
+            if (this.controlChannelActive) {
+              void this.ensureGoBridgeSocket().catch(() => {});
+            }
+          }, 1000);
+        }
+      };
+    });
+    return this.wsConnecting;
+  }
+
+  public async getBotStatus(): Promise<BotRuntimeStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/bot/status`);
+    if (!res.ok) return null;
+    return (await res.json()) as BotRuntimeStatus;
+  }
+
+  public async saveBotConfig(
+    patch: Partial<BotConfig> & { regenerateToken?: boolean }
+  ): Promise<BotRuntimeStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/bot/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error || `保存 Bot 配置失败 (${res.status})`);
+    }
+    return body as BotRuntimeStatus;
+  }
+
+  public async setBotActive(active: boolean): Promise<BotRuntimeStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/bot/toggle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error || `切换 Bot 模式失败 (${res.status})`);
+    }
+    return body as BotRuntimeStatus;
+  }
+
+  public async setBotManualTakeover(manualTakeover: boolean): Promise<BotRuntimeStatus | null> {
+    if (!this.bridgeAddr) return null;
+    const res = await fetch(`http://${this.bridgeAddr}/bridge/bot/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ manualTakeover }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as BotRuntimeStatus;
   }
 
   public async getProfiles(): Promise<ClientProfileStore | null> {
@@ -317,10 +436,16 @@ export class BridgeClient {
     return body;
   }
 
-  public async connect(serverAddr: string, name: string, password = "", uuid = ""): Promise<WelcomeData> {
+  public async connect(
+    serverAddr: string,
+    name: string,
+    password = "",
+    uuid = "",
+    roomId?: number
+  ): Promise<WelcomeData> {
     this.disconnect();
     if (this.bridgeAddr) {
-      return this.connectViaGoBridge(serverAddr, name, password, uuid);
+      return this.connectViaGoBridge(serverAddr, name, password, uuid, roomId);
     }
     return this.connectDirectWS(serverAddr, name);
   }
@@ -329,13 +454,18 @@ export class BridgeClient {
     serverAddr: string,
     name: string,
     password: string,
-    uuid: string
+    uuid: string,
+    roomId?: number
   ): Promise<WelcomeData> {
     const base = `http://${this.bridgeAddr}`;
+    const payload: Record<string, unknown> = { serverAddr, name, password, uuid };
+    if (roomId !== undefined) {
+      payload.roomId = roomId;
+    }
     const res = await fetch(`${base}/bridge/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ serverAddr, name, password, uuid }),
+      body: JSON.stringify(payload),
     });
     const body = await res.json();
     if (!res.ok) {
@@ -344,21 +474,7 @@ export class BridgeClient {
     const welcome = body as WelcomeData;
     this.playerId = welcome.playerId;
 
-    await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`ws://${this.bridgeAddr}/bridge/ws`);
-      ws.binaryType = "arraybuffer";
-      ws.onopen = () => {
-        this.ws = ws;
-        resolve();
-      };
-      ws.onerror = () => reject(new Error("无法连接到本地 Go Bridge WebSocket"));
-      ws.onmessage = (ev) => this.handleMessage(ev.data);
-      ws.onclose = () => {
-        if (this.ws === ws) {
-          this.ws = null;
-        }
-      };
-    });
+    await this.ensureGoBridgeSocket();
 
     return welcome;
   }
@@ -607,13 +723,12 @@ export class BridgeClient {
 
   public disconnect(): void {
     this.stopDirectPing();
-    if (this.ws) {
+    if (this.bridgeAddr) {
+      void fetch(`http://${this.bridgeAddr}/bridge/disconnect`, { method: "POST" }).catch(() => {});
+    } else if (this.ws) {
       const prev = this.ws;
       this.ws = null;
       prev.close();
-    }
-    if (this.bridgeAddr) {
-      void fetch(`http://${this.bridgeAddr}/bridge/disconnect`, { method: "POST" }).catch(() => {});
     }
     this.playerId = 0;
   }
@@ -622,6 +737,10 @@ export class BridgeClient {
     if (typeof data === "string") {
       try {
         const env = JSON.parse(data);
+        if (env.type === "rpc_req" && typeof env.requestId === "string" && typeof env.method === "string") {
+          void this.dispatchRpcRequest(env.requestId, env.method, (env.params ?? {}) as Record<string, unknown>);
+          return;
+        }
         switch (env.type) {
           case "player_join":
             this.handlers.onPlayerJoin(env.data as PlayerState);
@@ -660,6 +779,9 @@ export class BridgeClient {
           case "disconnected":
             this.handlers.onDisconnected(env.data?.reason || "disconnected");
             break;
+          case "bot_state_changed":
+            this.handlers.onBotStateChanged?.(env.data as BotRuntimeStatus);
+            break;
         }
       } catch {
         // Ignore malformed text frames.
@@ -690,6 +812,36 @@ export class BridgeClient {
         );
         this.handlers.onVoice(decoded.header.playerId, decoded.header.flags, audioBytes);
       }
+    }
+  }
+
+  private async dispatchRpcRequest(
+    requestId: string,
+    method: string,
+    params: Record<string, unknown>
+  ): Promise<void> {
+    let ok = true;
+    let data: unknown = null;
+    let errorMsg = "";
+    try {
+      if (!this.rpcHandler) {
+        throw new Error("frontend RPC handler not registered");
+      }
+      data = await this.rpcHandler(method, params);
+    } catch (err) {
+      ok = false;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: "rpc_resp",
+          requestId,
+          ok,
+          data,
+          error: errorMsg || undefined,
+        })
+      );
     }
   }
 }

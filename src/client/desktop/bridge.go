@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -23,6 +24,36 @@ import (
 	"vrmlanserver/src/shared/protocol"
 )
 
+type botAutoConnect struct {
+	ServerAddr string `json:"serverAddr"`
+	Password   string `json:"password,omitempty"`
+	RoomID     uint32 `json:"roomId"`
+}
+
+type bridgeOptions struct {
+	ConfigPath      string
+	BotConfigPath   string
+	StartInBotMode  bool
+	APIAddrOverride string
+	AutoConnect     *botAutoConnect
+}
+
+type rpcResponse struct {
+	Ok    bool            `json:"ok"`
+	Data  json.RawMessage `json:"data,omitempty"`
+	Error string          `json:"error,omitempty"`
+}
+
+type botRuntimeStatus struct {
+	Active              bool                  `json:"active"`
+	ManualTakeover      bool                  `json:"manualTakeover"`
+	Config              clientcore.BotConfig  `json:"config"`
+	EffectiveListenAddr string                `json:"effectiveListenAddr"`
+	MCPURL              string                `json:"mcpUrl"`
+	RPCConnected        bool                  `json:"rpcConnected"`
+	AutoConnect         *botAutoConnect       `json:"autoConnect,omitempty"`
+}
+
 // localBridge runs on 127.0.0.1:<ephemeralPort> so the Three.js WebView talks
 // directly to the shared Go client/core for profiles, models, signaling, VRM cache, and realtime binary frames.
 type localBridge struct {
@@ -30,11 +61,23 @@ type localBridge struct {
 	configPath string
 	embedded   *embeddedServerHost
 
-	winMu      sync.Mutex
-	win        *mygo.Window
+	winMu sync.Mutex
+	win   *mygo.Window
 
 	cfgMu      sync.Mutex
 	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
+
+	botMu              sync.RWMutex
+	botConfigPath      string
+	botConfig          clientcore.BotConfig
+	botActive          bool // per-window runtime Bot toggle (never leaked across dual-window instances)
+	botManualTakeover  bool
+	botAPIAddrOverride string
+	autoConnect        *botAutoConnect
+
+	rpcMu      sync.Mutex
+	rpcPending map[string]chan rpcResponse
+	rpcSeq     atomic.Uint64
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -114,20 +157,36 @@ func (b *bridgeWS) writeLoop(ctx context.Context) {
 	}
 }
 
-func newLocalBridge(configPath string) *localBridge {
+func newLocalBridge(opts bridgeOptions) *localBridge {
+	configPath := strings.TrimSpace(opts.ConfigPath)
 	if configPath == "" {
 		configPath = "client_config.json"
+	}
+	botConfigPath := strings.TrimSpace(opts.BotConfigPath)
+	if botConfigPath == "" {
+		botConfigPath = "bot_config.json"
 	}
 	store, err := clientcore.LoadOrCreateProfileStore(configPath)
 	if err != nil {
 		store = clientcore.ClientProfileStore{}
 		store.Normalize()
 	}
+	botCfg, err := clientcore.LoadOrCreateBotConfig(botConfigPath)
+	if err != nil {
+		botCfg = clientcore.DefaultBotConfig()
+		botCfg.Normalize()
+	}
 
 	b := &localBridge{
-		configPath: configPath,
-		activeUUID: store.ActiveUUID,
-		wsConns:    make(map[*bridgeWS]struct{}),
+		configPath:         configPath,
+		botConfigPath:      botConfigPath,
+		botConfig:          botCfg,
+		botActive:          opts.StartInBotMode,
+		botAPIAddrOverride: strings.TrimSpace(opts.APIAddrOverride),
+		autoConnect:        opts.AutoConnect,
+		rpcPending:         make(map[string]chan rpcResponse),
+		activeUUID:         store.ActiveUUID,
+		wsConns:            make(map[*bridgeWS]struct{}),
 	}
 	b.client = clientcore.NewClient(clientcore.Callbacks{
 		OnPlayerJoin: func(p protocol.PlayerState) {
@@ -250,6 +309,11 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("PUT /bridge/embedded-server/config", b.handleEmbeddedServerConfig)
 	mux.HandleFunc("POST /bridge/embedded-server/start", b.handleEmbeddedServerStart)
 	mux.HandleFunc("POST /bridge/embedded-server/stop", b.handleEmbeddedServerStop)
+
+	mux.HandleFunc("GET /bridge/bot/status", b.handleBotStatus)
+	mux.HandleFunc("PUT /bridge/bot/config", b.handleBotConfigSave)
+	mux.HandleFunc("POST /bridge/bot/toggle", b.handleBotToggle)
+	mux.HandleFunc("POST /bridge/bot/takeover", b.handleBotTakeover)
 
 	mux.HandleFunc("POST /bridge/connect", b.handleConnect)
 	mux.HandleFunc("POST /bridge/disconnect", b.handleDisconnect)
@@ -1170,10 +1234,212 @@ func (b *localBridge) handleEmbeddedServerStop(w http.ResponseWriter, r *http.Re
 }
 
 type connectRequest struct {
-	ServerAddr string `json:"serverAddr"`
-	Name       string `json:"name"`
-	UUID       string `json:"uuid,omitempty"`
-	Password   string `json:"password,omitempty"`
+	ServerAddr string  `json:"serverAddr"`
+	Name       string  `json:"name"`
+	UUID       string  `json:"uuid,omitempty"`
+	Password   string  `json:"password,omitempty"`
+	RoomID     *uint32 `json:"roomId,omitempty"`
+}
+
+func (b *localBridge) isBotActive() bool {
+	b.botMu.RLock()
+	defer b.botMu.RUnlock()
+	return b.botActive
+}
+
+func (b *localBridge) effectiveClientType() protocol.ClientType {
+	if b.isBotActive() {
+		return protocol.ClientTypeHeadless
+	}
+	return protocol.ClientTypeDesktop
+}
+
+func (b *localBridge) botStatusSnapshot() botRuntimeStatus {
+	b.wsMu.Lock()
+	rpcReady := len(b.wsConns) > 0
+	b.wsMu.Unlock()
+
+	b.botMu.RLock()
+	defer b.botMu.RUnlock()
+	effAddr := b.botConfig.ListenAddr
+	if b.botAPIAddrOverride != "" {
+		effAddr = b.botAPIAddrOverride
+	}
+	var autoCopy *botAutoConnect
+	if b.autoConnect != nil {
+		cp := *b.autoConnect
+		autoCopy = &cp
+	}
+	return botRuntimeStatus{
+		Active:              b.botActive,
+		ManualTakeover:      b.botManualTakeover,
+		Config:              b.botConfig,
+		EffectiveListenAddr: effAddr,
+		MCPURL:              fmt.Sprintf("http://%s/mcp", effAddr),
+		RPCConnected:        rpcReady,
+		AutoConnect:         autoCopy,
+	}
+}
+
+func (b *localBridge) handleBotStatus(w http.ResponseWriter, r *http.Request) {
+	writeBridgeJSON(w, http.StatusOK, b.botStatusSnapshot())
+}
+
+func (b *localBridge) handleBotConfigSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ListenAddr      *string `json:"listenAddr"`
+		AuthToken       *string `json:"authToken"`
+		VmcUdpEnabled   *bool   `json:"vmcUdpEnabled"`
+		VmcUdpAddr      *string `json:"vmcUdpAddr"`
+		VmcBlendMode    *string `json:"vmcBlendMode"`
+		MuteOutputAudio *bool   `json:"muteOutputAudio"`
+		LowPowerRender  *bool   `json:"lowPowerRender"`
+		RegenerateToken bool    `json:"regenerateToken"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	b.botMu.Lock()
+	cfg := b.botConfig
+	if req.ListenAddr != nil {
+		cfg.ListenAddr = *req.ListenAddr
+	}
+	if req.AuthToken != nil {
+		cfg.AuthToken = *req.AuthToken
+	}
+	if req.RegenerateToken {
+		cfg.AuthToken = clientcore.GenerateBotAuthToken()
+	}
+	if req.VmcUdpEnabled != nil {
+		cfg.VmcUdpEnabled = *req.VmcUdpEnabled
+	}
+	if req.VmcUdpAddr != nil {
+		cfg.VmcUdpAddr = *req.VmcUdpAddr
+	}
+	if req.VmcBlendMode != nil {
+		cfg.VmcBlendMode = *req.VmcBlendMode
+	}
+	if req.MuteOutputAudio != nil {
+		cfg.MuteOutputAudio = *req.MuteOutputAudio
+	}
+	if req.LowPowerRender != nil {
+		cfg.LowPowerRender = *req.LowPowerRender
+	}
+	cfg.Normalize()
+	if err := clientcore.SaveBotConfig(b.botConfigPath, cfg); err != nil {
+		b.botMu.Unlock()
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	b.botConfig = cfg
+	b.botMu.Unlock()
+
+	snap := b.botStatusSnapshot()
+	b.emitEvent("bot_state_changed", snap)
+	writeBridgeJSON(w, http.StatusOK, snap)
+}
+
+func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Active bool `json:"active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	b.botMu.Lock()
+	b.botActive = req.Active
+	if !req.Active {
+		b.botManualTakeover = false
+	}
+	b.botMu.Unlock()
+
+	snap := b.botStatusSnapshot()
+	b.emitEvent("bot_state_changed", snap)
+	writeBridgeJSON(w, http.StatusOK, snap)
+}
+
+func (b *localBridge) handleBotTakeover(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ManualTakeover bool `json:"manualTakeover"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+
+	b.botMu.Lock()
+	if b.botActive {
+		b.botManualTakeover = req.ManualTakeover
+	} else {
+		b.botManualTakeover = false
+	}
+	b.botMu.Unlock()
+
+	snap := b.botStatusSnapshot()
+	b.emitEvent("bot_state_changed", snap)
+	writeBridgeJSON(w, http.StatusOK, snap)
+}
+
+// CallFrontendRPC invokes a method on the active WebView control channel and awaits its response.
+func (b *localBridge) CallFrontendRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	b.wsMu.Lock()
+	var target *bridgeWS
+	for c := range b.wsConns {
+		target = c
+		break
+	}
+	b.wsMu.Unlock()
+	if target == nil {
+		return nil, errors.New("frontend bridge control channel not connected")
+	}
+
+	reqID := fmt.Sprintf("rpc-%d", b.rpcSeq.Add(1))
+	payloadBytes, err := json.Marshal(struct {
+		Type      string `json:"type"`
+		RequestID string `json:"requestId"`
+		Method    string `json:"method"`
+		Params    any    `json:"params,omitempty"`
+	}{
+		Type:      "rpc_req",
+		RequestID: reqID,
+		Method:    method,
+		Params:    params,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ch := make(chan rpcResponse, 1)
+	b.rpcMu.Lock()
+	b.rpcPending[reqID] = ch
+	b.rpcMu.Unlock()
+	defer func() {
+		b.rpcMu.Lock()
+		delete(b.rpcPending, reqID)
+		b.rpcMu.Unlock()
+	}()
+
+	target.sendText(payloadBytes)
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-target.done:
+		return nil, errors.New("frontend bridge control channel closed")
+	case resp := <-ch:
+		if !resp.Ok {
+			msg := strings.TrimSpace(resp.Error)
+			if msg == "" {
+				msg = "frontend rpc failed"
+			}
+			return nil, errors.New(msg)
+		}
+		return resp.Data, nil
+	}
 }
 
 func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -1212,12 +1478,18 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		b.embedded.EnsureHostAdminForTarget(profile.LastServerAddr, profile.UUID)
 	}
 
+	roomID := protocol.LobbyRoomID
+	if req.RoomID != nil {
+		roomID = *req.RoomID
+	}
+	clientType := b.effectiveClientType()
+
 	welcome, err := b.client.Connect(r.Context(), clientcore.ConnectOptions{
 		ServerAddr: profile.LastServerAddr,
 		UUID:       profile.UUID,
 		Name:       profile.Name,
-		ClientType: protocol.ClientTypeDesktop,
-		RoomID:     protocol.LobbyRoomID,
+		ClientType: clientType,
+		RoomID:     roomID,
 		Password:   req.Password,
 	})
 	if err != nil {
@@ -1227,6 +1499,7 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"playerId":       welcome.PlayerID,
 		"uuid":           welcome.UUID,
+		"clientType":     int(clientType),
 		"isAdmin":        welcome.IsAdmin,
 		"room":           welcome.Room,
 		"seatIndex":      welcome.SeatIndex,
@@ -1494,6 +1767,31 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		if mt == websocket.MessageBinary && b.client.IsConnected() {
 			_ = b.client.SendRawBinary(data)
+			continue
+		}
+		if mt == websocket.MessageText {
+			var msg struct {
+				Type      string          `json:"type"`
+				RequestID string          `json:"requestId"`
+				Ok        bool            `json:"ok"`
+				Data      json.RawMessage `json:"data"`
+				Error     string          `json:"error"`
+			}
+			if err := json.Unmarshal(data, &msg); err == nil && msg.Type == "rpc_resp" && msg.RequestID != "" {
+				b.rpcMu.Lock()
+				ch, exists := b.rpcPending[msg.RequestID]
+				if exists {
+					delete(b.rpcPending, msg.RequestID)
+				}
+				b.rpcMu.Unlock()
+				if exists {
+					ch <- rpcResponse{
+						Ok:    msg.Ok,
+						Data:  msg.Data,
+						Error: msg.Error,
+					}
+				}
+			}
 		}
 	}
 }

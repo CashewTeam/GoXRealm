@@ -97,6 +97,34 @@ export interface EmbeddedServerStatus {
   lastError?: string;
 }
 
+export type VmcBlendMode = "upper_body" | "full";
+
+export interface BotConfig {
+  listenAddr: string;
+  authToken: string;
+  vmcUdpEnabled: boolean;
+  vmcUdpAddr: string;
+  vmcBlendMode: VmcBlendMode;
+  muteOutputAudio: boolean;
+  lowPowerRender: boolean;
+}
+
+export interface BotAutoConnectConfig {
+  serverAddr: string;
+  password?: string;
+  roomId: number;
+}
+
+export interface BotRuntimeStatus {
+  active: boolean;
+  manualTakeover: boolean;
+  config: BotConfig;
+  effectiveListenAddr: string;
+  mcpUrl: string;
+  rpcConnected: boolean;
+  autoConnect?: BotAutoConnectConfig;
+}
+
 export interface PlayerState {
   playerId: number;
   uuid?: string;

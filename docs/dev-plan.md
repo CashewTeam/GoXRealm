@@ -27,7 +27,7 @@
 
 | 阶段 | 名称 | 核心目标 | 状态 |
 | :--- | :--- | :--- | :---: |
-| **Phase 10** | 独立 `bot_config.json`、窗口级开关、双向 RPC 与后台驱动 | 独立的精简 `bot_config.json`；主页「Bot 自动化」窗口级开关与设置弹窗；局内 AI 托管条与人工接管；Go<->WebView 双向 RPC；后台 25Hz 保底驱动与省电渲染 | `[ ]` 待开始 |
+| **Phase 10** | 独立 `bot_config.json`、窗口级开关、双向 RPC 与后台驱动 | 独立的精简 `bot_config.json`；主页「Bot 自动化」窗口级开关与设置弹窗；局内 AI 托管条与人工接管；Go<->WebView 双向 RPC；后台 25Hz 保底驱动与省电渲染 | `[x]` 已完成 |
 | **Phase 11** | 自动化网关（HTTP REST + 流式 WS）与动作/表情控制 | `bot_api.go` 本机鉴权网关（`:25600`）；`BotController.ts` 实现寻路/跟随/注视/蹲趴跳/座位/VRMA/带时长表情与聊天订阅 | `[ ]` 待开始 |
 | **Phase 12** | Go 无声卡语音管线（带防爆内存上限）与透传式 UDP VMC | 绕开本机声卡在 Go 层收发 `MsgVoice`（分轨 PCM + 25s 强切 VAD 分句 + 20ms 发声打断）；WebView 仅静默放音保留口型 RMS；UDP VMC 直透复用前端解码与 3 层混合 | `[ ]` 待开始 |
 | **Phase 13** | 离屏纯净视觉感知与全链路验收 | 复用 `WebGLRenderTarget` 异步导出纯净 3D JPEG（带 3s 超时与视野玩家元数据）；单测、Python 示例与实机多窗验收 | `[ ]` 待开始 |
@@ -109,10 +109,10 @@ type BotConfig struct {
 - `setInterval(..., 40)` 监测距离上次 `rAF` 超过 `60ms` 时自动推进 `BotController`、动画更新与 25Hz `TRANSFORM`/`VMC_OSC` 发包，保证后台挂机不掉线、动作不冻结。
 
 - **任务项**
-  - [ ] 新增 `src/client/core/bot_config.go`（`BotConfig`、`LoadOrCreateBotConfig`、`SaveBotConfig`、随机 Token 自动生成）及 `bot_config_test.go`。
-  - [ ] 在 `src/client/desktop/main.go` 与 `bridge.go` 支持 `-bot` / `-bot-config` / `-api-addr` / `-auto-*`、窗口级 `botActive` 切换（自动决定 `ClientTypeHeadless (0)`）、`/bridge/bot/config` 与双向 RPC 信道。
-  - [ ] 实现主页「Bot 自动化」窗口级开关与精简设置弹窗（含一键复制 MCP 配置 JSON）、局内人工接管状态条（零 `backdrop-filter`）。
-  - [ ] 在 `World.ts` 实现后台 25Hz 保底驱动与 `lowPowerRender` 动态切换。
+  - [x] 新增 `src/client/core/bot_config.go`（`BotConfig`、`LoadOrCreateBotConfig`、`SaveBotConfig`、随机 Token 自动生成）及 `bot_config_test.go`。
+  - [x] 在 `src/client/desktop/main.go` 与 `bridge.go` 支持 `-bot` / `-bot-config` / `-api-addr` / `-auto-*`、窗口级 `botActive` 切换（自动决定 `ClientTypeHeadless (0)`）、`/bridge/bot/config` 与双向 RPC 信道。
+  - [x] 实现主页「Bot 自动化」窗口级开关与精简设置弹窗（含一键复制 MCP 配置 JSON）、局内人工接管状态条（零 `backdrop-filter`）。
+  - [x] 在 `World.ts` 实现后台 25Hz 保底驱动与 `lowPowerRender` 动态切换。
 
 ---
 

@@ -239,6 +239,11 @@ export class World {
 
   private keys = new Set<string>();
   private inputEnabled = false;
+  private userInputSuppressed = false;
+  private sunLight: THREE.DirectionalLight | null = null;
+  private lastFrameAt = performance.now();
+  private bgLastTickAt = performance.now();
+  private bgTickTimer: number | null = null;
   private syncAccumulator = 0;
   private onLocalTransform?: (tf: Transform) => void;
   private onLocalVmc?: (oscBytes: Uint8Array) => void;
@@ -312,6 +317,7 @@ export class World {
     sun.shadow.camera.right = d;
     sun.shadow.camera.top = d;
     sun.shadow.camera.bottom = -d;
+    this.sunLight = sun;
     this.scene.add(sun);
 
     const floor = new THREE.Mesh(
@@ -651,8 +657,45 @@ export class World {
     }
   }
 
+  public setUserInputSuppressed(suppressed: boolean): void {
+    this.userInputSuppressed = suppressed;
+    if (suppressed) {
+      this.keys.clear();
+      this.isRightDragging = false;
+      this.exitOperationMode();
+    }
+  }
+
+  public setBotModeOptions(opts: { backgroundTick: boolean; lowPowerRender: boolean }): void {
+    const pixelRatio = opts.lowPowerRender ? 1 : Math.min(window.devicePixelRatio, 2);
+    this.renderer.setPixelRatio(pixelRatio);
+    this.renderer.shadowMap.enabled = !opts.lowPowerRender;
+    if (this.sunLight) {
+      this.sunLight.castShadow = !opts.lowPowerRender;
+    }
+
+    if (opts.backgroundTick && this.bgTickTimer === null) {
+      this.bgLastTickAt = performance.now();
+      this.bgTickTimer = window.setInterval(() => {
+        const now = performance.now();
+        // Keep physics, animations & 25Hz network sync running if rAF is throttled when backgrounded.
+        if (now - this.lastFrameAt > 65) {
+          const dt = Math.min(Math.max((now - this.bgLastTickAt) / 1000, 0.001), 0.05);
+          this.bgLastTickAt = now;
+          this.clock.getDelta();
+          this.stepFrame(dt, now, false);
+        } else {
+          this.bgLastTickAt = now;
+        }
+      }, 40);
+    } else if (!opts.backgroundTick && this.bgTickTimer !== null) {
+      window.clearInterval(this.bgTickTimer);
+      this.bgTickTimer = null;
+    }
+  }
+
   public enterOperationMode(seedPos?: { x: number; y: number }, waitForEscapeRelease = false): Promise<boolean> {
-    if (!this.inputEnabled) {
+    if (!this.inputEnabled || this.userInputSuppressed) {
       return Promise.resolve(false);
     }
     const wasActive = this.operationActive || this.isPointerLocked;
@@ -1126,7 +1169,7 @@ export class World {
         }
         return;
       }
-      if (e.code === "Escape" || this.isTypingInInput()) return;
+      if (e.code === "Escape" || this.isTypingInInput() || this.userInputSuppressed) return;
       if (this.inputEnabled && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.code === "KeyC") {
           this.posture = this.posture === "crouch" ? "stand" : "crouch";
@@ -1179,7 +1222,7 @@ export class World {
 
     // Game-style mouse look: clicking the 3D viewport immediately enters operation mode (0ms) and locks cursor; ESC releases it.
     dom.addEventListener("mousedown", (e) => {
-      if (!this.inputEnabled) return;
+      if (!this.inputEnabled || this.userInputSuppressed) return;
       void this.voiceManager?.resumeAudioContext();
       if (e.button === 0 && document.pointerLockElement !== dom) {
         this.onCanvasInteract?.();
@@ -1193,7 +1236,7 @@ export class World {
     });
 
     dom.addEventListener("click", (e) => {
-      if (!this.inputEnabled || e.button !== 0 || document.pointerLockElement === dom) return;
+      if (!this.inputEnabled || this.userInputSuppressed || e.button !== 0 || document.pointerLockElement === dom) return;
       this.onCanvasInteract?.();
       if (!this.lockAttemptInFlight) {
         void this.enterOperationMode({ x: e.clientX, y: e.clientY });
@@ -1291,7 +1334,11 @@ export class World {
     requestAnimationFrame(this.animate);
     const dt = Math.min(this.clock.getDelta(), 0.05);
     const now = performance.now();
+    this.lastFrameAt = now;
+    this.stepFrame(dt, now, true);
+  };
 
+  private stepFrame(dt: number, now: number, renderScene: boolean): void {
     if (this.inputEnabled && this.localRoot) {
       const locomotion = this.updateLocalPlayer(dt);
       this.localVrm?.setLookPitch(this.cameraMode === "first" ? this.camPitch : 0);
@@ -1343,8 +1390,10 @@ export class World {
       }
     }
 
-    this.renderer.render(this.scene, this.camera);
-  };
+    if (renderScene) {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
 
   private updateLocalPlayer(dt: number): LocomotionInput {
     let moveX = 0;

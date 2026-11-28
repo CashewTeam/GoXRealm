@@ -27,9 +27,30 @@ func (d DesktopBridge) BridgeAddr() string {
 func main() {
 	devURL := flag.String("dev-url", os.Getenv("VRM_CLIENT_DEV_URL"), "optional Vite dev server URL (e.g. http://localhost:5173)")
 	cfgPath := flag.String("config", "client_config.json", "path to local client profile config file")
+	botCfgPath := flag.String("bot-config", "bot_config.json", "path to independent Bot automation config file")
+	startBot := flag.Bool("bot", false, "start this desktop window in Bot / AI Agent hosting mode")
+	apiAddr := flag.String("api-addr", "", "override Bot automation HTTP/WS/MCP listen address for this window")
+	autoServer := flag.String("auto-server", "", "optional server address to connect automatically on launch")
+	autoPassword := flag.String("auto-password", "", "optional password for -auto-server")
+	autoRoom := flag.Uint("auto-room", 0, "optional room ID for -auto-server")
 	flag.Parse()
 
-	bridge := newLocalBridge(*cfgPath)
+	var autoConn *botAutoConnect
+	if *autoServer != "" {
+		autoConn = &botAutoConnect{
+			ServerAddr: *autoServer,
+			Password:   *autoPassword,
+			RoomID:     uint32(*autoRoom),
+		}
+	}
+
+	bridge := newLocalBridge(bridgeOptions{
+		ConfigPath:      *cfgPath,
+		BotConfigPath:   *botCfgPath,
+		StartInBotMode:  *startBot,
+		APIAddrOverride: *apiAddr,
+		AutoConnect:     autoConn,
+	})
 	bridgeAddr, err := bridge.Start()
 	if err != nil {
 		log.Fatalf("start local bridge failed: %v", err)

@@ -36,6 +36,9 @@
           <button id="btn-home-emb-toggle" type="button" class="mac-btn">启动内置服</button>
           <button id="btn-home-emb-join" type="button" class="mac-btn-primary hidden">加入本机</button>
           <button id="btn-open-emb-modal" type="button" class="mac-btn" title="配置内置服务端">服务端设置</button>
+          <div class="toolbar-divider"></div>
+          <button id="btn-home-bot-toggle" type="button" class="mac-btn" title="仅切换当前窗口为 AI Bot 托管模式（独立 bot_config.json，服务端显示为 Headless）">Bot 模式：关</button>
+          <button id="btn-open-bot-modal" type="button" class="mac-btn" title="配置独立 Bot 自动化接口与 MCP">Bot 设置</button>
         </div>
       </header>
 
@@ -117,6 +120,16 @@
         </div>
         <button id="btn-disconnect" class="btn-danger">返回主页</button>
       </div>
+
+      <!-- Bot / AI Agent Hosting Pill -->
+      <div id="bot-hud-bar" class="bot-hud-bar hidden" title="挂机建议保持窗口置于后台或缩窗，避免最小化导致 WebGL 挂起">
+        <span id="bot-hud-dot" class="status-dot online"></span>
+        <span id="bot-hud-text">AI 托管中 · 127.0.0.1:25600</span>
+        <button id="btn-bot-takeover" type="button" class="btn-mini">人工接管</button>
+      </div>
+
+      <!-- Bot Mode Top-Right Return Home Button -->
+      <button id="btn-bot-disconnect" type="button" class="btn-danger bot-top-right-btn hidden">返回主页</button>
 
       <!-- Tab Key Player List Overlay -->
       <div id="player-list-overlay" class="player-list-overlay hud-anim-top">
@@ -559,6 +572,81 @@
           <button id="btn-room-create-submit" type="submit" class="mac-btn-primary">创建并进入</button>
         </div>
       </form>
+    </div>
+
+    <!-- Modal 9: Bot Automation & MCP Configuration (bot_config.json) -->
+    <div id="bot-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-sheet-md">
+        <div class="modal-header">
+          <div>
+            <h2>Bot 自动化与 MCP 设置</h2>
+            <p class="modal-sub">配置独立保存至 bot_config.json；开关仅对当前窗口生效，开启后握手显示为 Headless / Bot</p>
+          </div>
+          <button id="btn-bot-modal-close" type="button" class="btn-icon" title="关闭">×</button>
+        </div>
+
+        <div class="sheet-body">
+          <div id="bot-status-banner" class="emb-status-banner">
+            <div>
+              <strong id="bot-status-title">当前窗口：普通玩家模式 (Desktop)</strong>
+              <div id="bot-status-sub" class="emb-cache-sub">网关待机 · 开启后将以 Headless 类型加入房间</div>
+            </div>
+            <button id="btn-bot-copy-mcp" type="button" class="mac-btn">复制 MCP 配置</button>
+          </div>
+
+          <div class="field-row">
+            <label class="field flex-1">
+              <span class="field-label">网关监听地址（仅限本机回环）</span>
+              <input id="bot-listen-addr" type="text" class="mac-input" placeholder="127.0.0.1:25600" />
+            </label>
+            <label class="field flex-1">
+              <span class="field-label">VMC 融合模式</span>
+              <select id="bot-vmc-mode" class="mac-select">
+                <option value="upper_body">upper_body（上半身叠加走跑）</option>
+                <option value="full">full（全身骨骼接管）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Bearer 鉴权 Token</span>
+            <div class="profile-avatar-row">
+              <input id="bot-auth-token" type="text" class="mac-input mono-input flex-1" readonly />
+              <button id="btn-bot-copy-token" type="button" class="mac-btn">复制</button>
+              <button id="btn-bot-regen-token" type="button" class="mac-btn">重置</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label class="mac-checkbox-row flex-1">
+              <input id="bot-vmc-udp" type="checkbox" />
+              <span>启用 UDP VMC 动作接收</span>
+            </label>
+            <label class="field flex-1">
+              <span class="field-label">UDP 监听地址</span>
+              <input id="bot-vmc-addr" type="text" class="mac-input" placeholder="127.0.0.1:39539" />
+            </label>
+          </div>
+
+          <label class="mac-checkbox-row">
+            <input id="bot-mute-output" type="checkbox" checked />
+            <span>Bot 模式下静音本机扬声器（保留远端说话 aa 口型同步）</span>
+          </label>
+
+          <label class="mac-checkbox-row">
+            <input id="bot-low-power" type="checkbox" checked />
+            <span>省电渲染模式（关闭阴影贴图、固定 1x 像素比；挂机建议勿最小化至任务栏）</span>
+          </label>
+
+          <div id="bot-modal-error" class="error-msg hidden"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btn-bot-modal-cancel" type="button" class="mac-btn">关闭</button>
+          <button id="btn-bot-save" type="button" class="mac-btn">保存 bot_config.json</button>
+          <button id="btn-bot-modal-toggle" type="button" class="mac-btn-primary">开启当前窗口 Bot 模式</button>
+        </div>
+      </div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
