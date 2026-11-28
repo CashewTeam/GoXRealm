@@ -29,6 +29,13 @@ import {
   BotMoveCommand,
   lerpAngle,
 } from "../bot/BotController";
+import {
+  VisionCapture,
+  VisionCaptureRequest,
+  VisionCaptureResult,
+  VisionMode,
+  VisionPlayerCandidate,
+} from "../bot/VisionCapture";
 
 interface NameTagHandle {
   sprite: THREE.Sprite;
@@ -253,6 +260,7 @@ export class World {
   private pendingBotJump = false;
   private botLookPitch = 0;
   private vmcBlendMode: VmcBlendMode = "upper_body";
+  private visionCapture = new VisionCapture();
   private sunLight: THREE.DirectionalLight | null = null;
   private lastFrameAt = performance.now();
   private bgLastTickAt = performance.now();
@@ -784,6 +792,72 @@ export class World {
       availableExpressions: [...exprs.presets, ...exprs.custom],
       remotePlayers,
     };
+  }
+
+  public async captureBotVision(req: VisionCaptureRequest): Promise<VisionCaptureResult> {
+    if (!this.inputEnabled) {
+      throw new Error("当前未连接到房间，请先连接服务器后再抓取视觉画面");
+    }
+    const mode: VisionMode =
+      req.mode === "look_at" || req.mode === "overview" ? req.mode : "first_person";
+    const yaw = extractYawFromQuat([
+      this.localQuat.x,
+      this.localQuat.y,
+      this.localQuat.z,
+      this.localQuat.w,
+    ]);
+    const eyeHeight =
+      (this.localVrm ? this.localVrm.restEyeHeight : 1.52) * this.currentCameraHeightFactor;
+    const lookPitch = this.botControlActive
+      ? this.botLookPitch
+      : this.cameraMode === "first"
+        ? this.camPitch
+        : 0;
+
+    const now = performance.now();
+    const candidates: VisionPlayerCandidate[] = Array.from(this.remotes.values()).map((r) => ({
+      playerId: r.playerId,
+      name: r.name,
+      pos: [r.root.position.x, r.root.position.y, r.root.position.z],
+      rot: [r.root.quaternion.x, r.root.quaternion.y, r.root.quaternion.z, r.root.quaternion.w],
+      headHeight: r.vrmCtrl ? r.vrmCtrl.headHeight - 0.15 : 1.85,
+      speaking: r.speakingUntil > now,
+      hasVrm: r.vrmCtrl !== null,
+    }));
+
+    // Ensure first_person capture matches first-person body hiding without mutating normal HUD view state.
+    const prevNameVisible = this.localNameTag?.sprite.visible ?? true;
+    const prevChatVisible = this.localChatBubble?.sprite.visible ?? true;
+    const prevVrmVisible = this.localVrm?.vrm.scene.visible ?? true;
+    const prevPlaceholderVisible = this.localPlaceholder?.visible ?? true;
+
+    if (mode === "first_person") {
+      if (this.localNameTag) this.localNameTag.sprite.visible = false;
+      if (this.localChatBubble) this.localChatBubble.sprite.visible = false;
+      if (this.localVrm && !this.localVrm.supportsFirstPersonLayers) {
+        this.localVrm.vrm.scene.visible = false;
+      } else if (this.localPlaceholder && !this.localVrm) {
+        this.localPlaceholder.visible = false;
+      }
+    }
+
+    try {
+      return await this.visionCapture.capture(this.renderer, this.scene, {
+        request: req,
+        localPos: this.localPos,
+        localYaw: yaw,
+        localEyeHeight: eyeHeight,
+        localLookPitch: lookPitch,
+        candidates,
+      });
+    } finally {
+      if (mode === "first_person") {
+        if (this.localNameTag) this.localNameTag.sprite.visible = prevNameVisible;
+        if (this.localChatBubble) this.localChatBubble.sprite.visible = prevChatVisible;
+        if (this.localVrm) this.localVrm.vrm.scene.visible = prevVrmVisible;
+        if (this.localPlaceholder) this.localPlaceholder.visible = prevPlaceholderVisible;
+      }
+    }
   }
 
   public setBotModeOptions(opts: { backgroundTick: boolean; lowPowerRender: boolean }): void {

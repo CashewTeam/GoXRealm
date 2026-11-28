@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -385,4 +386,119 @@ func TestBotTogglePortConflictReturns409(t *testing.T) {
 func strconvItoa(v uint64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestBotAPIGatewayVisionEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		StartInBotMode:  true,
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer b.Stop()
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(b.handleWS))
+	defer bridgeSrv.Close()
+	bridgeWSURL := "ws" + strings.TrimPrefix(bridgeSrv.URL, "http")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	feConn, _, err := websocket.Dial(ctx, bridgeWSURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer feConn.Close(websocket.StatusNormalClosure, "done")
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !b.botStatusSnapshot().RPCConnected {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	fakeJPEG := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9}
+	fakeB64 := base64.StdEncoding.EncodeToString(fakeJPEG)
+
+	go func() {
+		for {
+			mt, data, err := feConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if mt != websocket.MessageText {
+				continue
+			}
+			var env struct {
+				Type      string         `json:"type"`
+				RequestID string         `json:"requestId"`
+				Method    string         `json:"method"`
+				Params    map[string]any `json:"params"`
+			}
+			if json.Unmarshal(data, &env) != nil || env.Type != "rpc_req" {
+				continue
+			}
+			if env.Method == "bot.vision.capture" {
+				resp, _ := json.Marshal(map[string]any{
+					"type":      "rpc_resp",
+					"requestId": env.RequestID,
+					"ok":        true,
+					"data": map[string]any{
+						"mimeType":     "image/jpeg",
+						"width":        env.Params["width"],
+						"height":       env.Params["height"],
+						"mode":         env.Params["mode"],
+						"imageBase64":  fakeB64,
+						"cameraPos":    []float64{0, 1.5, 0},
+						"cameraTarget": []float64{0, 1.5, 1},
+						"visiblePlayers": []map[string]any{
+							{"playerId": 2, "name": "Alice", "distance": 2.4, "bearingDeg": 0},
+						},
+						"capturedAt": 123456,
+					},
+				})
+				_ = feConn.Write(ctx, websocket.MessageText, resp)
+			}
+		}
+	}()
+
+	handler := b.botGateway.Handler()
+	tok := b.botAuthToken()
+
+	// Invalid mode -> 400
+	recBadMode := httptest.NewRecorder()
+	reqBadMode := httptest.NewRequest(http.MethodGet, "/api/v1/bot/vision?mode=invalid", nil)
+	reqBadMode.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(recBadMode, reqBadMode)
+	if recBadMode.Code != http.StatusBadRequest {
+		t.Fatalf("invalid mode status = %d, want 400", recBadMode.Code)
+	}
+
+	// look_at missing playerId -> 400
+	recMissingID := httptest.NewRecorder()
+	reqMissingID := httptest.NewRequest(http.MethodGet, "/api/v1/bot/vision?mode=look_at", nil)
+	reqMissingID.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(recMissingID, reqMissingID)
+	if recMissingID.Code != http.StatusBadRequest {
+		t.Fatalf("look_at missing playerId status = %d, want 400", recMissingID.Code)
+	}
+
+	// format=json -> structured payload
+	recJSON := httptest.NewRecorder()
+	reqJSON := httptest.NewRequest(http.MethodGet, "/api/v1/bot/vision?mode=first_person&width=320&height=180&format=json", nil)
+	reqJSON.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(recJSON, reqJSON)
+	if recJSON.Code != http.StatusOK || !strings.Contains(recJSON.Body.String(), fakeB64) {
+		t.Fatalf("vision format=json = %d (%s)", recJSON.Code, recJSON.Body.String())
+	}
+
+	// Default raw binary JPEG + metadata headers
+	recRaw := httptest.NewRecorder()
+	reqRaw := httptest.NewRequest(http.MethodGet, "/api/v1/bot/vision?mode=overview", nil)
+	reqRaw.Header.Set("Authorization", "Bearer "+tok)
+	handler.ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != http.StatusOK ||
+		recRaw.Header().Get("Content-Type") != "image/jpeg" ||
+		recRaw.Header().Get("X-Vision-Mode") != "overview" ||
+		len(recRaw.Body.Bytes()) != len(fakeJPEG) {
+		t.Fatalf("vision raw jpeg failed: code=%d ct=%q len=%d", recRaw.Code, recRaw.Header().Get("Content-Type"), len(recRaw.Body.Bytes()))
+	}
 }

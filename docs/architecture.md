@@ -1,7 +1,7 @@
-# VRM 联机服务端与客户端 — 系统架构设计（v2.0）
+# VRM 联机服务端与客户端 — 系统架构设计（v3.0）
 
 > 本文档描述当前已落地的系统分层、模块职责、技术选型与目录结构。
-> 配合文档：[项目说明 (README)](../README.md) | [通信协议规范](protocol.md) | [第二阶段归档计划](archive/dev-plan-v2.md) | [第一阶段归档计划](archive/dev-plan.md)
+> 配合文档：[项目说明 (README)](../README.md) | [通信协议规范](protocol.md) | [第三阶段计划 (v3.0)](dev-plan.md) | [第二阶段归档计划](archive/dev-plan-v2.md) | [第一阶段归档计划](archive/dev-plan.md)
 > 架构核心：**服务端与客户端均以纯 Go 核心库驱动（`CGO_ENABLED=0`）**，全平台统一 **单端口 `HTTP + WebSocket`（默认 `:25545`）**，支持独立开服与客户端进程内零重复缓存开房。
 
 ---
@@ -120,14 +120,19 @@ flowchart TD
 
 ### 4.2 Desktop 客户端（`src/client/desktop` — MyGo WebUI + Three.js）
 * **本机回环 Bridge（`bridge.go`）**：
-  * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）以及连接/房间/座位/聊天/VRM 透传。
+  * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）、窗口级 Bot 模式切换与 Go<->WebView 双向 RPC（`/bridge/bot/*`）以及连接/房间/座位/聊天/VRM 透传。
+* **桌面共用 AI Bot 托管层（`bot_api.go` + `bot_audio.go` + `bot_vmc.go` + `client/core/bot_config.go`）**：
+  * **配置隔离与窗口级开关**：Bot 独立持久化在 `bot_config.json`，`botActive` 为进程内存开关，多开时人类窗口保持 `Desktop (2)`，开启 Bot 模式的窗口自动以 `Headless (0)` 进房并启动仅回环 `Bearer` 鉴权网关（默认 `127.0.0.1:25600`）。
+  * **HTTP REST + 流式 WebSocket（`/api/v1/bot/*`）**：提供会话/座位/换装/寻路/动作/定时表情/VRMA/聊天控制，以及订阅实时事件的 `/api/v1/bot/ws`。
+  * **无声卡语音与 UDP VMC 透传**：`bot_audio.go` 直接从 Go 层解密 `MsgVoice` 并输出分轨 `voice_pcm` 与有界 VAD 分句（25s 硬切、上限 20 条/10 MB），按 20ms 精确切片发声且回推 RMS 驱动口型；`bot_vmc.go` 监听回环 UDP VMC 仅做报头校验并透传前端。
 * **WebView 前端核心模块（`frontend/src/`）**：
   * **数据驱动动画引擎（`vrm/animations/`）**：`characterAnimations.json` 定义 10 种状态（`idle` / `walk` / `run` / `jumpStart` / `jumpAir` / `land` / `crouchIdle` / `crouchWalk` / `proneIdle` / `proneCrawl`）、4 套全 30 骨骼指节手型（`relaxed` / `fist` / `open` / `flat`）及跨状态过渡耗时表，`CharacterAnimator.ts` 负责状态决策、步态相位连续保持与 Smoothstep 四元数交叉渐变。
-  * **VRM 与 VMC 引擎（`vrm/VrmAvatar.ts`, `vrm/oscVmc.ts`）**：兼容 VRM 0.x/1.0、形态键修复、60 Hz SpringBone 固定步长插值、VRMA 播控，以及 25 Hz 标准 OSC 1.0 VMC 全身骨骼与表情同步。
+  * **VRM 与三层 VMC 引擎（`vrm/VrmAvatar.ts`, `vrm/oscVmc.ts`, `vrm/ExternalVmcBlender.ts`）**：兼容 VRM 0.x/1.0 与标准 Unity VMC 坐标系转换、形态键修复、60 Hz SpringBone 固定步长插值、VRMA 播控，以及三层混合（Layer 0 基础动画 · Layer 1 `upper_body`/`full` 外部 VMC 含 400ms 平滑回退 · Layer 2 表情/口型/自动眨眼）。
+  * **Bot 导航与离屏视觉（`bot/BotController.ts`, `bot/VisionCapture.ts`）**：支持 `move_to` / `follow` / `look_at` / 连续摇杆与 25 Hz 后台保底驱动；复用单份 `WebGLRenderTarget` 异步导出纯净无 HUD 3D JPEG（支持 `first_person` / `look_at` / `overview`）及视锥体可见玩家清单。
   * **3D 场景与 0ms 视角操控（`scene/World.ts`, `scene/seating.ts`）**：
     * 在地面直接绘制圆环、`#1~#7` 方向对齐贴花与 12 点「屏占 Screen」焦点标记，支持 `R` 键回座、点选空座、`C` 蹲下、`Z` 趴下与 `F5` 第一/三人称切换（第一人称蹲/趴隐藏本地身体、疾跑平滑前移相机至 `0.28m`）。
     * 使用 `operationActive` 零延迟操作态结合延后 `keyup` 申请硬件 Pointer Lock，消除 WebView2 约 1.25 秒 ESC 解锁冷却延迟及连续点击 UI 后的重复触发问题。
-  * **语音与调试系统（`audio/VoiceManager.ts`）**：内联 `AudioWorklet`（16kHz 20ms PCM16）、VAD/PTT（`V`）/静音/耳返、3D HRTF `PositionalAudio`、声控 `aa` 口型与调试面板。
+  * **语音与调试系统（`audio/VoiceManager.ts`）**：内联 `AudioWorklet`（16kHz 20ms PCM16）、VAD/PTT（`V`）/静音/耳返、3D HRTF `PositionalAudio`、声控 `aa` 口型与调试面板；支持 Bot 模式下 `setOutputMuted(true)` 静音扬声器但保留远端嘴型动画。
 
 ---
 
@@ -135,13 +140,16 @@ flowchart TD
 
 ```text
 VRMLanServer/
-├── .gitignore                          # 忽略 assets/、bin/、cache/、config.json、client_config.json 等
+├── .gitignore                          # 忽略 assets/、bin/、cache/、config.json、client_config.json、bot_config.json 等
 ├── README.md                           # 项目简介、快速开始与使用指南
 ├── go.mod / go.sum                     # 统一根 Go Module（CGO_ENABLED=0）
 ├── scripts/
 │   └── build.ps1                       # 一键构建前端并分别输出至 bin/server/ 与 bin/client/
+├── examples/
+│   └── bot_agent_demo.py               # 零外部依赖 Python Bot 示例（状态、视觉抓图、聊天跟随、语音发声）
 ├── docs/
 │   ├── architecture.md                 # 系统架构设计（本文档）
+│   ├── dev-plan.md                     # 第三阶段开发计划（v3.0 — 桌面端 Bot / AI Agent + MCP）
 │   ├── protocol.md                     # 通信协议规范
 │   └── archive/
 │       ├── dev-plan.md                 # 第一阶段开发计划归档（v1.0）
@@ -158,21 +166,26 @@ VRMLanServer/
     │       ├── desktop/                # MyGo Native UI 桌面服务端（vrm-server-ui.exe）
     │       └── headless/               # 命令行无头服务端（vrm-server.exe）
     └── client/
-        ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛缓存、多档案/模型/服务器、LAN 发现）
+        ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛缓存、多档案/模型/服务器、bot_config.go、LAN 发现）
         ├── headless/                   # Headless AI / 压测机器人客户端（vrm-bot.exe）
-        └── desktop/                    # MyGo WebUI 桌面客户端（vrm-client-desktop.exe）
-            ├── main.go                 # MyGo 窗口与权限初始化
-            ├── bridge.go               # 本机回环 HTTP + WS Bridge 与原生文件选择
+        └── desktop/                    # MyGo WebUI 桌面客户端 / 共用 Bot 入口（vrm-client-desktop.exe）
+            ├── main.go                 # MyGo 窗口、启动参数（-bot/-bot-config/-api-addr/-auto-*）与权限初始化
+            ├── bridge.go               # 本机回环 HTTP + WS Bridge、双向 RPC 与原生文件选择
+            ├── bot_api.go              # 回环鉴权 Bot REST + WS + 离屏视觉网关
+            ├── bot_audio.go            # Go 无声卡语音管线（分轨 PCM、25s/20条 VAD、20ms TTS 打断）
+            ├── bot_vmc.go              # 回环 UDP VMC 报文校验透传
             ├── embedded_server.go      # 客户端内嵌服务端宿主与零重复明文索引提供方
             └── frontend/               # Vite + TypeScript + Three.js + @pixiv/three-vrm
                 └── src/
-                    ├── main.ts         # MC 风格主页大厅、隐藏式 HUD、弹窗与状态联动
+                    ├── main.ts         # MC 风格主页大厅、Bot 设置与托管 HUD、弹窗联动
                     ├── style.css       # 经典 macOS 暗黑材质与滑入动画（零 backdrop-filter）
                     ├── bridge/         # BridgeClient 与协议类型/编解码
+                    ├── bot/            # BotController.ts（寻路/跟随/注视/表达式混音）、VisionCapture.ts（离屏视觉）
                     ├── vrm/
-                    │   ├── VrmAvatar.ts    # VRM 加载、形态键修复、60Hz SpringBone、OSC 采样
-                    │   ├── oscVmc.ts       # OSC 1.0 #bundle / VMC 编解码
-                    │   └── animations/     # characterAnimations.json、types.ts、CharacterAnimator.ts
-                    ├── audio/          # VoiceManager（AudioWorklet/VAD/PTT/3D 音频）与 PCM16 编解码
-                    └── scene/          # World.ts（0ms 操控/蹲趴跳/相机）与 seating.ts（座位几何）
+                    │   ├── VrmAvatar.ts          # VRM 加载、形态键修复、60Hz SpringBone、3 层融合与 OSC 采样
+                    │   ├── oscVmc.ts             # 标准 Unity OSC 1.0 #bundle / VMC 编解码与坐标转换
+                    │   ├── ExternalVmcBlender.ts # Layer 1 外部 VMC upper_body/full 融合与 400ms 平滑退回
+                    │   └── animations/           # characterAnimations.json、types.ts、CharacterAnimator.ts
+                    ├── audio/          # VoiceManager（AudioWorklet/VAD/PTT/3D 音频/扬声器静音保口型）
+                    └── scene/          # World.ts（0ms 操控/蹲趴跳/相机/后台 25Hz）与 seating.ts（座位几何）
 ```

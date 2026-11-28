@@ -100,7 +100,7 @@ type bridgeWS struct {
 }
 
 func newBridgeWS(conn *websocket.Conn) *bridgeWS {
-	conn.SetReadLimit(1 << 20)
+	conn.SetReadLimit(4 << 20)
 	return &bridgeWS{
 		conn:   conn,
 		textCh: make(chan []byte, 64),

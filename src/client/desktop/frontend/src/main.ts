@@ -2074,6 +2074,19 @@ bridge.setRpcHandler(async (method, params) => {
       btnVrmaPause.textContent = "暂停动画";
       return { playing: true, name, loop };
     }
+    case "bot.vision.capture": {
+      const modeRaw = typeof params.mode === "string" ? params.mode : "first_person";
+      const mode =
+        modeRaw === "look_at" || modeRaw === "overview" ? modeRaw : ("first_person" as const);
+      return await world.captureBotVision({
+        mode,
+        playerId: typeof params.playerId === "number" ? params.playerId : undefined,
+        width: typeof params.width === "number" ? params.width : undefined,
+        height: typeof params.height === "number" ? params.height : undefined,
+        quality: typeof params.quality === "number" ? params.quality : undefined,
+        fov: typeof params.fov === "number" ? params.fov : undefined,
+      });
+    }
     default:
       throw new Error(`unknown RPC method: ${method}`);
   }

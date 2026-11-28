@@ -121,6 +121,30 @@ Pop-Location
 
 ---
 
+## AI Bot / Agent 托管模式（v3.0）
+
+与普通玩家客户端共用 `bin/client/vrm-client-desktop.exe`，普通启动保持 `Desktop (2)` 人类玩家形态；在主页右上角开启 **「Bot 模式」** 窗口级开关或携带 `-bot` 启动参数时，当前窗口切换为 AI 托管状态并自动以 `Headless (0)` 身份进房（可与人类窗口同机双开隔离运行，局内顶部支持一键「人工接管」及右上角「返回主页」）。
+
+- **独立配置 `bot_config.json`**（支持 `-bot-config` 隔离路径，首次自动生成 32 位 `authToken`）：
+  - `listenAddr`（默认 `"127.0.0.1:25600"`，强制仅监听回环地址且无宽松 CORS）
+  - `authToken`（`Authorization: Bearer <token>` 强制鉴权）
+  - `vmcUdpEnabled` / `vmcUdpAddr`（默认 `false` / `"127.0.0.1:39539"`，透传标准 Unity VMC 动捕）
+  - `vmcBlendMode`（`"upper_body"` 上半身叠加 / `"full"` 全身接管，断流 400ms 后 0.25s 平滑退回待机）
+  - `muteOutputAudio`（默认 `true`，仅静音本地扬声器而不阻断嘴型口型动画）
+  - `lowPowerRender`（默认 `true`，关闭阴影降采样式省电渲染并启用后台 25 Hz 保底驱动）
+- **自动化接口**：
+  - **HTTP REST**：`/api/v1/bot/{state,events,session,seat,avatar,motion/move,motion/action,expression,vrma,chat,voice/*,vision}`
+  - **流式 WebSocket**：`GET /api/v1/bot/ws?topics=chat,players,state,voice_pcm,voice_utterance,lifecycle`
+  - **无声卡语音**：Go 层直收远端 PCM 与 25s 强切有界 VAD 分句（最多 20 条 / 10 MB），并按 20ms 切片发声联动本地 `aa` 口型。
+  - **离屏纯净视觉**：`GET /api/v1/bot/vision?mode=first_person|look_at|overview` 导出无 HUD 纯 3D JPEG 与视锥体内玩家归一化坐标包围盒。
+- **零依赖 Python 示例**（无需 `pip install` 第三方包）：
+  ```powershell
+  # 在桌面端开启 Bot 模式进房后运行：
+  python examples/bot_agent_demo.py
+  ```
+
+---
+
 ## 运行测试
 
 ```powershell

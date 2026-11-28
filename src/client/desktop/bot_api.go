@@ -190,6 +190,7 @@ func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 	mux.HandleFunc("GET /api/v1/bot/voice/utterances/{id}", g.handleVoiceUtteranceDownload)
 	mux.HandleFunc("POST /api/v1/bot/voice/speak", g.handleVoiceSpeakPost)
 	mux.HandleFunc("POST /api/v1/bot/voice/stop", g.handleVoiceStopPost)
+	mux.HandleFunc("GET /api/v1/bot/vision", g.handleVisionGet)
 	mux.HandleFunc("/api/v1/bot/ws", g.handleBotWS)
 	g.mux = mux
 	return g
@@ -1326,6 +1327,148 @@ func (g *botAPIGateway) handleVoiceStopPost(w http.ResponseWriter, r *http.Reque
 		g.bridge.botAudio.StopSpeaking()
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": true})
+}
+
+type botVisionOptions struct {
+	Mode     string
+	PlayerID uint32
+	Width    int
+	Height   int
+	Quality  float64
+	FOV      float64
+}
+
+type botVisionResult struct {
+	MimeType       string           `json:"mimeType"`
+	Width          int              `json:"width"`
+	Height         int              `json:"height"`
+	Mode           string           `json:"mode"`
+	ImageBase64    string           `json:"imageBase64"`
+	CameraPos      [3]float64       `json:"cameraPos"`
+	CameraTarget   [3]float64       `json:"cameraTarget"`
+	VisiblePlayers []map[string]any `json:"visiblePlayers"`
+	CapturedAt     int64            `json:"capturedAt"`
+}
+
+func (g *botAPIGateway) captureVision(ctx context.Context, opts botVisionOptions) (*botVisionResult, int, error) {
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = "first_person"
+	}
+	switch mode {
+	case "first_person", "look_at", "overview":
+	default:
+		return nil, http.StatusBadRequest, errors.New("mode must be first_person, look_at, or overview")
+	}
+	if mode == "look_at" && opts.PlayerID == 0 {
+		return nil, http.StatusBadRequest, errors.New("playerId is required when mode=look_at")
+	}
+
+	width := opts.Width
+	if width <= 0 {
+		width = 640
+	} else if width < 160 {
+		width = 160
+	} else if width > 1280 {
+		width = 1280
+	}
+
+	height := opts.Height
+	if height <= 0 {
+		height = 360
+	} else if height < 120 {
+		height = 120
+	} else if height > 720 {
+		height = 720
+	}
+
+	quality := opts.Quality
+	if quality <= 0 {
+		quality = 0.78
+	} else if quality < 0.3 {
+		quality = 0.3
+	} else if quality > 0.95 {
+		quality = 0.95
+	}
+
+	params := map[string]any{
+		"mode":    mode,
+		"width":   width,
+		"height":  height,
+		"quality": quality,
+	}
+	if opts.PlayerID > 0 {
+		params["playerId"] = opts.PlayerID
+	}
+	if opts.FOV > 0 {
+		params["fov"] = opts.FOV
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.vision.capture", params)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(rpcCtx.Err(), context.DeadlineExceeded) {
+			return nil, http.StatusGatewayTimeout, errors.New("vision capture timed out (3s): keep desktop window un-minimized")
+		}
+		return nil, http.StatusBadGateway, err
+	}
+
+	var res botVisionResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("invalid vision capture payload: %w", err)
+	}
+	if res.VisiblePlayers == nil {
+		res.VisiblePlayers = []map[string]any{}
+	}
+	return &res, http.StatusOK, nil
+}
+
+func (g *botAPIGateway) handleVisionGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var playerID uint32
+	if raw := strings.TrimSpace(q.Get("playerId")); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil || n == 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid playerId"})
+			return
+		}
+		playerID = uint32(n)
+	}
+	width, _ := strconv.Atoi(strings.TrimSpace(q.Get("width")))
+	height, _ := strconv.Atoi(strings.TrimSpace(q.Get("height")))
+	quality, _ := strconv.ParseFloat(strings.TrimSpace(q.Get("quality")), 64)
+
+	res, code, err := g.captureVision(r.Context(), botVisionOptions{
+		Mode:     q.Get("mode"),
+		PlayerID: playerID,
+		Width:    width,
+		Height:   height,
+		Quality:  quality,
+	})
+	if err != nil {
+		writeBridgeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(q.Get("format")), "json") {
+		writeBridgeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	jpegBytes, err := base64.StdEncoding.DecodeString(res.ImageBase64)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed decoding captured jpeg"})
+		return
+	}
+	visJSON, _ := json.Marshal(res.VisiblePlayers)
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Length", strconv.Itoa(len(jpegBytes)))
+	w.Header().Set("X-Vision-Mode", res.Mode)
+	w.Header().Set("X-Vision-Width", strconv.Itoa(res.Width))
+	w.Header().Set("X-Vision-Height", strconv.Itoa(res.Height))
+	w.Header().Set("X-Vision-Visible-Players", string(visJSON))
+	_, _ = w.Write(jpegBytes)
 }
 
 func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
