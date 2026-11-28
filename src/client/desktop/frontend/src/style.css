@@ -2017,7 +2017,7 @@ body.operation-mode .hud-bottom-left {
 }
 
 .hud-anim-chat.hud-open {
-  max-height: 36px;
+  max-height: 44px;
   margin-top: 7px;
   opacity: 1;
   visibility: visible;

@@ -36,6 +36,7 @@ import {
   VisionMode,
   VisionPlayerCandidate,
 } from "../bot/VisionCapture";
+import { createChatBubbleSprite } from "./chatBubble";
 
 interface NameTagHandle {
   sprite: THREE.Sprite;
@@ -116,43 +117,6 @@ function setNameTagSpeaking(tag: NameTagHandle, speaking: boolean): void {
   tag.speaking = speaking;
   drawNameTagCanvas(tag.canvas, tag.label, speaking);
   tag.texture.needsUpdate = true;
-}
-
-function createChatBubbleSprite(text: string): THREE.Sprite {
-  const canvas = document.createElement("canvas");
-  canvas.width = 512;
-  canvas.height = 128;
-  const ctx = canvas.getContext("2d")!;
-
-  const trimmed = text.length > 36 ? text.slice(0, 35) + "…" : text;
-  ctx.font = "600 26px 'Segoe UI', 'Microsoft YaHei', sans-serif";
-  const measured = Math.min(460, Math.max(120, ctx.measureText(trimmed).width + 44));
-  const x = (canvas.width - measured) / 2;
-
-  ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
-  ctx.beginPath();
-  ctx.roundRect(x, 22, measured, 68, 18);
-  ctx.fill();
-
-  // Small tail triangle
-  ctx.beginPath();
-  ctx.moveTo(246, 90);
-  ctx.lineTo(266, 90);
-  ctx.lineTo(256, 108);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = "#111827";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(trimmed, canvas.width / 2, 56, measured - 28);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
-  const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(2.4, 0.6, 1);
-  return sprite;
 }
 
 function disposeSprite(sprite: THREE.Sprite): void {
@@ -1196,17 +1160,20 @@ export class World {
 
   public showChatBubble(target: "local" | number, text: string): void {
     const now = performance.now();
-    const expiresAt = now + 5200;
+    const { sprite, durationMs } = createChatBubbleSprite(text);
+    const expiresAt = now + durationMs;
 
     if (target === "local") {
-      if (!this.localRoot) return;
+      if (!this.localRoot) {
+        disposeSprite(sprite);
+        return;
+      }
       if (this.localChatBubble) {
         this.localRoot.remove(this.localChatBubble.sprite);
         disposeSprite(this.localChatBubble.sprite);
       }
-      const sprite = createChatBubbleSprite(text);
       const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
-      sprite.position.set(0, baseY + 0.52, 0);
+      sprite.position.set(0, baseY + 0.22, 0);
       sprite.visible = this.cameraMode !== "first";
       this.localRoot.add(sprite);
       this.localChatBubble = { sprite, expiresAt };
@@ -1214,13 +1181,15 @@ export class World {
     }
 
     const remote = this.remotes.get(target);
-    if (!remote) return;
+    if (!remote) {
+      disposeSprite(sprite);
+      return;
+    }
     if (remote.chatBubble) {
       remote.root.remove(remote.chatBubble.sprite);
       disposeSprite(remote.chatBubble.sprite);
     }
-    const sprite = createChatBubbleSprite(text);
-    sprite.position.set(0, remote.nameTag.sprite.position.y + 0.52, 0);
+    sprite.position.set(0, remote.nameTag.sprite.position.y + 0.22, 0);
     remote.root.add(sprite);
     remote.chatBubble = { sprite, expiresAt };
   }
@@ -1393,6 +1362,7 @@ export class World {
         !this.isPointerLocked &&
         !this.lockAttemptInFlight &&
         e.code !== "Tab" &&
+        e.code !== "KeyT" &&
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey

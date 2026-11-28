@@ -286,6 +286,8 @@ let myIsAdmin = false;
 let myDisplayName = "";
 let myFullUuid = "";
 let hudMenuOpen = false;
+let chatInputOpen = false;
+let chatReturnToOperation = false;
 let tabListOpen = false;
 let savedCameraMode: CameraMode = readStoredCameraMode();
 const playerSeatMap = new Map<number, RoomPlayerEntry>();
@@ -1318,12 +1320,71 @@ async function loadBotStatus(syncInputs = false): Promise<BotRuntimeStatus | nul
   return st;
 }
 
+function isNoInWorldModalOpen(): boolean {
+  return (
+    modelLibraryModal.classList.contains("hidden") &&
+    roomCreateModal.classList.contains("hidden") &&
+    profileModal.classList.contains("hidden") &&
+    confirmModal.classList.contains("hidden") &&
+    botModal.classList.contains("hidden")
+  );
+}
+
+function defaultPointerHintText(menuOpen: boolean): string {
+  return menuOpen
+    ? "菜单已展开 · 按 T 聊天 · 按 ESC 或点击画面进入操作 · 按 Tab 查看玩家列表"
+    : "按 T 聊天 · 按 ESC 打开菜单 · 按 Tab 查看玩家列表 · 点击画面锁定视角 · 按 F5 切换视角";
+}
+
+function openQuickChat(): void {
+  if (!homeOverlay.classList.contains("hidden") || !isNoInWorldModalOpen()) return;
+  if (!hudMenuOpen && world.isOperationActive) {
+    chatReturnToOperation = true;
+  }
+  chatInputOpen = true;
+  chatForm.classList.add("hud-open");
+  document.body.classList.remove("operation-mode");
+  crosshair.classList.add("hidden");
+  pointerHint.classList.remove("hint-hidden");
+  pointerHint.textContent = "聊天输入中 · 按 Enter 发送 · 按 ESC 取消";
+  world.exitOperationMode();
+  chatInput.focus();
+  window.requestAnimationFrame(() => {
+    if (chatInputOpen && homeOverlay.classList.contains("hidden")) {
+      chatInput.focus();
+    }
+  });
+}
+
+function closeQuickChat(restoreOperation: boolean, waitForEscapeRelease = false): void {
+  const shouldRestore = restoreOperation && chatReturnToOperation;
+  chatInputOpen = false;
+  chatReturnToOperation = false;
+  if (document.activeElement === chatInput) {
+    chatInput.blur();
+  }
+  chatForm.classList.toggle("hud-open", hudMenuOpen);
+  pointerHint.textContent = defaultPointerHintText(hudMenuOpen);
+  if (
+    shouldRestore &&
+    !hudMenuOpen &&
+    homeOverlay.classList.contains("hidden") &&
+    (!botStatus?.active || botStatus.manualTakeover)
+  ) {
+    void world.enterOperationMode(undefined, waitForEscapeRelease);
+  }
+}
+
 function setHudMenuOpen(open: boolean): void {
   hudMenuOpen = open;
+  if (!open) {
+    chatInputOpen = false;
+    chatReturnToOperation = false;
+  }
   hudTopCenter.classList.toggle("hud-open", open);
   hudTopRight.classList.toggle("hud-open", open);
   hudBottomRight.classList.toggle("hud-open", open);
-  chatForm.classList.toggle("hud-open", open);
+  chatForm.classList.toggle("hud-open", open || chatInputOpen);
   botHudBar.classList.toggle("menu-offset", open);
   btnBotDisconnect.classList.toggle("menu-hidden", open);
 
@@ -1334,9 +1395,9 @@ function setHudMenuOpen(open: boolean): void {
       chatInput.blur();
     }
   }
-  pointerHint.textContent = open
-    ? "菜单已展开 · 按 ESC 或点击画面进入操作 · 按 Tab 查看玩家列表"
-    : "按 ESC 打开菜单 · 按 Tab 查看玩家列表 · 点击画面锁定视角 · 按 F5 切换视角";
+  if (!chatInputOpen) {
+    pointerHint.textContent = defaultPointerHintText(open);
+  }
 }
 
 function renderPlayerListOverlay(): void {
@@ -2187,7 +2248,7 @@ const world = new World(canvasRoot, {
     void bridge.saveCameraMode(mode);
   },
   onCanvasInteract() {
-    if (homeOverlay.classList.contains("hidden") && hudMenuOpen) {
+    if (homeOverlay.classList.contains("hidden") && (hudMenuOpen || chatInputOpen)) {
       setHudMenuOpen(false);
     }
   },
@@ -2198,22 +2259,17 @@ const world = new World(canvasRoot, {
     if (homeOverlay.classList.contains("hidden")) {
       if (operating) {
         setHudMenuOpen(false);
-      } else {
-        const noModal =
-          modelLibraryModal.classList.contains("hidden") &&
-          roomCreateModal.classList.contains("hidden") &&
-          profileModal.classList.contains("hidden") &&
-          confirmModal.classList.contains("hidden") &&
-          botModal.classList.contains("hidden");
-        if (noModal) {
-          setHudMenuOpen(true);
-        }
+      } else if (chatInputOpen) {
+        chatForm.classList.add("hud-open");
+        chatInput.focus();
+      } else if (isNoInWorldModalOpen()) {
+        setHudMenuOpen(true);
       }
     }
   },
 });
 
-// Push-to-Talk (V), R seat reset, Tab player list & global Escape HUD menu/modals
+// Push-to-Talk (V), Quick Chat (T), R seat reset, Tab player list & global Escape HUD menu/modals
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!confirmModal.classList.contains("hidden")) {
@@ -2255,6 +2311,10 @@ window.addEventListener("keydown", (e) => {
     }
     if (homeOverlay.classList.contains("hidden")) {
       e.preventDefault();
+      if (chatInputOpen) {
+        closeQuickChat(true, true);
+        return;
+      }
       if (e.repeat || performance.now() - world.lastUnlockTimestamp < 200) {
         return;
       }
@@ -2278,10 +2338,7 @@ window.addEventListener("keydown", (e) => {
   }
 
   const inWorld = homeOverlay.classList.contains("hidden");
-  const noModal =
-    modelLibraryModal.classList.contains("hidden") &&
-    roomCreateModal.classList.contains("hidden") &&
-    profileModal.classList.contains("hidden");
+  const noModal = isNoInWorldModalOpen();
 
   if (e.code === "Tab" && inWorld && noModal) {
     e.preventDefault();
@@ -2289,6 +2346,14 @@ window.addEventListener("keydown", (e) => {
       tabListOpen = true;
       renderPlayerListOverlay();
       playerListOverlay.classList.add("hud-open");
+    }
+    return;
+  }
+
+  if (e.code === "KeyT" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (inWorld && noModal) {
+      e.preventDefault();
+      openQuickChat();
     }
     return;
   }
@@ -2888,10 +2953,19 @@ chkLoopback.addEventListener("change", () => {
 chatForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = chatInput.value.trim();
-  if (!text) return;
+  if (!text) {
+    if (chatInputOpen) {
+      closeQuickChat(true);
+    }
+    return;
+  }
   chatInput.value = "";
   await bridge.sendChat(text);
-  chatInput.blur();
+  if (chatInputOpen) {
+    closeQuickChat(true);
+  } else {
+    chatInput.blur();
+  }
 });
 
 // Bot Automation Modal & Window Toggle
