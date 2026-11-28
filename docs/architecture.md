@@ -1,8 +1,8 @@
-# VRM 联机服务端与客户端 — 系统架构设计（v1.0）
+# VRM 联机服务端与客户端 — 系统架构设计（v2.0）
 
 > 本文档描述当前已落地的系统分层、模块职责、技术选型与目录结构。
-> 配合文档：[项目说明 (README)](../README.md) | [通信协议规范](protocol.md) | [开发计划归档](archive/dev-plan.md)
-> 架构核心：**服务端与客户端均以纯 Go 核心库驱动（`CGO_ENABLED=0`）**，全平台统一 **单端口 `HTTP + WebSocket`（默认 `:25545`）**，开箱即用、零证书收敛加密、桌面端与无头端高度复用客户端 Go 代码。
+> 配合文档：[项目说明 (README)](../README.md) | [通信协议规范](protocol.md) | [第二阶段归档计划](archive/dev-plan-v2.md) | [第一阶段归档计划](archive/dev-plan.md)
+> 架构核心：**服务端与客户端均以纯 Go 核心库驱动（`CGO_ENABLED=0`）**，全平台统一 **单端口 `HTTP + WebSocket`（默认 `:25545`）**，支持独立开服与客户端进程内零重复缓存开房。
 
 ---
 
@@ -10,21 +10,23 @@
 
 1. **轻量、纯 Go、零 CGO（服务端与客户端核心）**
    * 服务端核心（`src/server/core`）与客户端核心（`src/client/core`）均不依赖 UI 框架与 C 库（`CGO_ENABLED=0`）。
-   * 服务端已提供符合 `gomobile bind` 约束的嵌入式外观包（`src/server/mobile`），可直接内嵌至 Android / PICO XR 客户端实现端内开房。
-   * 客户端核心（`src/client/core`）被 **Desktop 客户端（MyGo WebUI）** 与 **Headless 机器人（AI / 压测）** 直接复用，网络、加密、VRM 缓存、协议编解码与局域网发现只维护一套 Go 代码。
-2. **双形态服务端外壳**
-   * **桌面管理端（`bin/vrm-server-ui.exe`）**：基于 [MyGo Native UI](https://mygo.run/zh)（`-H=windowsgui` 无控制台黑框），GPU 原生渲染，提供启停/重启、可视化 `config.json` 编辑、房间与在线玩家监控、实时流量/缓存指标、分级日志与一键清理闲置缓存。
-   * **无头/嵌入式入口**：命令行入口（`src/server/cmd/headless`）与移动端嵌入层（`src/server/mobile`）。
+   * 服务端提供符合 `gomobile bind` 约束的嵌入式外观包（`src/server/mobile`），支持 Android / PICO XR 端内开房。
+   * 客户端核心（`src/client/core`）被 **Desktop 客户端（MyGo WebUI）** 与 **Headless 机器人（AI / 压测）** 直接复用，只维护一套网络、加密、缓存、配置与局域网发现代码。
+2. **多形态服务端宿主与目录隔离**
+   * 输出严格拆分为 **`bin/server/`** 与 **`bin/client/`**，防止独立服务端与客户端在同一目录下混用配置和缓存目录。
+   * **桌面管理端（`bin/server/vrm-server-ui.exe`）**：基于 MyGo Native UI（`-H=windowsgui` 无控制台黑框），GPU 原生渲染，提供启停/重启、可视化配置编辑（含 `defaultRoomLayout` 与 `adminUuids`）、房间玩家监控与 **一键设为/取消管理员**、实时包速率/带宽指标、日志过滤与一键清理闲置缓存。
+   * **客户端内置服务端（`src/client/desktop/embedded_server.go`）**：桌面客户端进程内复用 `server/core` + `server/transport`，一键启动本地/局域网房间，自动授予房主管理员权限，并通过 `LocalPlainAvatarProvider` 零重复复用房主本地明文 VRM 模型库。
 3. **类 Minecraft 开服体验（单端口、零证书加密）**
-   * 服务端单文件启动，首次运行自动生成 `config.json`，**仅需映射 1 个 TCP 端口（默认 `:25545`）** 即可联机，可选开启同端口 **UDP `:25545`** 局域网自动发现与可选外部 TLS 证书。
-   * 默认启用 **零证书应用层加密（X25519 ECDH + 可选房间密码 HMAC 校验 + AES-256-GCM）**，无需域名与 SSL 证书即可端到端加密聊天与语音；VRM 模型采用 **收敛加密（Convergent Encryption）**，服务端硬盘仅存密文且支持跨重启/跨房间 100% 秒传去重。
-4. **Desktop 客户端架构（MyGo WebUI + `client/core` + Three.js）**
-   * 使用 MyGo WebUI 跨平台桌面窗口（`-H=windowsgui`、`BackgroundThrottling: ThrottlingOff`、`Autoplay: AutoplayAllow`、自动授予麦克风权限），规避普通浏览器的 CORS、非 HTTPS 禁麦与存储容量限制。
-   * **Go 层（`src/client/core` + `src/client/desktop/bridge.go`）**：负责多玩家档案持久化（`client_config.json`）、网络通信、X25519/AES 加解密、本地明文 VRM 缓存、局域网扫描与本机回环 HTTP+WS 桥接。
-   * **WebView 前端（Three.js + `@pixiv/three-vrm@3.6.0` + `@pixiv/three-vrm-animation@3.6.0`）**：负责 3D 渲染、VRM 0.x/1.0 加载与形态键绑定修复、固定 60 Hz SpringBone 动态骨物理、VRMA 动画与 25Hz 标准 VMC/OSC 骨骼表情同步、游戏式 Pointer Lock / `F5` 第一人称视角、AudioWorklet 语音采集与 3D HRTF 空间播放、表情与口型调试面板。
-5. **多房间与持久化 UUID 身份模型**
-   * 启动时自动创建 **公共大厅（`roomId = 0`）**，支持运行时动态创建/切换自定义房间（`roomId >= 1`，每房独立 AES-256 房间密钥，空房自动回收）。
-   * 玩家以客户端生成的持久化 **UUIDv4** 作为服务端唯一身份标识，同 UUID 重复登录时自动顶掉旧会话。
+   * 单端口（默认 TCP/UDP `:25545`）统一承载 HTTP REST、WebSocket、UDP 局域网发现与可选 TLS。
+   * 默认启用 **零证书应用层加密（X25519 ECDH + 可选房间密码 HMAC 校验 + AES-256-GCM）** 与 **v2 收敛加密 VRM 模型分发**，服务端磁盘只存密文且 100% 命中 `HEAD` 秒传。
+4. **桌面客户端架构（MyGo WebUI + `client/core` + Three.js）**
+   * **Go 壳与回环 Bridge（`src/client/desktop/main.go` + `bridge.go`）**：以本机回环 HTTP + WS 桥接连接 Go 网络核心、原生 `.vrm` 多选文件框、多服务器并发 ping、内置服务端启停与 `client_config.json`（档案、模型库、服务器收藏、内置服配置、视角偏好 `cameraMode`）。
+   * **WebView 前端（Three.js + `@pixiv/three-vrm@3.6.0` + `@pixiv/three-vrm-animation@3.6.0`）**：
+     * 经典 macOS 暗黑材质 UI（零 `backdrop-filter`），启动进入 Minecraft 风格大厅主页，局内采用隐藏式 ESC 菜单 + Tab 玩家列表 HUD 与平滑位移动画。
+     * 独立数据驱动角色动画引擎（`frontend/src/vrm/animations/`）：从 `characterAnimations.json` 加载全部姿态、4 套手型指节曲线与跨状态过渡参数，驱动待机/走/跑/跳/蹲/趴及平滑混切；叠加 60 Hz 固定步长 SpringBone 物理、25 Hz VMC/OSC 同步与 3D 空间语音。
+5. **标准化座位空间与持久化 UUID 身份模型**
+   * 共享协议 `src/shared/protocol/seating.go` 与前端 `scene/seating.ts` 共用确定性几何算法，支持 **`Round`（直径 3.75 m，12 点位屏占 + `#1~#7` 围坐面朝圆心）** 与 **`Side by side`（间距 0.96 m 平行面向 `-Z`）**。
+   * 玩家以持久化 **UUIDv4** 跨会话识别，入房分配最小空座与权威初始位，支持空座点选、管理员切换全员布局与 `R` 键回座重置。
 
 ---
 
@@ -36,13 +38,14 @@ flowchart TD
         SUI["MyGo Native UI\n(src/server/cmd/desktop)"]
         SCLI["Headless CLI\n(src/server/cmd/headless)"]
         SEMB["Android / PICO 嵌入层\n(src/server/mobile)"]
+        CEMB["桌面客户端内置服务端\n(embedded_server.go · 房主自动管理员)"]
     end
 
     subgraph ServerCore["服务端核心 (src/server/core — Pure Go)"]
-        RM["RoomManager (大厅 0 + 多房间)"]
-        SYNC["Realtime Router (坐标 / VMC 广播)"]
+        RM["RoomManager (大厅 0 + 座位/布局 + Admin)"]
+        SYNC["Realtime Router (Transform / VMC 广播)"]
         VOICE["Voice Relay (密文转发 + 距离裁剪)"]
-        AVATAR["AvatarStore (SHA-256 密文缓存 + LRU/TTL)"]
+        AVATAR["AvatarStore (密文缓存 + LocalPlainProvider 零重复)"]
         SEC["Crypto & Auth (X25519 / 房间密码)"]
     end
 
@@ -52,16 +55,16 @@ flowchart TD
         UDP["UDP LAN 发现 (:25545)"]
     end
 
-    subgraph ClientCore["客户端 Go 核心库 (src/client/core — 共享复用)"]
-        CC_NET["WS / HTTP 客户端 & 心跳重连"]
+    subgraph ClientCore["客户端 Go 核心库 (src/client/core — Pure Go)"]
+        CC_NET["WS / HTTP 客户端 & 心跳"]
         CC_SEC["X25519 + AES-256-GCM + 收敛加解密"]
-        CC_CACHE["本地明文 VRM 缓存 (按 plainHash 去重)"]
-        CC_CFG["多档案配置库 (client_config.json)"]
+        CC_CACHE["本地明文 VRM 缓存 (plainHash / 外链直读)"]
+        CC_CFG["ClientProfileStore (档案 / 模型库 / 服务器 / 视角偏好)"]
         CC_DISC["局域网 UDP 扫描"]
     end
 
     subgraph ClientApps["客户端应用层"]
-        DESKTOP["Desktop 客户端 (Type 2)\nMyGo WebUI + 本机回环 Bridge + Three.js\n(VRM/VRMA · 60Hz 动态骨 · VMC · 3D 语音 · 表情调试)"]
+        DESKTOP["Desktop 客户端 (Type 2)\nMyGo WebUI + 本机回环 Bridge + Three.js\n(MC大厅 · 数据驱动动画 · 60Hz 动态骨 · VMC · 3D语音)"]
         HEADLESS["Headless 机器人 (Type 0)\nsrc/client/headless (vrm-bot.exe)"]
         XR["XR 客户端 (Type 1 — 协议兼容)\nAndroid / PICO"]
     end
@@ -69,12 +72,14 @@ flowchart TD
     SUI --> ServerCore
     SCLI --> ServerCore
     SEMB --> ServerCore
+    CEMB --> ServerCore
     ServerCore <--> Gateway
 
     Gateway <-->|"单端口 HTTP + WS + UDP (:25545)"| ClientCore
     Gateway <-->|"同协议 HTTP + WS (:25545)"| XR
 
     DESKTOP <-->|"本机回环 HTTP + WS Bridge"| ClientCore
+    DESKTOP ---|"共享明文索引"| CEMB
     HEADLESS --> ClientCore
 ```
 
@@ -82,63 +87,47 @@ flowchart TD
 
 ## 3. 服务端核心模块设计
 
-### 3.1 生命周期与嵌入接口（`src/server/core`）
-* `NewServer(cfg Config) *Server`
-* `Start(ctx context.Context) error` / `Stop() error`
-* `GetStatus() ServerStatus`（运行状态、运行时长、监听地址、在线人数、房间数、收发包与字节计数、丢帧数）
-* `ListRooms() []RoomSnapshot`（房间 ID、名称、容量与成员列表，含 UUID、昵称、客户端类型、AvatarHash、加入时间）
-* `CreateRoom(name string, maxPlayers int)` / `SwitchRoom(playerID, roomID uint32)`
-* `SubscribeEvents() (uint64, <-chan DebugEvent)`（供 MyGo Native UI 与 CLI 实时消费系统、房间、鉴权与缓存日志）
+### 3.1 生命周期、房间与管理员控制（`src/server/core`）
+* `NewServer(cfg Config) *Server` / `StartWithHost(ctx, hostUUID)` / `Stop() error`。
+* **默认公共大厅与自定义房间**：不可销毁的 `RoomID = 0`（默认 `MaxPlayers = 7`、`LayoutType = Round`），每房持有独立 32 字节 AES-256 `roomKey` 与座位占用表；支持 `SelectSeat` 调整空座与 `UpdateRoomLayout` 切换布局。
+* **管理员权限与持久化**：配置字段 `adminUuids` 与运行时 `SetPlayerAdmin(uuid, isAdmin)` 统一控制权限；仅管理员允许执行 `room_layout_update`（非管理员返回 `FORBIDDEN`），权限变更通过 `player_role_updated` 实时广播到房间。
 
-### 3.2 房间与玩家管理
-* **公共大厅与自定义房间**：启动时自动初始化不可销毁的 `RoomID = 0`（`"Public Lobby"`）；每个房间持有独立的 32 字节随机 AES-256 `roomKey`，自定义房间在最后一位成员离开后自动回收。
-* **玩家类型枚举（`clientType`）**：`0 = Headless`、`1 = XR`、`2 = Desktop`。
-* **玩家身份与会话**：持久化 `UUID`（UUIDv4）作为跨会话唯一标识（重复登录自动踢出旧连接）；同时分配连接期 `PlayerID`（`uint32`）用于 12 字节二进制帧紧凑寻址。
+### 3.2 实时转发与慢客户端保护
+* **零解码转发**：覆写二进制包头 `PlayerID` 后广播至同房其余成员；支持 `VoiceMaxDistance` 空间语音距离裁剪。
+* **双队列隔离**：每个连接分离可靠信令通道与可丢弃实时帧缓冲，防止慢客户端拖慢房间广播。
 
-### 3.3 实时转发与慢客户端保护
-* **零解码转发**：服务端覆写二进制包头中的 `PlayerID` 为发送者真实 ID 后广播给同房间其他成员；支持按 `VoiceMaxDistance` 对语音帧执行空间距离裁剪。
-* **双队列隔离**：每个玩家连接独立维护**可靠信令发送通道**与**可丢弃实时帧缓冲**，弱网或慢客户端仅丢弃旧实时帧，绝不阻塞房间广播循环。
+### 3.3 VRM 模型缓存服务与零重复索引（`AvatarStore`）
+* 支持可选 `LocalPlainAvatarProvider`：内置服务端在 `HEAD`/`GET` 查询时直接索引房主本地明文/外链 `.vrm` 并内存流式收敛加密写出，不在内置服务缓存目录重复落盘密文。
+* 远端上传的模型统一按 `./cache/avatars/<blobHash>.vrm` 密文持久化，受单文件上限（100 MB）、总容量 LRU（2 GB）、TTL 过期（7 天）与 UI「清理闲置缓存」协同治理。
 
-### 3.4 VRM 模型缓存服务（`AvatarStore`）
-* 磁盘目录默认 `./cache/avatars/<blobHash>.vrm`，流式落盘同时校验 SHA-256 与单文件大小上限（默认 100 MB）。
-* **收敛加密去重**：客户端用明文 SHA-256 确定性派生的密钥与 IV 加密 VRM，使同一份 VRM 在不同玩家、不同房间、甚至服务端重启后始终生成相同的 `blobHash`，100% 命中 `HEAD` 秒传，服务端硬盘全程仅保存密文。
-* **三重缓存治理**：
-  1. **LRU 容量淘汰**：超过总上限（默认 2 GB）自动按最近访问时间淘汰未在线使用的模型。
-  2. **TTL 自动过期**：配置 `avatarCacheTtlDays`（默认 7 天，`0` 表示不过期），启动时及运行期每 10 分钟自动清理过期且无人穿戴的模型（缓存命中时同步刷新文件 `mtime`）。
-  3. **手动一键清理**：服务端 UI 提供「清理闲置缓存」按钮（`PurgeUnused`），安全保护当前在线玩家穿戴的模型并释放其余闲置文件。
-
-### 3.5 MyGo Native UI 管理端（`src/server/cmd/desktop`）
-纯 Go 原生 GPU 渲染，包含顶部常驻状态区与 3 个功能标签页：
-1. **顶部控制栏 + 4 张实时指标卡片**：启动/停止/重启、状态与运行时长、缓存的本机局域网地址一键复制、在线玩家数、实时包速率（pkt/s）、实时带宽（KB/s）与丢帧数、VRM 磁盘缓存数量与体积（服务停止时亦准确显示）。
-2. **房间与玩家页**：实时列出各房间在线成员的 UUID、昵称（含 `#ID`）、客户端类型、VRM Hash 与加入时间。
-3. **服务器配置页**：编辑服务器名、纯数字监听端口（自动映射为 `:port`）、最大人数、房间密码、TLS 证书/私钥路径、局域网 UDP 发现开关、VRM 缓存目录/单文件上限/总上限/过期天数、语音最大距离、心跳超时，支持「仅保存配置」「保存并重启服务」与「清理闲置缓存」。
-4. **调试与日志页**：按级别（全部 / Info / Warn / Error / Debug）筛选与清空事件日志流。
+### 3.4 MyGo Native UI 管理端（`src/server/cmd/desktop`）
+纯 Go GPU 渲染管理台包含顶部控制区 + 3 个标签页：
+1. **顶部控制栏与指标卡**：启停/重启、局域网地址复制、在线人数、包速率（pkt/s）、带宽（KB/s）、丢帧数、磁盘缓存体积。
+2. **房间与玩家页**：实时查看房间布局（`Round` / `Side by side`）、成员座位 `#N`、管理员标识、UUID、客户端类型、VRM Hash，支持一键 **设为管理员 / 取消管理员**。
+3. **服务器配置与日志页**：配置名称、纯数字端口、上限人数、默认布局、管理员 UUID、房间密码、TLS、LAN 发现、缓存参数与实时分级日志筛选。
 
 ---
 
 ## 4. 客户端共享核心与 Desktop 端架构
 
 ### 4.1 共享 Go 客户端核心（`src/client/core`）
-* **连接与多房间管理**：支持 `host:port` / `http(s)://` / `ws(s)://` 地址规范化、X25519 + 房间密码握手、5 秒心跳与 RTT 计算、动态建房与切房。
-* **收敛加解密与明文本地缓存（`avatar_cache.go`）**：
-  * 本地 `cache/client_avatars/` 统一按 `plainHash` 仅保存一份**明文 VRM**，不再落盘冗余密文副本。
-  * 上传时在内存中做收敛加密并仅向服务端执行 `HEAD -> PUT`。
-  * 接收他人 `avatar_updated` 时先用当前 `roomKey` 解封出 `plainHash`：若本地明文缓存已命中则**零下载直接加载**；未命中时下载密文到内存校验解密并按 `plainHash` 写盘。
-* **多玩家档案持久化（`config.go`）**：`client_config.json` 以 `ClientProfileStore` 保存多个玩家档案（`uuid`、`name`、`lastServerAddr`、`avatarPlainHash`、`avatarFileName`），支持新建、切换、删除与自动保存。
-* **局域网发现（`discovery.go`）**：向目标 UDP 端口（默认 `25545`）发送局域网广播与本机回环探测，收集在线服务端列表。
+* **配置商店（`ClientProfileStore` -> `client_config.json`）**：
+  * `profiles[]` + `activeUuid`（多角色档案）。
+  * `models[]`（独立 VRM 模型库，记录 `sourcePath` 原路径引用，列表移除绝不删盘）。
+  * `servers[]`（收藏服务器列表）与 `embeddedServer`（内置服设置）。
+  * `cameraMode`（`"third"` / `"first"` 视角偏好持久化）。
+* **本地明文缓存与外链解析（`avatar_cache.go`）**：按 `plainHash` 在 `cache/client_avatars/` 去重存明文，并与模型库 `sourcePath` 共用索引，支持收敛加解密上传与零下载本地命中。
 
 ### 4.2 Desktop 客户端（`src/client/desktop` — MyGo WebUI + Three.js）
-* **本机回环 Bridge（`bridge.go`）**：Go 壳在 `127.0.0.1:<随机空闲端口>` 启动轻量 HTTP + WebSocket 回环服务：
-  * HTTP 接口承载配置档案管理、连接/断开、局域网扫描、房间切换、聊天发送、VRM 上传/恢复与解密直出（零 Base64 序列化开销）。
-  * WebSocket `/bridge/ws` 双向透传高速二进制帧（坐标 / VMC / 语音）与服务端信令事件。
-* **WebView 前端模块（`frontend/src/`）**：
-  * **VRM 与 VMC 引擎（`vrm/VrmAvatar.ts`, `vrm/oscVmc.ts`）**：
-    * 兼容 VRM 0.x 与 VRM 1.0：自动 `rotateVRM0`、统一规范 VRM 1.0 骨骼坐标系（处理 VRM 0.x 归一化骨骼 X/Z 翻转）、加载时修复 `@pixiv/three-vrm` 对多子网格 VRM 0.x 丢弃形态键绑定及空 `blendShapeGroups` 模型的形态键回退匹配。
-    * **固定 60 Hz SpringBone 动态骨物理**：将动态骨从浮动渲染帧率剥离，使用固定 `1/60s` 累加器 + 渲染帧四元数 `slerp` 插值，自动去重重叠关节并在模型朝向/位置初始化后重置尾部状态。
-    * 支持导入 `.vrma` 动画（播放/暂停/停止），无动画时提供程序化待机/行走/自动眨眼，以 25 Hz 打包标准 OSC 1.0 `#bundle` 同步全部骨骼与活跃表情。
-  * **3D 场景与相机控制（`scene/World.ts`）**：点击画面进入 Pointer Lock 自由转视角（`ESC` 释放），`F5` 切换第一/第三人称（仅对本地模型启用 `VRMFirstPerson` 隐藏头部，使用静态眼高防止呼吸动画引起镜头抖动），支持 WASD 移动、Shift 疾跑、Space 跳跃与头顶 3D 聊天气泡。
-  * **语音与口型系统（`audio/VoiceManager.ts`, `audio/voiceCodec.ts`）**：内联 `AudioWorklet` 采集重采样至 16kHz 20ms `PCM16`，支持音频输入设备枚举与热切换、VAD（可调阈值 + 尾音保持）/ PTT（按住 `V`）/ 静音 / 耳返自测、远端 3D HRTF `PositionalAudio` 与 `aa` 口型驱动。
-  * **表情组与口型调试面板**：默认隐藏、按钮一键呼出，实时显示麦克风状态 / RMS / VAD 尾音 / 口型输出与可调增益阈值，并提供当前模型全部预设与自定义表情滑条（拖动即时覆盖并通过 VMC 同步）。
+* **本机回环 Bridge（`bridge.go`）**：
+  * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）以及连接/房间/座位/聊天/VRM 透传。
+* **WebView 前端核心模块（`frontend/src/`）**：
+  * **数据驱动动画引擎（`vrm/animations/`）**：`characterAnimations.json` 定义 10 种状态（`idle` / `walk` / `run` / `jumpStart` / `jumpAir` / `land` / `crouchIdle` / `crouchWalk` / `proneIdle` / `proneCrawl`）、4 套全 30 骨骼指节手型（`relaxed` / `fist` / `open` / `flat`）及跨状态过渡耗时表，`CharacterAnimator.ts` 负责状态决策、步态相位连续保持与 Smoothstep 四元数交叉渐变。
+  * **VRM 与 VMC 引擎（`vrm/VrmAvatar.ts`, `vrm/oscVmc.ts`）**：兼容 VRM 0.x/1.0、形态键修复、60 Hz SpringBone 固定步长插值、VRMA 播控，以及 25 Hz 标准 OSC 1.0 VMC 全身骨骼与表情同步。
+  * **3D 场景与 0ms 视角操控（`scene/World.ts`, `scene/seating.ts`）**：
+    * 在地面直接绘制圆环、`#1~#7` 方向对齐贴花与 12 点「屏占 Screen」焦点标记，支持 `R` 键回座、点选空座、`C` 蹲下、`Z` 趴下与 `F5` 第一/三人称切换（第一人称蹲/趴隐藏本地身体、疾跑平滑前移相机至 `0.28m`）。
+    * 使用 `operationActive` 零延迟操作态结合延后 `keyup` 申请硬件 Pointer Lock，消除 WebView2 约 1.25 秒 ESC 解锁冷却延迟及连续点击 UI 后的重复触发问题。
+  * **语音与调试系统（`audio/VoiceManager.ts`）**：内联 `AudioWorklet`（16kHz 20ms PCM16）、VAD/PTT（`V`）/静音/耳返、3D HRTF `PositionalAudio`、声控 `aa` 口型与调试面板。
 
 ---
 
@@ -150,32 +139,40 @@ VRMLanServer/
 ├── README.md                           # 项目简介、快速开始与使用指南
 ├── go.mod / go.sum                     # 统一根 Go Module（CGO_ENABLED=0）
 ├── scripts/
-│   └── build.ps1                       # 一键构建前端与全部 4 个 Go 可执行文件
+│   └── build.ps1                       # 一键构建前端并分别输出至 bin/server/ 与 bin/client/
 ├── docs/
 │   ├── architecture.md                 # 系统架构设计（本文档）
 │   ├── protocol.md                     # 通信协议规范
 │   └── archive/
-│       └── dev-plan.md                 # 历史开发计划与里程碑归档
+│       ├── dev-plan.md                 # 第一阶段开发计划归档（v1.0）
+│       └── dev-plan-v2.md              # 第二阶段开发计划归档（v2.0）
 └── src/
     ├── shared/
-    │   ├── protocol/                   # 共享协议定义（JSON 信令、12B 二进制帧、UUID、常量）
-    │   └── crypto/                     # 纯 Go 加密库（X25519、HMAC 密码校验、AES-256-GCM、收敛加密）
+    │   ├── protocol/                   # 共享协议定义（信令、12B 二进制帧、UUID、seating.go 几何）
+    │   └── crypto/                     # 纯 Go 加密库（X25519、HMAC、AES-256-GCM、收敛加密与文件流哈希）
     ├── server/
-    │   ├── core/                       # 纯 Go 服务端核心（Config、Server、Room、Player、AvatarStore）
+    │   ├── core/                       # 纯 Go 服务端核心（Config、Server、Room、Player、AvatarStore、Admin）
     │   ├── transport/                  # 单端口 HTTP + WebSocket 网关与同端口 UDP 局域网发现
     │   ├── mobile/                     # Android / PICO gomobile 嵌入式服务端封装
     │   └── cmd/
     │       ├── desktop/                # MyGo Native UI 桌面服务端（vrm-server-ui.exe）
     │       └── headless/               # 命令行无头服务端（vrm-server.exe）
     └── client/
-        ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛加解密、明文缓存、多档案、LAN 发现）
+        ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛缓存、多档案/模型/服务器、LAN 发现）
         ├── headless/                   # Headless AI / 压测机器人客户端（vrm-bot.exe）
         └── desktop/                    # MyGo WebUI 桌面客户端（vrm-client-desktop.exe）
-            ├── main.go / bridge.go     # MyGo 窗口配置与本机回环 HTTP + WS Bridge
+            ├── main.go                 # MyGo 窗口与权限初始化
+            ├── bridge.go               # 本机回环 HTTP + WS Bridge 与原生文件选择
+            ├── embedded_server.go      # 客户端内嵌服务端宿主与零重复明文索引提供方
             └── frontend/               # Vite + TypeScript + Three.js + @pixiv/three-vrm
                 └── src/
-                    ├── bridge/         # BridgeClient 与协议编解码
-                    ├── vrm/            # VrmAvatar、形态键修复、60Hz SpringBone、OSC/VMC 编解码
+                    ├── main.ts         # MC 风格主页大厅、隐藏式 HUD、弹窗与状态联动
+                    ├── style.css       # 经典 macOS 暗黑材质与滑入动画（零 backdrop-filter）
+                    ├── bridge/         # BridgeClient 与协议类型/编解码
+                    ├── vrm/
+                    │   ├── VrmAvatar.ts    # VRM 加载、形态键修复、60Hz SpringBone、OSC 采样
+                    │   ├── oscVmc.ts       # OSC 1.0 #bundle / VMC 编解码
+                    │   └── animations/     # characterAnimations.json、types.ts、CharacterAnimator.ts
                     ├── audio/          # VoiceManager（AudioWorklet/VAD/PTT/3D 音频）与 PCM16 编解码
-                    └── scene/          # Three.js 世界场景、Pointer Lock 与第一/第三人称相机
+                    └── scene/          # World.ts（0ms 操控/蹲趴跳/相机）与 seating.ts（座位几何）
 ```

@@ -1,7 +1,7 @@
-# VRM 联机服务端 — 通信协议规范（v1.0）
+# VRM 联机服务端 — 通信协议规范（v2.0）
 
 > 本文档定义服务端与所有客户端（Desktop / Headless / XR）之间的统一通信协议。
-> 配合文档：[项目说明 (README)](../README.md) | [系统架构设计](architecture.md) | [开发计划归档](archive/dev-plan.md)
+> 配合文档：[项目说明 (README)](../README.md) | [系统架构设计](architecture.md) | [第二阶段归档计划](archive/dev-plan-v2.md) | [第一阶段归档计划](archive/dev-plan.md)
 > 全平台统一采用 **单端口 `HTTP + WebSocket`（默认 `:25545`）**，一套协议、零重复维护。
 
 ---
@@ -12,12 +12,12 @@
 
 | 路径 / 通道 | 承载方式 | 用途 | 特点 |
 | :--- | :--- | :--- | :--- |
-| `GET /ws` -> **Text Frame** | WebSocket JSON | 握手（含 UUID 与密钥交换）、成员进退房、多房间创建/切换、VRM 更新通知、文本聊天、心跳 | 有序、可靠 |
+| `GET /ws` -> **Text Frame** | WebSocket JSON | 握手（UUID 与密钥交换）、成员进退房、多房间/座位/布局/管理员信令、VRM 更新、聊天、心跳 | 有序、可靠 |
 | `GET /ws` -> **Binary Frame** | WebSocket 二进制 | 角色世界坐标、标准 VMC/OSC 骨骼与形态键、语音流 | 紧凑、零 JSON 开销、慢客户端可丢弃旧帧 |
-| `HEAD/PUT/GET /api/v1/avatars/{hash}` | HTTP REST | VRM 模型基于 SHA-256 的去重查询、上传与下载（支持收敛加密密文缓存） | 独立连接、不阻塞实时 WS 通道 |
-| `GET /api/v1/rooms` | HTTP REST | 获取当前所有房间列表及在线人数 | 供客户端刷新房间列表 |
-| `POST /api/v1/rooms` | HTTP REST | 创建新自定义房间（`{"name": "...", "maxPlayers": 32}`） | 返回新建的 `RoomInfo` |
-| `GET /api/v1/health` | HTTP REST | 健康检查、服务端名称/版本、是否启用密码与在线人数 | 探测服务器可达性 |
+| `HEAD/PUT/GET /api/v1/avatars/{hash}` | HTTP REST | VRM 模型基于 SHA-256 的去重查询、上传与下载（支持收敛加密与本地明文流加密直出） | 独立连接、不阻塞实时 WS 通道 |
+| `GET /api/v1/rooms` | HTTP REST | 获取当前所有房间列表（含布局类型与在线人数） | 供客户端刷新房间列表 |
+| `POST /api/v1/rooms` | HTTP REST | 创建自定义房间（`{"name": "...", "maxPlayers": 7, "layoutType": 0}`） | 返回新建的 `RoomInfo` |
+| `GET /api/v1/health` | HTTP REST | 健康检查、服务端名称/版本、是否启用密码与在线人数 | 供客户端主页并发探测服务器状态 |
 | `UDP :25545`（可选） | UDP 广播 | 局域网免输 IP 自动发现（`VRM_LAN_DISCOVER_V1`） | 与 TCP 同端口互不冲突 |
 
 ---
@@ -31,19 +31,23 @@
 | `1` | `XR` | XR 设备客户端（如 Android / PICO） |
 | `2` | `Desktop` | 桌面 MyGo WebUI 客户端（`vrm-client-desktop`） |
 
-### 2.2 玩家身份（`uuid` 与 `playerId`）
+### 2.2 玩家身份与管理员（`uuid`、`playerId`、`isAdmin`）
 * `uuid`：客户端持久化保存的标准 UUIDv4（小写连字符格式），作为服务端跨会话唯一玩家标识；若同一 `uuid` 重复登录，服务端自动踢出旧连接（原因 `duplicate_login`）并接管会话。
 * `playerId`（`uint32`）：单次连接由服务端自增分配，用于 12 字节二进制帧紧凑寻址。
+* `isAdmin`（`bool`）：由服务端 `config.json` 的 `adminUuids`、客户端内置服务端房主自动授权或服务端 UI 运行时授权决定；仅管理员可切换房间座位布局（`room_layout_update`）。
 
-### 2.3 房间 ID（`roomId`）
+### 2.3 房间 ID（`roomId`）与坐标系约定
 * `roomId = 0`：系统内置的**公共大厅（Public Lobby）**，常驻且不可销毁。
 * `roomId >= 1`：用户动态创建的自定义房间，每个房间拥有独立的 32 字节 AES-256 房间密钥，房间清空后自动回收。
+* 统一采用 **右手坐标系（Y 轴向上，+Z 向前，单位：米）**，与 Three.js 和 VRM 1.0 保持一致；VRM 0.x 与未来左手坐标系端在客户端边界统一做轴系转换。
 
-### 2.4 坐标系约定
-* 统一采用 **右手坐标系（Y 轴向上，+Z 向前，单位：米）**，与 Three.js 和 VRM 1.0 保持一致：
-  * `Position`: `(x, y, z)`
-  * `Rotation`: 四元数 `(qx, qy, qz, qw)`
-* VRM 0.x 客户端在收发 VMC 归一化骨骼数据时会在边界统一转换为规范 VRM 1.0 坐标系；未来接入左手坐标系引擎（如 Unity/PICO）时由客户端边界统一做手性转换。
+### 2.4 房间座位布局（`layoutType` & `seatIndex`）
+* **`layoutType = 0` (`Round`，默认)**：
+  * 圆环直径 **`3.75 m`**（半径 `1.875 m`），正北 12 点 `(0, 0, -1.875)` 预留为共享「屏占 / Screen」焦点位，不分配给玩家。
+  * `#1~#7` 对称围坐于圆周 7 个点（相邻弦长约 `1.44 m`），初始严格面向圆心 `(0, 0, 0)`；超过 7 人时每 7 座外扩一圈（`R = 1.875 + ring * 1.50 m`）。
+* **`layoutType = 1` (`Side by side`)**：
+  * 全员面向共享方向 **`-Z`**（`rotY = π`），同排横向间距 **`0.96 m`**，每排最多 7 人从中心向两侧交替排布（`z = +1.25 + row * 1.20`）。
+* **`seatIndex`**：入房与切房由服务端分配最小空闲座位号（`>= 1`），并随 `spawnTransform` 下发权威初始坐标与朝向四元数。
 
 ---
 
@@ -62,8 +66,6 @@
 ### 3.1 连接与握手
 
 #### 1) 客户端 -> 服务端：`hello`
-建立 WebSocket 连接后，客户端必须首先发送 `hello` 完成注册：
-
 ```json
 {
   "type": "hello",
@@ -81,24 +83,29 @@
 }
 ```
 > * 若客户端未传 `uuid`，服务端会自动分配一个临时 UUIDv4 并随 `welcome` 返回。
-> * `clientPubKey`（可选）用于零证书 X25519 ECDH 密钥协商；当服务端配置了房间密码时，`roomAuth = Base64(HMAC-SHA256(SHA256("vrmlan-pw:" + password), "vrmlan-auth-v1:" + clientPubKey))`（密码不明文传输）。
+> * 当服务端配置了房间密码时，`roomAuth = Base64(HMAC-SHA256(SHA256("vrmlan-pw:" + password), "vrmlan-auth-v1:" + clientPubKey))`。
 
 #### 2) 服务端 -> 客户端：`welcome`
-服务端校验通过后分配 `playerId`，并返回当前房间成员快照及加密后的房间密钥：
-
 ```json
 {
   "type": "welcome",
   "data": {
     "playerId": 1,
     "uuid": "c26305b3-d2be-4140-9928-d692f776be6a",
+    "isAdmin": true,
     "serverPubKey": "<Base64 32B X25519 公钥>",
     "roomKeyEnc": "<Base64 SealBox(sessionKey, roomKey)>",
     "room": {
       "roomId": 0,
       "name": "Public Lobby",
+      "layoutType": 0,
       "playerCount": 2,
-      "maxPlayers": 32
+      "maxPlayers": 7
+    },
+    "seatIndex": 1,
+    "spawnTransform": {
+      "pos": [-1.875, 0.0, 0.0],
+      "rot": [0.0, 0.7071068, 0.0, 0.7071068]
     },
     "players": [
       {
@@ -106,12 +113,14 @@
         "uuid": "ba7236dc-bbe8-41dc-bc95-cd4f9e04a525",
         "name": "Bob",
         "clientType": 2,
+        "isAdmin": false,
+        "seatIndex": 2,
         "avatarHash": "9f86d081884c7d659a2feaa0c55ad015...",
         "avatarEncrypted": true,
         "avatarIv": "v2:<Base64 SealBox(roomKey, plainSHA256)>",
         "transform": {
-          "pos": [0.0, 0.0, 2.0],
-          "rot": [0.0, 0.0, 0.0, 1.0]
+          "pos": [1.875, 0.0, 0.0],
+          "rot": [0.0, -0.7071068, 0.0, 0.7071068]
         }
       }
     ]
@@ -130,10 +139,12 @@
     "uuid": "c26305b3-d2be-4140-9928-d692f776be6a",
     "name": "Alice",
     "clientType": 2,
+    "isAdmin": false,
+    "seatIndex": 1,
     "avatarHash": "e3b0c442...",
     "avatarEncrypted": true,
     "avatarIv": "v2:<Base64 SealBox>",
-    "transform": { "pos": [0, 0, 0], "rot": [0, 0, 0, 1] }
+    "transform": { "pos": [-1.875, 0, 0], "rot": [0, 0.7071068, 0, 0.7071068] }
   }
 }
 ```
@@ -150,20 +161,24 @@
 }
 ```
 
-### 3.3 多房间管理
+### 3.3 多房间、座位与管理员管理
 
 | 方向 | `type` | `data` 结构 | 说明 |
 | :--- | :--- | :--- | :--- |
 | C -> S | `room_list` | `{}` | 查询当前房间列表 |
 | S -> C | `room_list` | `{"rooms": [RoomInfo...]}` | 返回所有活跃房间 |
-| C -> S | `room_create` | `{"name": "新房间", "maxPlayers": 32}` | 创建房间并自动切入 |
+| C -> S | `room_create` | `{"name": "新房间", "maxPlayers": 7, "layoutType": 0}` | 创建房间并自动切入 |
 | C -> S | `room_switch` | `{"roomId": 1}` | 切换到指定房间 |
-| S -> C | `room_switched` | `{"room": RoomInfo, "players": [PlayerState...], "roomKeyEnc": "..."}` | 切换成功，下发目标房间的成员快照与新 `roomKeyEnc` |
+| S -> C | `room_switched` | `{"room": RoomInfo, "seatIndex": 1, "spawnTransform": Transform, "players": [PlayerState...], "roomKeyEnc": "..."}` | 切换成功，下发目标房间成员快照、新 `roomKeyEnc` 与分配座位坐标 |
+| C -> S | `seat_select` | `{"seatIndex": 3}` | 请求移动到目标空座位（若已被占用返回错误） |
+| S -> C | `seat_updated` | `{"playerId": 1, "seatIndex": 3, "transform": Transform}` | 广播成员座位号与最新基准变换 |
+| C -> S | `room_layout_update` | `{"layoutType": 1}` | **仅管理员**请求切换当前房间座位布局（非管理员返回 `FORBIDDEN`） |
+| S -> C | `room_layout_updated` | `{"roomId": 0, "layoutType": 1, "seats": [{"playerId": 1, "seatIndex": 1, "transform": Transform}...]}` | 广播新布局类型与全员重排后的座位变换 |
+| S -> C | `player_role_updated` | `{"playerId": 2, "uuid": "...", "isAdmin": true}` | 服务端 UI 授予或取消玩家管理员时实时广播 |
 
 ### 3.4 角色模型变更（VRM 切换）
 
 #### 1) 客户端 -> 服务端：`avatar_update`
-玩家导入或恢复本地 VRM 并确认服务端 HTTP 缓存已有该文件后，通知房间更新模型：
 ```json
 {
   "type": "avatar_update",
@@ -176,7 +191,7 @@
   }
 }
 ```
-> * **v2 收敛加密格式（默认）**：`encrypted = true`，`iv` 以 `"v2:"` 为前缀，承载经当前 `roomKey` 封装的 32 字节明文 `plainSHA256`。模型密文由 `plainSHA256` 确定性派生的 `(blobKey, blobNonce)` 加密生成，因此同一 VRM 永远产生相同的密文 `avatarHash`，跨重连、跨房间、跨服务端重启 100% 命中缓存秒传。
+> * **v2 收敛加密格式（默认）**：`iv` 以 `"v2:"` 为前缀，承载经当前 `roomKey` 封装的 32 字节明文 `plainSHA256`。模型密文由 `plainSHA256` 确定性派生的 `(blobKey, blobNonce)` 加密生成，因此同一 VRM 永远产生相同的密文 `avatarHash`，跨重连、跨房间、跨服务端重启 100% 命中缓存秒传。
 > * **旧版兼容格式**：若 `encrypted = true` 且 `iv` 不带 `"v2:"` 前缀，客户端回退按 `roomKey + Base64(12B Nonce)` 解密。
 
 #### 2) 服务端 -> 房间所有人：`avatar_updated`
@@ -226,7 +241,7 @@
 ### 3.6 心跳保活（`ping` / `pong`）与错误响应（`error`）
 * 客户端每 5 秒发送 `{"type": "ping", "data": {"t": 1764258000000}}`，服务端立即回 `pong`（带回原 `t` 用于计算 RTT）。
 * 超过 `heartbeatTimeoutSec`（默认 15 秒）无活跃消息的连接由服务端判定超时并清理。
-* 错误消息格式：`{"type": "error", "data": {"code": "ROOM_FULL", "message": "..."}}`。
+* 错误消息格式：`{"type": "error", "data": {"code": "ROOM_FULL", "message": "..."}}`，常见错误码包括 `FORBIDDEN`、`ROOM_FULL`、`ROOM_NOT_FOUND`、`SEAT_OCCUPIED`、`INVALID_SEAT`、`INVALID_AUTH` 等。
 
 ---
 
@@ -261,16 +276,12 @@
 * **`SeqNum` (`uint32`)**：发送端按 `MsgType` 独立递增序列号。
 
 ### 4.1 `0x01 TRANSFORM`（28 字节 Payload）
-固定 7 个 `float32`（Big-Endian），加包头共 40 字节：
-* `0..11`：`posX, posY, posZ`（世界坐标，米）
-* `12..27`：`rotX, rotY, rotZ, rotW`（角色朝向四元数）
-
-桌面端以 **25 Hz** 发送；服务端缓存最新坐标供新成员入房同步及语音距离裁剪。
+固定 7 个 `float32`（Big-Endian），加包头共 40 字节：`posX, posY, posZ, rotX, rotY, rotZ, rotW`。桌面端以 **25 Hz** 发送。
 
 ### 4.2 `0x02 VMC_OSC`（标准 VMC 骨骼与表情）
 Payload 为 **标准 OSC 1.0 `#bundle`** 二进制包（桌面端 25 Hz 打包）：
-* `/VMC/Ext/Bone/Pos`：`(string boneName, float px, py, pz, qx, qy, qz, qw)`，统一采用规范 VRM 1.0 归一化骨骼坐标。
-* `/VMC/Ext/Blend/Val`：`(string blendName, float value)`，支持全部预设表情（`aa`, `blink`, `happy` 等）及自定义表情组。
+* `/VMC/Ext/Bone/Pos`：`(string boneName, float px, py, pz, qx, qy, qz, qw)`，统一采用规范 VRM 1.0 归一化骨骼坐标（含全身、手部指节）。
+* `/VMC/Ext/Blend/Val`：`(string blendName, float value)`，支持全部预设表情及自定义表情组。
 * `/VMC/Ext/Blend/Apply`：无参数，提交当前帧表情权重。
 
 ### 4.3 `0x03 VOICE`（语音帧）
@@ -287,38 +298,38 @@ Payload 为 **标准 OSC 1.0 `#bundle`** 二进制包（桌面端 25 Hz 打包�
 | :--- | :--- | :--- |
 | `GET /api/v1/health` | 健康检查（服务名、版本、是否启用密码、在线人数） | `200 OK` JSON |
 | `GET /api/v1/rooms` | 获取所有活跃房间列表 | `200 OK` JSON |
-| `POST /api/v1/rooms` | 创建新房间（`{"name": "...", "maxPlayers": 32}`） | `201 Created` JSON |
-| `HEAD /api/v1/avatars/{hash}` | 查询服务端是否已缓存指定 SHA-256 的 VRM（命中刷新访问时间） | `200 OK` / `404 Not Found` |
+| `POST /api/v1/rooms` | 创建新房间（`{"name": "...", "maxPlayers": 7, "layoutType": 0}`） | `201 Created` JSON |
+| `HEAD /api/v1/avatars/{hash}` | 查询服务端或内置本地明文库是否命中该 `blobHash` | `200 OK` / `404 Not Found` |
 | `PUT /api/v1/avatars/{hash}` | 上传 VRM 二进制流，边写入边校验 SHA-256 与大小上限并执行 LRU 淘汰 | `201 Created` / `200 OK` / `400` / `413` |
-| `GET /api/v1/avatars/{hash}` | 下载 VRM 二进制流（带 `Cache-Control: public, max-age=31536000, immutable`） | `200 OK` / `404 Not Found` |
+| `GET /api/v1/avatars/{hash}` | 下载 VRM 密文流（内置服可从本地明文实时流式加密响应） | `200 OK` / `404 Not Found` |
 
 ### 收敛加密 VRM 分发时序图
 
 ```mermaid
 sequenceDiagram
-    participant A as 客户端 A (导入/恢复 VRM)
+    participant A as 客户端 A (导入/模型库直读 VRM)
     participant S as Go 服务端 (AvatarStore)
     participant B as 客户端 B (同房间)
 
-    A->>A: 计算明文 plainHash = SHA256(VRM)，本地存 1 份明文
+    A->>A: 计算明文 plainHash = SHA256(VRM)
     A->>A: 由 plainHash 派生 (blobKey, blobNonce) -> 确定性密文 + blobHash
     A->>S: HEAD /api/v1/avatars/{blobHash}
-    alt 服务端未缓存 (404)
+    alt 服务端与内置明文提供方均未命中 (404)
         A->>S: PUT /api/v1/avatars/{blobHash} (上传密文)
         S->>S: 校验 SHA-256 并落盘缓存密文
         S-->>A: 201 Created
-    else 服务端已缓存 (200，跨重连/跨重启均命中)
-        Note over A,S: 跳过上传，秒传完成
+    else 已命中 (200，包括内置服务端索引房主本地明文)
+        Note over A,S: 跳过上传与落盘，零重复秒传完成
     end
     A->>S: WS avatar_update { avatarHash: blobHash, encrypted: true, iv: "v2:SealBox(roomKey, plainHash)" }
     S->>B: WS avatar_updated { playerId: A, avatarHash: blobHash, encrypted: true, iv: "v2:..." }
-    B->>B: 用 roomKey 解封得 plainHash，查本地明文缓存
+    B->>B: 用 roomKey 解封得 plainHash，查本地明文缓存与模型库
     alt 本地已存在该明文模型
-        Note over B: 零下载，直接从本地明文缓存秒加载
+        Note over B: 零下载，直接秒加载
     else 本地未命中
         B->>S: GET /api/v1/avatars/{blobHash}
         S-->>B: 200 OK (密文流)
-        B->>B: 校验 blobHash -> 派生密钥解密 -> 校验 plainHash -> 存本地明文缓存并渲染
+        B->>B: 校验 blobHash -> 派生密钥解密 -> 校验 plainHash -> 存明文缓存并渲染
     end
 ```
 
@@ -332,12 +343,12 @@ sequenceDiagram
   ```json
   {
     "name": "VRMLanServer",
-    "version": "0.2.0-phase5",
+    "version": "2.0.0",
     "port": 25545,
     "tls": false,
     "passwordEnabled": false,
     "players": 2,
-    "maxPlayers": 32
+    "maxPlayers": 7
   }
   ```
 

@@ -1,35 +1,36 @@
 # VRMLanServer
 
-轻量级、纯 Go 驱动的局域网 / 自托管 VRM 多人联机服务端与桌面客户端（类 Minecraft 单端口开服体验）。
+轻量级、纯 Go 驱动的局域网 / 自托管 VRM 多人联机服务端与桌面客户端（类 Minecraft 单端口开服与联机体验）。
 
-仅需开放 **1 个端口（默认 `25545`）**，无需域名与 SSL 证书，开箱支持 **VRM 0.x / 1.0 模型分发与收敛加密缓存、VRMA 骨骼动画、标准 VMC/OSC 姿态同步、3D 空间语音与口型同步、多房间联机与局域网自动发现**。
+仅需开放 **1 个端口（默认 `25545`）**，无需域名与 SSL 证书，开箱支持 **VRM 0.x / 1.0 模型资产库与收敛加密缓存、VRMA & 数据驱动全身动画、标准 VMC/OSC 姿态同步、3D 空间语音与口型同步、多房间座位与管理员系统、局域网自动发现**。
 
 ---
 
 ## 核心功能
 
 ### 服务端（纯 Go、`CGO_ENABLED=0`）
-- **单端口统一网关（默认 `:25545`）**：HTTP REST + WebSocket 复用同一 TCP 端口，可选同端口 UDP 局域网自动发现与可选 TLS（`HTTPS/WSS`）。
+- **单端口统一网关（默认 `:25545`）**：HTTP REST + WebSocket 复用同一 TCP 端口，支持同端口 UDP 局域网自动发现与可选 TLS（`HTTPS/WSS`）。
 - **多种运行形态**：
-  - **桌面管理端 (`vrm-server-ui.exe`)**：基于 MyGo Native UI 的原生 GPU 渲染管理台（无控制台黑框），支持一键启停/重启、局域网地址快捷复制、房间与在线玩家监控、可视化配置编辑、实时包速率/带宽监控、分级日志过滤与一键清理闲置缓存。
-  - **无头命令行端 (`vrm-server.exe`)**：适合 Linux/Windows 服务器或后台常驻部署。
+  - **桌面管理端 (`bin/server/vrm-server-ui.exe`)**：基于 MyGo Native UI 的原生 GPU 渲染管理台（无控制台黑框），支持一键启停/重启、局域网地址快捷复制、房间与在线玩家监控、**一键设为/取消玩家管理员**、默认房间布局与配置编辑、实时包速率/带宽监控、分级日志过滤与一键清理闲置缓存。
+  - **无头命令行端 (`bin/server/vrm-server.exe`)**：适合 Linux/Windows 服务器后台常驻部署。
   - **移动端嵌入包 (`src/server/mobile`)**：纯 Go 零 CGO，符合 `gomobile bind` 约束，可供 Android / PICO 客户端内嵌开房。
 - **零证书端到端加密**：内置 X25519 ECDH 密钥交换 + 可选房间密码 HMAC 认证 + AES-256-GCM，自动保护聊天、3D 语音与 VRM 模型；服务端硬盘仅保存密文。
 - **高效 VRM 缓存治理**：基于收敛加密实现跨重连、跨房间、跨服务端重启 100% 命中 `HEAD` 秒传；支持单文件上限、总容量 LRU 自动淘汰、TTL 过期自动清理（默认 7 天）与 UI 一键清理闲置缓存。
-- **多房间与 UUID 玩家识别**：内置常驻公共大厅 `#0`，支持动态创建/切换自定义房间（空房自动回收）；以客户端持久化 UUID 唯一标识玩家，同 UUID 重复登录自动顶掉旧会话。
+- **多房间、座位布局与管理员权限**：内置常驻公共大厅 `#0` 与自定义房间创建/切换（默认上限 7 人），支持 **`Round`（3.75m 直径圆环围坐）** 与 **`Side by side`（0.96m 平行并排）** 布局；进房自动分配空座并下发权威出生坐标，仅管理员可修改房间座位排列。
 
 ### 桌面客户端（MyGo WebUI + Three.js + `@pixiv/three-vrm`）
-- **多玩家档案自动保存**：启动页支持下拉选择已有配置（按昵称展示）、新建/二次确认删除配置、修改昵称/服务器地址/独立端口号与预选 VRM 模型均自动保存至 `client_config.json`，进房自动恢复上次模型。
-- **局域网一键扫描**：登录页点击「扫描」按当前端口探测局域网在线服务端，点击结果自动填入 IP 与端口。
-- **VRM 0.x / 1.0 渲染与完整姿态同步**：
-  - 自动适配 VRM 0.x 与 VRM 1.0 骨骼朝向，并自动修复部分 VRM 0.x 模型多子网格或空绑定导致的形态键失效问题。
-  - **固定 60 Hz SpringBone 动态骨物理**（带高刷屏渲染帧插值与重叠关节去重），在不同刷新率显示器下保持一致自然的物理摆动。
-  - 支持导入 `.vrma` 骨骼动画（播放/暂停/停止），无动画时提供程序化待机/行走与自动眨眼，以 25 Hz 打包标准 **OSC 1.0 VMC** 帧实时同步骨骼与全部表情。
-- **游戏式视角控制**：点击 3D 画面锁定鼠标自由转视角（`ESC` 释放），按 `F5` 在第一人称 / 第三人称间切换（第一人称自动隐藏本地模型头部且镜头稳定不随呼吸晃动）。
-- **3D 空间语音、口型与聊天**：
-  - 支持麦克风设备选择与热切换、自由麦（VAD 可调阈值）/ 按键说话（按住 `V`）/ 静音 / 耳返自测。
-  - 远端语音绑定 3D HRTF `PositionalAudio`，实时驱动角色 `aa` 口型与头顶说话指示灯；支持房间文本聊天与角色头顶 3D 聊天气泡。
-- **表情组与音频口型调试面板**：默认隐藏，点击「表情组 / 口型调试」展开，可实时查看麦克风采集状态/RMS/VAD 尾音/口型权重，并手动拖动角色全部预设与自定义表情滑条（实时同步至远端）。
+- **类 Minecraft 多人游戏大厅（经典 macOS 暗黑材质，零 `backdrop-filter`）**：
+  - 主页整合 **收藏服务器列表**（实时并发 Ping 测速、人数、延迟、密码标识）、**局域网世界自动发现**、**顶部玩家档案快切**、独立 **「角色配置」** 与 **「模型库」** 管理弹窗，以及进程内一键启停 **内置服务端**。
+  - **模型库与零重复缓存**：添加本机 `.vrm` 仅保存原路径引用与别名（列表移除绝不删磁盘原文件）；开启内置服务端时直接共享索引客户端明文模型，磁盘不生成多余密文副本，且客户端房主自动获得管理员权限。
+- **VRM 0.x / 1.0 渲染与数据驱动角色动画**：
+  - 自动适配 VRM 0.x / 1.0 骨骼朝向，并修复多子网格/空绑定 VRM 形态键失效问题；采用 **固定 60 Hz SpringBone 动态骨物理**（带渲染帧四元数插值）。
+  - 支持导入 `.vrma` 骨骼动画（播放/暂停/停止）；无 `.vrma` 时启用独立 JSON 驱动的 **`CharacterAnimator`**：包含自然微曲手指、精细走/跑循环、起跳/滞空/落地缓冲、蹲下（`C`）/趴下（`Z`）姿态及全状态 Smoothstep 自动平滑过渡，并以 25 Hz 打包标准 **OSC 1.0 VMC** 实时同步全身骨骼（含手指）与表情。
+- **隐藏式游戏 HUD 与 0ms 视角操控**：
+  - 进房默认隐藏菜单，左上角保留简洁灰字双行坐标与在线/Ping 卡片，左下显示聊天流；按 **`Tab`** 呼出房间玩家列表，按 **`ESC`** 展开管理菜单（顶部居中房间名 + 返回主页，右侧房间/座位/VRM/语音面板与右下角操作指引，左下角聊天输入栏）带平滑位移动画。
+  - 支持左键点击或按 `ESC` **0ms 立即进入视角操控**（规避 WebView2 Pointer Lock 冷却停顿）；`F5` 切换第一/第三人称并自动保存偏好至 `client_config.json`；第一人称蹲/趴自动隐藏本地身体防遮挡，疾跑时第一人称相机平滑前移。
+- **3D 空间语音、口型与表情调试**：
+  - 支持麦克风设备选择与热切换、自由麦（VAD 可调阈值）/ 按键说话（`V`）/ 静音 / 耳返自测；远端 3D HRTF `PositionalAudio` 语音实时驱动 `aa` 口型与说话标识。
+  - 内置「表情组 / 口型调试」面板，可实时观测音频 RMS/VAD 状态并手动微调角色全部预设/自定义表情。
 
 ---
 
@@ -39,7 +40,7 @@
 | :--- | :--- |
 | `bin/server/vrm-server-ui.exe` (`src/server/cmd/desktop`) | 服务端桌面管理端（MyGo Native UI，无黑框） |
 | `bin/server/vrm-server.exe` (`src/server/cmd/headless`) | 服务端无头命令行版 |
-| `bin/client/vrm-client-desktop.exe` (`src/client/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，内置快速开房服务端，无黑框） |
+| `bin/client/vrm-client-desktop.exe` (`src/client/desktop`) | 桌面 3D 联机客户端（MyGo WebUI + Three.js，含内置服务端，无黑框） |
 | `bin/client/vrm-bot.exe` (`src/client/headless`) | 无头 AI / 联机压测机器人（复用 `src/client/core`） |
 | `src/server/mobile` | Android / PICO `gomobile` 嵌入式服务端外观包 |
 
@@ -65,8 +66,8 @@ Pop-Location
 ```
 
 ### 2. 启动服务端与客户端
-1. **启动服务端**（可选：也可直接在客户端登录页启动内置服务端）：双击 `bin\server\vrm-server-ui.exe`（或命令行运行 `.\bin\server\vrm-server.exe`），默认监听 `:25545`，首次启动自动生成 `config.json`。
-2. **启动客户端**：双击 `bin\client\vrm-client-desktop.exe`（支持本地多开测试），选择或新建玩家配置，输入服务器 IP（默认 `127.0.0.1`）与端口（默认 `25545`）或点击「扫描」，点击连接进入大厅。
+1. **启动服务端**（也可直接在客户端主页点击「启动内置服」一键开房）：双击 `bin\server\vrm-server-ui.exe`（或运行 `.\bin\server\vrm-server.exe`），默认监听 `:25545`，首次启动自动生成 `config.json`。
+2. **启动客户端**：双击 `bin\client\vrm-client-desktop.exe`（支持本地多开测试），在主页顶部配置或切换玩家档案与 VRM 模型库，从「局域网世界」或「收藏服务器」加入房间（或点击「加入本机」直接进入内置服务端）。
 3. **可选启动测试机器人**：
    ```powershell
    .\bin\client\vrm-bot.exe -server 127.0.0.1:25545 -bots 2 -name Bot
@@ -79,14 +80,17 @@ Pop-Location
 | 按键 / 操作 | 功能 |
 | :--- | :--- |
 | `W` `A` `S` `D` / 方向键 | 移动 |
-| `Shift` | 疾跑 |
-| `Space` | 跳跃 |
-| 左键点击 3D 画面 | 锁定鼠标自由旋转视角（Pointer Lock） |
-| `ESC` | 释放鼠标指针 |
-| 右键拖拽 / 滚轮 | 未锁定时旋转视角 / 第三人称缩放视距 |
-| `F5` | 切换第三人称 / 第一人称视角 |
+| `Shift` | 疾跑（站姿时） |
+| `Space` | 跳跃（趴姿时先平滑起身） |
+| `C` | 切换蹲下 / 站立 |
+| `Z` | 切换趴下 / 站立 |
+| `R` | 重置回到当前分配的座位坐标与正面视角 |
+| 左键点击 3D 画面 | 立即进入视角操控状态并锁定鼠标 |
+| `ESC` | 在操控态与菜单态间切换（释放指针并滑出房间/设置菜单，再按直接回到操控态） |
+| 按住 `Tab` | 查看当前房间在线玩家列表（座位、身份标识、UUID） |
+| `F5` | 切换第三人称 / 第一人称视角（自动持久化保存） |
+| 右键拖拽 / 滚轮 | 未锁定鼠标时旋转视角 / 第三人称缩放视距 |
 | 按住 `V` | 按键说话模式（PTT）下发言 |
-| 右侧「表情组 / 口型调试」 | 打开/关闭表情滑条与音频口型实时调试面板 |
 
 ---
 
@@ -96,8 +100,10 @@ Pop-Location
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `serverName` | `"VRMLanServer"` | 服务器显示名称 |
-| `listenAddr` | `":25545"` | 单端口监听地址（服务端 UI 中直接输入端口号） |
-| `maxPlayers` | `32` | 单房间最大在线人数 |
+| `listenAddr` | `":25545"` | 单端口监听地址 |
+| `maxPlayers` | `7` | 单房间默认最大在线人数 |
+| `defaultRoomLayout` | `0` | 默认房间座位布局（`0` = Round 圆环，`1` = Side by side 平行并排） |
+| `adminUuids` | `[]` | 管理员玩家 UUID 列表（仅管理员可调整房间座位排布；可通过服务端 UI 一键设置） |
 | `roomPassword` | `""` | 可选房间密码（留空不校验密码，仍自动启用 ECDH 加密） |
 | `avatarCacheDir` | `"./cache/avatars"` | VRM 密文缓存目录 |
 | `maxAvatarBytes` | `104857600` (100 MB) | 单个 VRM 文件大小上限 |
@@ -109,7 +115,9 @@ Pop-Location
 | `tlsCertFile` / `tlsKeyFile` | `""` | 可选外部 TLS 证书与私钥路径 |
 
 ### 客户端 `client_config.json`（首次启动自动生成）
-- 保存多份玩家档案（`activeUuid` + `profiles[]`），包含玩家 `uuid`、昵称 `name`、上次服务器 `lastServerAddr`、已保存模型的明文哈希 `avatarPlainHash` 与文件名 `avatarFileName`；所有修改实时防抖自动保存，明文模型去重缓存在 `./cache/client_avatars/`。
+- 保存当前激活档案 `activeUuid` 与多玩家档案 `profiles[]`（`uuid`、`name`、`lastServerAddr`、`avatarModelId` / `avatarPlainHash` / `avatarFileName`）。
+- 保存 VRM 模型库 `models[]`（外部路径直读，不复制大文件）、收藏服务器 `servers[]`、内置服务端配置 `embeddedServer` 及相机视角偏好 `cameraMode`（`"third"` / `"first"`）。
+- 明文模型缓存按 `plainHash` 去重存放于 `./cache/client_avatars/`。
 
 ---
 
@@ -118,11 +126,11 @@ Pop-Location
 ```powershell
 # Go 全量单元测试与端到端联机集成测试
 $env:CGO_ENABLED = "0"
-go test ./...
+go test -count=1 ./...
 
-# 前端单元测试（OSC/VMC 与 PCM16 音频编解码）
+# 前端 TypeScript 检查与单元测试（Voice PCM16、Seating 几何、OSC/VMC、CharacterAnimator）
 Push-Location src\client\desktop\frontend
-bun test
+bunx tsc --noEmit && bun test
 Pop-Location
 ```
 
@@ -132,5 +140,5 @@ Pop-Location
 
 - [系统架构设计 (docs/architecture.md)](docs/architecture.md)
 - [通信协议规范 (docs/protocol.md)](docs/protocol.md)
-- [下一阶段开发计划 v2.0 (docs/dev-plan.md)](docs/dev-plan.md)
-- [第一阶段开发计划归档 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)
+- [第二阶段开发计划归档 v2.0 (docs/archive/dev-plan-v2.md)](docs/archive/dev-plan-v2.md)
+- [第一阶段开发计划归档 v1.0 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)
