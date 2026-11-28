@@ -123,7 +123,7 @@ flowchart TD
   * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）、窗口级 Bot 模式切换与 Go<->WebView 双向 RPC（`/bridge/bot/*`）以及连接/房间/座位/聊天/VRM 透传。
 * **桌面共用 AI Bot 托管层（`bot_api.go` + `bot_audio.go` + `bot_vmc.go` + `client/core/bot_config.go`）**：
   * **配置隔离与窗口级开关**：Bot 独立持久化在 `bot_config.json`，`botActive` 为进程内存开关，多开时人类窗口保持 `Desktop (2)`，开启 Bot 模式的窗口自动以 `Headless (0)` 进房并启动仅回环 `Bearer` 鉴权网关（默认 `127.0.0.1:25600`）。
-  * **HTTP REST + 流式 WebSocket（`/api/v1/bot/*`）**：提供会话/座位/换装/寻路/动作/定时表情/VRMA/聊天控制，以及订阅实时事件的 `/api/v1/bot/ws`。
+  * **HTTP REST + 流式 WebSocket + 内置 MCP（`/api/v1/bot/*`, `/mcp`）**：提供会话/座位/换装/寻路/动作/定时表情/VRMA/聊天/离屏视觉控制、订阅实时事件的 `/api/v1/bot/ws`，以及 `bot_mcp.go` 无状态 Streamable HTTP JSON-RPC 2.0 MCP Server（12 个高内聚 `vrm_bot_*` 工具，带 Annotations 与多模态视觉返回）。
   * **无声卡语音与 UDP VMC 透传**：`bot_audio.go` 直接从 Go 层解密 `MsgVoice` 并输出分轨 `voice_pcm` 与有界 VAD 分句（25s 硬切、上限 20 条/10 MB），按 20ms 精确切片发声且回推 RMS 驱动口型；`bot_vmc.go` 监听回环 UDP VMC 仅做报头校验并透传前端。
 * **WebView 前端核心模块（`frontend/src/`）**：
   * **数据驱动动画引擎（`vrm/animations/`）**：`characterAnimations.json` 定义 10 种状态（`idle` / `walk` / `run` / `jumpStart` / `jumpAir` / `land` / `crouchIdle` / `crouchWalk` / `proneIdle` / `proneCrawl`）、4 套全 30 骨骼指节手型（`relaxed` / `fist` / `open` / `flat`）及跨状态过渡耗时表，`CharacterAnimator.ts` 负责状态决策、步态相位连续保持与 Smoothstep 四元数交叉渐变。
@@ -172,6 +172,7 @@ VRMLanServer/
             ├── main.go                 # MyGo 窗口、启动参数（-bot/-bot-config/-api-addr/-auto-*）与权限初始化
             ├── bridge.go               # 本机回环 HTTP + WS Bridge、双向 RPC 与原生文件选择
             ├── bot_api.go              # 回环鉴权 Bot REST + WS + 离屏视觉网关
+            ├── bot_mcp.go              # 内置 Streamable HTTP JSON-RPC 2.0 MCP Server（POST /mcp）
             ├── bot_audio.go            # Go 无声卡语音管线（分轨 PCM、25s/20条 VAD、20ms TTS 打断）
             ├── bot_vmc.go              # 回环 UDP VMC 报文校验透传
             ├── embedded_server.go      # 客户端内嵌服务端宿主与零重复明文索引提供方

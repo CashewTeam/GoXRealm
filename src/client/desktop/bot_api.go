@@ -191,6 +191,8 @@ func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 	mux.HandleFunc("POST /api/v1/bot/voice/speak", g.handleVoiceSpeakPost)
 	mux.HandleFunc("POST /api/v1/bot/voice/stop", g.handleVoiceStopPost)
 	mux.HandleFunc("GET /api/v1/bot/vision", g.handleVisionGet)
+	mux.HandleFunc("POST /mcp", g.handleMCP)
+	mux.HandleFunc("DELETE /mcp", g.handleMCPDelete)
 	mux.HandleFunc("/api/v1/bot/ws", g.handleBotWS)
 	g.mux = mux
 	return g
@@ -718,21 +720,12 @@ func (g *botAPIGateway) handleStateGet(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, g.buildStatePayload(r.Context(), chatLimit, includeAssets))
 }
 
-func (g *botAPIGateway) handleEventsGet(w http.ResponseWriter, r *http.Request) {
-	var sinceSeq uint64
-	if raw := strings.TrimSpace(r.URL.Query().Get("sinceSeq")); raw != "" {
-		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			sinceSeq = n
-		}
+func (g *botAPIGateway) pollEvents(sinceSeq uint64, limit int) ([]botEvent, uint64, bool) {
+	if limit <= 0 {
+		limit = 50
 	}
-	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			if n > 200 {
-				n = 200
-			}
-			limit = n
-		}
+	if limit > 200 {
+		limit = 200
 	}
 
 	g.stateMu.RLock()
@@ -754,6 +747,24 @@ func (g *botAPIGateway) handleEventsGet(w http.ResponseWriter, r *http.Request) 
 	if len(matched) > 0 {
 		lastSeq = matched[len(matched)-1].Seq
 	}
+	return matched, lastSeq, hasMore
+}
+
+func (g *botAPIGateway) handleEventsGet(w http.ResponseWriter, r *http.Request) {
+	var sinceSeq uint64
+	if raw := strings.TrimSpace(r.URL.Query().Get("sinceSeq")); raw != "" {
+		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			sinceSeq = n
+		}
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+
+	matched, lastSeq, hasMore := g.pollEvents(sinceSeq, limit)
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"events":  matched,
 		"lastSeq": lastSeq,
@@ -904,20 +915,11 @@ func (g *botAPIGateway) handleSeatPost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ModelID  string `json:"modelId"`
-		FilePath string `json:"filePath"`
-	}
-	if err := decodeJSONBody(r.Body, &req); err != nil {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		return
-	}
-	modelID := protocol.NormalizeUUID(req.ModelID)
-	filePath := strings.TrimSpace(req.FilePath)
+func (g *botAPIGateway) applyBotAvatar(ctx context.Context, modelIDRaw, filePathRaw string) (map[string]any, int, error) {
+	modelID := protocol.NormalizeUUID(modelIDRaw)
+	filePath := strings.TrimSpace(filePathRaw)
 	if modelID == "" && filePath == "" {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "either modelId or filePath is required"})
-		return
+		return nil, http.StatusBadRequest, errors.New("either modelId or filePath is required")
 	}
 
 	var (
@@ -933,15 +935,13 @@ func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request)
 		idx := store.FindModelIndex(modelID)
 		if idx < 0 {
 			g.bridge.cfgMu.Unlock()
-			writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "modelId not found in client library"})
-			return
+			return nil, http.StatusNotFound, errors.New("modelId not found in client library")
 		}
 		m := store.Models[idx]
 		bytesRead, foundName, err := g.bridge.readModelBytes(store, m.ID, m.PlainHash)
 		if err != nil {
 			g.bridge.cfgMu.Unlock()
-			writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "saved model file is missing or unreadable"})
-			return
+			return nil, http.StatusNotFound, errors.New("saved model file is missing or unreadable")
 		}
 		data = bytesRead
 		fileName = m.FileName
@@ -962,13 +962,11 @@ func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request)
 	} else {
 		cleanPath, info, err := validateBotLocalFile(filePath, []string{".vrm"}, maxBotVRMFileSize)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
+			return nil, http.StatusBadRequest, err
 		}
 		bytesRead, err := os.ReadFile(cleanPath)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
+			return nil, http.StatusBadRequest, err
 		}
 		data = bytesRead
 		fileName = filepath.Base(cleanPath)
@@ -1002,10 +1000,9 @@ func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request)
 	var hash string
 	var uploaded bool
 	if g.bridge.client.IsConnected() {
-		upHash, upFlag, err := g.bridge.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
+		upHash, upFlag, err := g.bridge.client.UploadAndAnnounceAvatar(ctx, data, fileName)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
+			return nil, http.StatusBadGateway, err
 		}
 		hash = upHash
 		uploaded = upFlag
@@ -1013,7 +1010,7 @@ func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request)
 
 	var rpcResult any
 	if g.bridge.botStatusSnapshot().RPCConnected && g.bridge.client.IsConnected() {
-		rpcCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		rpcCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.avatar.load", map[string]any{
 			"plainHash": plainHash,
 			"fileName":  fileName,
@@ -1022,13 +1019,12 @@ func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request)
 		})
 		cancel()
 		if err != nil {
-			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
+			return nil, http.StatusBadGateway, err
 		}
 		_ = json.Unmarshal(raw, &rpcResult)
 	}
 
-	writeBridgeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"ok":        true,
 		"modelId":   modelID,
 		"alias":     alias,
@@ -1037,7 +1033,24 @@ func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request)
 		"hash":      hash,
 		"uploaded":  uploaded,
 		"frontend":  rpcResult,
-	})
+	}, http.StatusOK, nil
+}
+
+func (g *botAPIGateway) handleAvatarPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ModelID  string `json:"modelId"`
+		FilePath string `json:"filePath"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	res, status, err := g.applyBotAvatar(r.Context(), req.ModelID, req.FilePath)
+	if err != nil {
+		writeBridgeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, status, res)
 }
 
 func (g *botAPIGateway) handleMotionMovePost(w http.ResponseWriter, r *http.Request) {

@@ -132,11 +132,12 @@ Pop-Location
   - `vmcBlendMode`（`"upper_body"` 上半身叠加 / `"full"` 全身接管，断流 400ms 后 0.25s 平滑退回待机）
   - `muteOutputAudio`（默认 `true`，仅静音本地扬声器而不阻断嘴型口型动画）
   - `lowPowerRender`（默认 `true`，关闭阴影降采样式省电渲染并启用后台 25 Hz 保底驱动）
-- **自动化接口**：
+- **自动化接口与内置 MCP Server（`POST /mcp`）**：
   - **HTTP REST**：`/api/v1/bot/{state,events,session,seat,avatar,motion/move,motion/action,expression,vrma,chat,voice/*,vision}`
   - **流式 WebSocket**：`GET /api/v1/bot/ws?topics=chat,players,state,voice_pcm,voice_utterance,lifecycle`
+  - **内置 MCP Server（`POST /mcp`）**：同端口挂载无状态 Streamable HTTP JSON-RPC 2.0 端点，零外部依赖提供 12 个高内聚工具（`vrm_bot_get_state`、`vrm_bot_get_vision`、`vrm_bot_poll_events`、`vrm_bot_session`、`vrm_bot_seat`、`vrm_bot_set_avatar`、`vrm_bot_move`、`vrm_bot_action`、`vrm_bot_expression`、`vrm_bot_vrma`、`vrm_bot_send_chat`、`vrm_bot_voice`），主页 Bot 设置弹窗支持「一键复制 MCP 配置 JSON」。
   - **无声卡语音**：Go 层直收远端 PCM 与 25s 强切有界 VAD 分句（最多 20 条 / 10 MB），并按 20ms 切片发声联动本地 `aa` 口型。
-  - **离屏纯净视觉**：`GET /api/v1/bot/vision?mode=first_person|look_at|overview` 导出无 HUD 纯 3D JPEG 与视锥体内玩家归一化坐标包围盒。
+  - **离屏纯净视觉**：`GET /api/v1/bot/vision?mode=first_person|look_at|overview`（及 MCP `vrm_bot_get_vision` 多模态图像块）导出无 HUD 纯 3D JPEG 与视锥体内玩家归一化坐标包围盒。
 - **零依赖 Python 示例**（无需 `pip install` 第三方包）：
   ```powershell
   # 在桌面端开启 Bot 模式进房后运行：

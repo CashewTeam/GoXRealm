@@ -31,7 +31,7 @@
 | **Phase 11** | 自动化网关（HTTP REST + 流式 WS）与动作/表情控制 | `bot_api.go` 本机鉴权网关（`:25600`）；`BotController.ts` 实现寻路/跟随/注视/蹲趴跳/座位/VRMA/带时长表情与聊天订阅 | `[x]` 已完成 |
 | **Phase 12** | Go 无声卡语音管线（带防爆内存上限）与透传式 UDP VMC | 绕开本机声卡在 Go 层收发 `MsgVoice`（分轨 PCM + 25s 强切 VAD 分句 + 20ms 发声打断）；WebView 仅静默放音保留口型 RMS；UDP VMC 直透复用前端解码与 3 层混合 | `[x]` 已完成 |
 | **Phase 13** | 离屏纯净视觉感知与全链路验收 | 复用 `WebGLRenderTarget` 异步导出纯净 3D JPEG（带 3s 超时与视野玩家元数据）；单测、Python 示例与实机多窗验收 | `[x]` 已完成 |
-| **Phase 14** | 精简内置 MCP Server（12 个高内聚 `vrm_bot_*` 工具） | 同网关 `POST /mcp`（Streamable HTTP JSON-RPC 2.0，零外部运行时依赖），提供 12 个高内聚工具直连 AI Agent 与一键复制配置 | `[ ]` 待开始 |
+| **Phase 14** | 精简内置 MCP Server（12 个高内聚 `vrm_bot_*` 工具） | 同网关 `POST /mcp`（Streamable HTTP JSON-RPC 2.0，零外部运行时依赖），提供 12 个高内聚工具直连 AI Agent 与一键复制配置 | `[x]` 已完成 |
 
 ---
 
@@ -221,8 +221,8 @@ type BotConfig struct {
 > 所有报错统一带 `isError: true` 与可执行下一步指引（如未连房提示调 `vrm_bot_session(connect)`、座位被占返回可用空座、无效表情提示用 `vrm_bot_get_state(includeAssets=true)` 查询）。
 
 - **任务项**
-  - [ ] 实现 `src/client/desktop/bot_mcp.go`（`POST /mcp` JSON-RPC 2.0、12 个 `vrm_bot_*` 工具 Schema 与调用分发、鉴权校验）。
-  - [ ] 补充 MCP 协议单测（`initialize`、`tools/list`、`vrm_bot_get_vision` 图像块、报错引导与鉴权拒绝），并使用真实 Agent / MCP Inspector 完成闭环验证。
+  - [x] 实现 `src/client/desktop/bot_mcp.go`（`POST /mcp` JSON-RPC 2.0、12 个 `vrm_bot_*` 工具 Schema 与调用分发、鉴权校验）。
+  - [x] 补充 MCP 协议单测（`initialize`、`tools/list`、`vrm_bot_get_vision` 图像块、报错引导与鉴权拒绝），并使用真实 Agent / MCP Inspector 完成闭环验证。
 
 ---
 
@@ -236,7 +236,7 @@ type BotConfig struct {
 5. **Phase 14**（精简 12 工具内置 MCP Server `POST /mcp`）-> 让 AI Agent 零胶水直连入房。
 
 ### 总体回归与验收标准
-- [ ] `CGO_ENABLED=0 go test -count=1 ./...` 全量通过（包含 `BotConfig` 持久化与随机 Token 生成、`bot_api` 鉴权与路径安全校验、25s 强切与 20 条上限 VAD 分句 + 20ms 切片时序、MCP 12 工具 JSON-RPC 单测）。
-- [ ] `bunx tsc --noEmit && bun test` 全量通过（包含 `BotController` 寻路跟随、三层 VMC `upper_body` 融合与 400ms 平滑回退测试），`style.css` 保持 `backdrop-filter = 0`。
-- [ ] `.\scripts\build.ps1` 构建成功（纯 Go 零 CGO，GUI 保持 `-H=windowsgui` 无控制台黑框）。
+- [x] `CGO_ENABLED=0 go test -count=1 ./...` 全量通过（包含 `BotConfig` 持久化与随机 Token 生成、`bot_api` 鉴权与路径安全校验、25s 强切与 20 条上限 VAD 分句 + 20ms 切片时序、MCP 12 工具 JSON-RPC 单测）。
+- [x] `bunx tsc --noEmit && bun test` 全量通过（包含 `BotController` 寻路跟随、三层 VMC `upper_body` 融合与 400ms 平滑回退测试），`style.css` 保持 `backdrop-filter = 0`。
+- [x] `.\scripts\build.ps1` 构建成功（纯 Go 零 CGO，GUI 保持 `-H=windowsgui` 无控制台黑框）。
 - [ ] **实机双窗 + AI Agent 联调验收**：服务端 + 玩家窗口 A（人类 `Desktop`）+ 共用入口窗口 B（本窗口打开 Bot 开关并以 `Headless`/`Bot` 进房，独立读 `bot_config.json` 且不误伤窗口 A 身份） -> Agent 通过 `vrm_bot_get_vision` 清晰看到玩家 A 模型与张嘴口型（静音扬声器下口型照常联动） -> 接收 VAD 分句 WAV -> Agent 驱动 Bot 走到身旁做表情/播 VRMA/语音回复并平滑过渡 -> UDP `:39539` 推 VMC 动作中断后平滑回归待机。
