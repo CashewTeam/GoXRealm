@@ -24,6 +24,8 @@ import {
   RoomInfo,
   RoomLayoutUpdatedData,
   RoomSwitchedData,
+  RoomWorldType,
+  RoomWorldUpdatedData,
   SeatUpdatedData,
   ServerErrorData,
   ServerPingResult,
@@ -31,6 +33,7 @@ import {
   Transform,
   UploadAvatarResult,
   WelcomeData,
+  XRWorldSyncData,
 } from "./protocol";
 
 export interface BridgeHandlers {
@@ -40,7 +43,10 @@ export interface BridgeHandlers {
   onRoomSwitched: (ev: RoomSwitchedData) => void;
   onSeatUpdated: (ev: SeatUpdatedData) => void;
   onRoomLayoutUpdated: (ev: RoomLayoutUpdatedData) => void;
+  onRoomWorldUpdated: (ev: RoomWorldUpdatedData) => void;
+  onXRWorldSync: (ev: XRWorldSyncData) => void;
   onPlayerRoleUpdated: (ev: PlayerRoleUpdatedData) => void;
+  onBridgeSocketOpen?: () => void;
   onServerError: (ev: ServerErrorData) => void;
   onTransform: (playerId: number, tf: Transform) => void;
   onVmc: (playerId: number, oscBytes: Uint8Array) => void;
@@ -121,6 +127,7 @@ export class BridgeClient {
           window.clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
         }
+        this.handlers.onBridgeSocketOpen?.();
         resolve();
       };
       ws.onerror = () => {
@@ -660,6 +667,30 @@ export class BridgeClient {
     }
   }
 
+  public async updateRoomWorld(
+    action: "set_type" | "takeover" | "release" | "reset_origin",
+    worldType: RoomWorldType,
+    worldAssetHash = ""
+  ): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/rooms/world`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, worldType, worldAssetHash }),
+      });
+    }
+  }
+
+  public async setWorldSubscribed(subscribed: boolean): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/world/subscribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscribed }),
+      });
+    }
+  }
+
   public getLocalPlainAvatarUrl(plainHash: string): string {
     return `http://${this.bridgeAddr}/bridge/avatar/local/${encodeURIComponent(plainHash)}`;
   }
@@ -773,6 +804,12 @@ export class BridgeClient {
             break;
           case "room_layout_updated":
             this.handlers.onRoomLayoutUpdated(env.data as RoomLayoutUpdatedData);
+            break;
+          case "room_world_updated":
+            this.handlers.onRoomWorldUpdated(env.data as RoomWorldUpdatedData);
+            break;
+          case "xr_world_sync":
+            this.handlers.onXRWorldSync(env.data as XRWorldSyncData);
             break;
           case "player_role_updated":
             this.handlers.onPlayerRoleUpdated(env.data as PlayerRoleUpdatedData);

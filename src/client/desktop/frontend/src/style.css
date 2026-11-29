@@ -1261,7 +1261,8 @@ body {
   flex-shrink: 0;
 }
 
-.seating-panel {
+.seating-panel,
+.world-panel {
   width: 280px;
   padding: 10px 12px;
   border-radius: 10px;
@@ -1272,6 +1273,35 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.world-status {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.world-toggles {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.world-toggle-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.world-toggle-item input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .seating-header {

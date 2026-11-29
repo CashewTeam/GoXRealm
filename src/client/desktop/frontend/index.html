@@ -173,6 +173,28 @@
           </div>
         </div>
 
+        <div class="world-panel">
+          <div class="seating-header">
+            <span>世界与场景</span>
+            <div id="world-type-segmented" class="layout-segmented" title="仅管理员可修改房间世界类型">
+              <button id="btn-world-default" type="button" class="seg-btn active" data-world="0">默认</button>
+              <button id="btn-world-xr" type="button" class="seg-btn" data-world="1">XR 扫描</button>
+              <button id="btn-world-usd" type="button" class="seg-btn" data-world="2">USD 预留</button>
+            </div>
+          </div>
+          <div id="world-status-text" class="world-status">默认虚拟场景</div>
+          <div class="world-toggles">
+            <label class="world-toggle-item" title="开启后接收管理员 XR 端实时扫描上传的平面">
+              <input id="chk-world-subscribe" type="checkbox" checked />
+              <span>订阅 XR 更新</span>
+            </label>
+            <label class="world-toggle-item" title="显示每个 XR 扫描平面上的语义类别与尺寸标签">
+              <input id="chk-xr-labels" type="checkbox" checked />
+              <span>语义文本框</span>
+            </label>
+          </div>
+        </div>
+
         <div class="avatar-panel">
           <div class="avatar-actions">
             <button id="btn-import-vrm" type="button" class="btn-tool">导入 VRM</button>

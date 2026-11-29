@@ -195,8 +195,23 @@ export interface RoomInfo {
   roomId: number;
   name: string;
   layoutType?: number;
+  worldType?: number;
+  worldOwnerPlayerId?: number;
+  worldOwnerName?: string;
+  worldAssetHash?: string;
   playerCount?: number;
   maxPlayers?: number;
+}
+
+export type RoomWorldType = 0 | 1 | 2;
+export const WORLD_TYPE_DEFAULT: RoomWorldType = 0;
+export const WORLD_TYPE_XR: RoomWorldType = 1;
+export const WORLD_TYPE_USD: RoomWorldType = 2;
+
+export function normalizeRoomWorldType(v?: number): RoomWorldType {
+  if (v === WORLD_TYPE_XR) return WORLD_TYPE_XR;
+  if (v === WORLD_TYPE_USD) return WORLD_TYPE_USD;
+  return WORLD_TYPE_DEFAULT;
 }
 
 export interface WelcomeData {
@@ -244,6 +259,34 @@ export interface PlayerRoleUpdatedData {
   playerId: number;
   uuid?: string;
   isAdmin: boolean;
+}
+
+export interface XRPlaneData {
+  id: string;
+  semantics: string;
+  orientation: number;
+  transform: Transform;
+  center?: [number, number, number];
+  size: [number, number];
+  vertices?: number[];
+  indices?: number[];
+}
+
+export interface RoomWorldUpdatedData {
+  roomId: number;
+  worldType: number;
+  worldOwnerPlayerId?: number;
+  worldOwnerName?: string;
+  worldAssetHash?: string;
+  seats?: PlayerSeatAssignment[];
+}
+
+export interface XRWorldSyncData {
+  roomId: number;
+  revision: number;
+  reset: boolean;
+  upserts?: XRPlaneData[];
+  removed?: string[];
 }
 
 export interface DiscoveryServer {

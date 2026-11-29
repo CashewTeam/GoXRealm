@@ -1,7 +1,15 @@
 import * as THREE from "three";
 import { VRMFirstPerson } from "@pixiv/three-vrm";
 import { VRMAnimation } from "@pixiv/three-vrm-animation";
-import { PlayerState, Transform, VmcBlendMode } from "../bridge/protocol";
+import {
+  normalizeRoomWorldType,
+  PlayerState,
+  RoomWorldType,
+  Transform,
+  VmcBlendMode,
+  WORLD_TYPE_XR,
+  XRWorldSyncData,
+} from "../bridge/protocol";
 import { VoiceManager } from "../audio/VoiceManager";
 import { decodeVmcPacket } from "../vrm/oscVmc";
 import {
@@ -13,6 +21,7 @@ import {
   ROOM_LAYOUT_SIDE_BY_SIDE,
   ROUND_BASE_RADIUS,
 } from "./seating";
+import { XRWorldRenderer } from "./XRWorldRenderer";
 import {
   ExpressionListInfo,
   LipSyncDebugState,
@@ -158,6 +167,9 @@ export class World {
   private assignedSeatIndex = 1;
   private assignedSpawnTransform: Transform = computeSeatTransform(ROOM_LAYOUT_ROUND, 1);
   private seatGuideGroup: THREE.Group | null = null;
+  private defaultWorldGroup = new THREE.Group();
+  private xrFallbackGrid: THREE.GridHelper | null = null;
+  private xrWorldRenderer = new XRWorldRenderer();
   private remotes = new Map<number, RemoteAvatar>();
 
   // Camera & game-style Pointer Lock look state
@@ -273,17 +285,18 @@ export class World {
     this.sunLight = sun;
     this.scene.add(sun);
 
+    this.defaultWorldGroup.name = "DefaultWorldGroup";
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(120, 120),
       new THREE.MeshStandardMaterial({ color: 0x1a2232, roughness: 0.9 })
     );
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
-    this.scene.add(floor);
+    this.defaultWorldGroup.add(floor);
 
     const grid = new THREE.GridHelper(100, 100, 0x3b63a8, 0x24314a);
     grid.position.y = 0.004;
-    this.scene.add(grid);
+    this.defaultWorldGroup.add(grid);
 
     const pillarMat = new THREE.MeshStandardMaterial({ color: 0x2b3a55, roughness: 0.6 });
     const ringPoints: [number, number][] = [
@@ -297,13 +310,47 @@ export class World {
       pillar.position.set(x, 1.6, z);
       pillar.castShadow = true;
       pillar.receiveShadow = true;
-      this.scene.add(pillar);
+      this.defaultWorldGroup.add(pillar);
     }
+    this.scene.add(this.defaultWorldGroup);
+
+    const xrGrid = new THREE.GridHelper(60, 60, 0x2a3b58, 0x1a2436);
+    xrGrid.position.y = -0.02;
+    xrGrid.visible = false;
+    this.xrFallbackGrid = xrGrid;
+    this.scene.add(xrGrid);
+    this.scene.add(this.xrWorldRenderer.root);
+  }
+
+  public setWorldType(worldType: RoomWorldType): void {
+    const normalized = normalizeRoomWorldType(worldType);
+    const isXR = normalized === WORLD_TYPE_XR;
+    this.defaultWorldGroup.visible = !isXR;
+    if (this.xrFallbackGrid) {
+      this.xrFallbackGrid.visible = isXR;
+    }
+    this.xrWorldRenderer.root.visible = isXR;
+    if (!isXR) {
+      this.xrWorldRenderer.clear();
+    }
+  }
+
+  public applyXRWorldSync(sync: XRWorldSyncData): number {
+    return this.xrWorldRenderer.applySync(sync);
+  }
+
+  public setXRLabelsVisible(visible: boolean): void {
+    this.xrWorldRenderer.setLabelsVisible(visible);
+  }
+
+  public getXRPlaneCount(): number {
+    return this.xrWorldRenderer.planeCount;
   }
 
   public setSessionActive(active: boolean, localName?: string, _localPlayerId?: number): void {
     this.inputEnabled = active;
     if (!active) {
+      this.setWorldType(0);
       this.posture = "stand";
       this.isSprinting = false;
       this.wasGrounded = true;

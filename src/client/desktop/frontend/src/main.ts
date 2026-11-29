@@ -14,6 +14,10 @@ import {
   RoomInfo,
   SavedServer,
   ServerPingResult,
+  normalizeRoomWorldType,
+  WORLD_TYPE_DEFAULT,
+  WORLD_TYPE_USD,
+  WORLD_TYPE_XR,
 } from "./bridge/protocol";
 import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
@@ -167,6 +171,14 @@ const btnLayoutSide = document.getElementById("btn-layout-side") as HTMLButtonEl
 const seatGrid = document.getElementById("seat-grid")!;
 const btnResetSeatPanel = document.getElementById("btn-reset-seat-panel") as HTMLButtonElement;
 
+const worldTypeSegmented = document.getElementById("world-type-segmented")!;
+const btnWorldDefault = document.getElementById("btn-world-default") as HTMLButtonElement;
+const btnWorldXr = document.getElementById("btn-world-xr") as HTMLButtonElement;
+const btnWorldUsd = document.getElementById("btn-world-usd") as HTMLButtonElement;
+const worldStatusText = document.getElementById("world-status-text")!;
+const chkWorldSubscribe = document.getElementById("chk-world-subscribe") as HTMLInputElement;
+const chkXrLabels = document.getElementById("chk-xr-labels") as HTMLInputElement;
+
 const roomCreateModal = document.getElementById("room-create-modal")!;
 const roomCreateForm = document.getElementById("room-create-form") as HTMLFormElement;
 const roomCreateName = document.getElementById("room-create-name") as HTMLInputElement;
@@ -302,9 +314,12 @@ function readStoredCameraMode(): CameraMode {
   }
 }
 
-let currentRoomInfo: RoomInfo = { roomId: 0, name: "Public Lobby", layoutType: 0, maxPlayers: 7 };
+let currentRoomInfo: RoomInfo = { roomId: 0, name: "Public Lobby", layoutType: 0, worldType: 0, maxPlayers: 7 };
 let mySeatIndex = 1;
 let myIsAdmin = false;
+let worldSubscribed = true;
+let xrLabelsVisible = true;
+let xrPlaneCount = 0;
 let myDisplayName = "";
 let myFullUuid = "";
 let hudMenuOpen = false;
@@ -1566,6 +1581,34 @@ function renderSeatingHUD(): void {
   }
 }
 
+function renderWorldHUD(): void {
+  const worldType = normalizeRoomWorldType(currentRoomInfo.worldType);
+  btnWorldDefault.classList.toggle("active", worldType === WORLD_TYPE_DEFAULT);
+  btnWorldXr.classList.toggle("active", worldType === WORLD_TYPE_XR);
+  btnWorldUsd.classList.toggle("active", worldType === WORLD_TYPE_USD);
+
+  btnWorldDefault.disabled = !myIsAdmin;
+  btnWorldXr.disabled = !myIsAdmin;
+  btnWorldUsd.disabled = !myIsAdmin;
+  worldTypeSegmented.title = myIsAdmin ? "切换当前房间的世界类型" : "仅管理员可修改房间世界类型";
+
+  chkWorldSubscribe.checked = worldSubscribed;
+  chkXrLabels.checked = xrLabelsVisible;
+
+  if (worldType === WORLD_TYPE_XR) {
+    const ownerName = currentRoomInfo.worldOwnerPlayerId
+      ? `接管者：${currentRoomInfo.worldOwnerName || `玩家 #${currentRoomInfo.worldOwnerPlayerId}`}`
+      : "已保留快照 · 暂无接管者";
+    worldStatusText.textContent = `XR 世界 · ${ownerName} · ${xrPlaneCount} 个平面`;
+  } else if (worldType === WORLD_TYPE_USD) {
+    worldStatusText.textContent = currentRoomInfo.worldAssetHash
+      ? `USD 预留模式 · 资产 ${currentRoomInfo.worldAssetHash.slice(0, 8)}`
+      : "USD 预留模式（暂未加载资产）";
+  } else {
+    worldStatusText.textContent = "默认虚拟场景";
+  }
+}
+
 function triggerResetToSeat(): void {
   if (!homeOverlay.classList.contains("hidden")) return;
   const seat = world.resetToAssignedSeat();
@@ -1632,7 +1675,13 @@ async function connectToServer(
     updateOnlineCount();
 
     world.applySeatPose(mySeatIndex, welcome.spawnTransform, true);
+    world.setWorldType(normalizeRoomWorldType(welcome.room.worldType));
+    xrPlaneCount = world.getXRPlaneCount();
     renderSeatingHUD();
+    renderWorldHUD();
+    if (worldSubscribed) {
+      void bridge.setWorldSubscribed(true);
+    }
 
     appendSystemMessage(
       `已进入 ${welcome.room.name}（${getRoomLayoutLabel(welcome.room.layoutType)} · 座位 #${mySeatIndex}${myIsAdmin ? " · 管理员" : ""} · ${welcome.encrypted ? "X25519 + AES-256-GCM 加密中" : "明文模式"}）`
@@ -2083,6 +2132,8 @@ function resetVoiceHud(): void {
 function showHome(errText?: string): void {
   myPlayerId = 0;
   myIsAdmin = false;
+  xrPlaneCount = 0;
+  currentRoomInfo = { roomId: 0, name: "Public Lobby", layoutType: 0, worldType: 0, maxPlayers: 7 };
   document.body.classList.remove("operation-mode");
   setHudMenuOpen(false);
   clearAsrLivePartials();
@@ -2091,6 +2142,7 @@ function showHome(errText?: string): void {
   playerListOverlay.classList.remove("hud-open");
   resetVoiceHud();
   world.setSessionActive(false);
+  renderWorldHUD();
   resetAvatarHud();
   hideAllModals();
   hud.classList.add("hidden");
@@ -2158,7 +2210,13 @@ const bridge = new BridgeClient({
     }
     updateOnlineCount();
     world.applySeatPose(mySeatIndex, ev.spawnTransform, true);
+    world.setWorldType(normalizeRoomWorldType(ev.room.worldType));
+    xrPlaneCount = world.getXRPlaneCount();
     renderSeatingHUD();
+    renderWorldHUD();
+    if (worldSubscribed) {
+      void bridge.setWorldSubscribed(true);
+    }
     void refreshRoomsList(ev.room.roomId);
     appendSystemMessage(
       `已切换至房间 #${ev.room.roomId} · ${ev.room.name}（${getRoomLayoutLabel(ev.room.layoutType)} · 座位 #${mySeatIndex}）`
@@ -2211,11 +2269,65 @@ const bridge = new BridgeClient({
     renderSeatingHUD();
     appendSystemMessage(`房间座位布局已切换为「${label}」，全员已按新布局归位`);
   },
+  onRoomWorldUpdated(ev) {
+    currentRoomInfo.worldType = ev.worldType;
+    currentRoomInfo.worldOwnerPlayerId = ev.worldOwnerPlayerId;
+    currentRoomInfo.worldOwnerName = ev.worldOwnerName;
+    currentRoomInfo.worldAssetHash = ev.worldAssetHash;
+
+    const wt = normalizeRoomWorldType(ev.worldType);
+    world.setWorldType(wt);
+    xrPlaneCount = world.getXRPlaneCount();
+
+    if (ev.seats && ev.seats.length > 0) {
+      for (const s of ev.seats) {
+        if (s.playerId === myPlayerId) {
+          mySeatIndex = s.seatIndex;
+          world.applySeatPose(s.seatIndex, s.transform, true);
+        } else {
+          const prev = playerSeatMap.get(s.playerId);
+          playerSeatMap.set(s.playerId, {
+            playerId: s.playerId,
+            uuid: prev?.uuid || "",
+            name: prev?.name || `玩家 #${s.playerId}`,
+            clientType: prev?.clientType ?? 2,
+            seatIndex: s.seatIndex,
+            isAdmin: prev?.isAdmin ?? false,
+          });
+          world.snapRemoteToSeat(s.playerId, s.transform);
+        }
+      }
+      renderSeatingHUD();
+      appendSystemMessage("XR 管理员已重置世界坐标，全员已按新原点归位");
+    } else if (wt === WORLD_TYPE_XR) {
+      const ownerMsg = ev.worldOwnerPlayerId
+        ? `${ev.worldOwnerName || `玩家 #${ev.worldOwnerPlayerId}`} 正在接管扫描上传`
+        : "接管者已释放，保留当前 XR 平面快照";
+      appendSystemMessage(`房间已切换为 XR 扫描世界（${ownerMsg}）`);
+    } else if (wt === WORLD_TYPE_USD) {
+      appendSystemMessage("房间已切换为 USD（预留）模式");
+    } else {
+      appendSystemMessage("房间已切回默认虚拟场景");
+    }
+
+    renderWorldHUD();
+  },
+  onXRWorldSync(ev) {
+    if (!worldSubscribed) return;
+    xrPlaneCount = world.applyXRWorldSync(ev);
+    renderWorldHUD();
+  },
+  onBridgeSocketOpen() {
+    if (myPlayerId > 0) {
+      void bridge.setWorldSubscribed(worldSubscribed);
+    }
+  },
   onPlayerRoleUpdated(ev) {
     if (ev.playerId === myPlayerId || (mySavedProfile?.uuid && ev.uuid === mySavedProfile.uuid)) {
       myIsAdmin = ev.isAdmin;
       renderSeatingHUD();
-      appendSystemMessage(ev.isAdmin ? "你已被设为房间管理员，可修改座位排布" : "你的管理员权限已被取消");
+      renderWorldHUD();
+      appendSystemMessage(ev.isAdmin ? "你已被设为房间管理员，可修改座位排布与世界场景" : "你的管理员权限已被取消");
       return;
     }
     const info = playerSeatMap.get(ev.playerId);
@@ -2989,6 +3101,29 @@ btnLayoutRound.addEventListener("click", () => {
 btnLayoutSide.addEventListener("click", () => {
   if (!myIsAdmin) return;
   void bridge.updateRoomLayout(1);
+});
+
+btnWorldDefault.addEventListener("click", () => {
+  if (!myIsAdmin) return;
+  void bridge.updateRoomWorld("set_type", WORLD_TYPE_DEFAULT);
+});
+btnWorldXr.addEventListener("click", () => {
+  if (!myIsAdmin) return;
+  void bridge.updateRoomWorld("set_type", WORLD_TYPE_XR);
+});
+btnWorldUsd.addEventListener("click", () => {
+  if (!myIsAdmin) return;
+  void bridge.updateRoomWorld("set_type", WORLD_TYPE_USD);
+});
+chkWorldSubscribe.addEventListener("change", () => {
+  worldSubscribed = chkWorldSubscribe.checked;
+  void bridge.setWorldSubscribed(worldSubscribed);
+  renderWorldHUD();
+});
+chkXrLabels.addEventListener("change", () => {
+  xrLabelsVisible = chkXrLabels.checked;
+  world.setXRLabelsVisible(xrLabelsVisible);
+  renderWorldHUD();
 });
 
 btnDisconnect.addEventListener("click", () => {
