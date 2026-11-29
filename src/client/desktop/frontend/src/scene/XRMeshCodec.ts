@@ -1,10 +1,12 @@
 import * as THREE from "three";
+import { unzlibSync, zlibSync } from "three/examples/jsm/libs/fflate.module.js";
 import { XRMeshChunkData } from "../bridge/protocol";
 
 export const XR_MESH_MAX_VERTICES = 8192;
 export const XR_MESH_MAX_INDICES = 49152;
 export const XR_MESH_BINARY_HEADER_BYTES = 7;
 export const XR_MESH_FLAG_HAS_SEMANTICS = 0x01;
+export const XR_MESH_FLAG_ZLIB = 0x02;
 
 export const XR_SEMANTIC_NAMES = [
   "UNKNOWN",
@@ -125,7 +127,8 @@ function decodeBase64ToBytes(b64: string): Uint8Array | null {
 export function encodeXRMeshPayload(
   verticesMm: Int16Array | number[],
   indices: Uint16Array | number[],
-  semantics?: Uint8Array | number[] | null
+  semantics?: Uint8Array | number[] | null,
+  compress = true
 ): string {
   if (verticesMm.length === 0 || verticesMm.length % 3 !== 0) {
     throw new Error("verticesMm length must be a non-zero multiple of 3");
@@ -143,18 +146,13 @@ export function encodeXRMeshPayload(
     throw new Error(`semantics length ${semantics!.length} != vertexCount ${vertexCount}`);
   }
 
-  const totalLen =
-    XR_MESH_BINARY_HEADER_BYTES + vertexCount * 6 + indexCount * 2 + (hasSem ? vertexCount : 0);
-  const buf = new Uint8Array(totalLen);
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const rawBodyLen = vertexCount * 6 + indexCount * 2 + (hasSem ? vertexCount : 0);
+  const rawBody = new Uint8Array(rawBodyLen);
+  const bodyView = new DataView(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
 
-  view.setUint16(0, vertexCount, true);
-  view.setUint32(2, indexCount, true);
-  buf[6] = hasSem ? XR_MESH_FLAG_HAS_SEMANTICS : 0;
-
-  let off = XR_MESH_BINARY_HEADER_BYTES;
+  let off = 0;
   for (let i = 0; i < verticesMm.length; i++) {
-    view.setInt16(off, verticesMm[i], true);
+    bodyView.setInt16(off, verticesMm[i], true);
     off += 2;
   }
   for (let i = 0; i < indexCount; i++) {
@@ -162,15 +160,32 @@ export function encodeXRMeshPayload(
     if (idx < 0 || idx >= vertexCount) {
       throw new Error(`index ${idx} out of bounds for ${vertexCount} vertices`);
     }
-    view.setUint16(off, idx, true);
+    bodyView.setUint16(off, idx, true);
     off += 2;
   }
   if (hasSem) {
     for (let i = 0; i < vertexCount; i++) {
-      buf[off + i] = semantics![i] & 0xff;
+      rawBody[off + i] = semantics![i] & 0xff;
     }
   }
-  return encodeBytesToBase64(buf);
+
+  let flags = hasSem ? XR_MESH_FLAG_HAS_SEMANTICS : 0;
+  let body: Uint8Array = rawBody;
+  if (compress) {
+    const compressed = zlibSync(rawBody);
+    if (compressed.byteLength < rawBody.byteLength) {
+      flags |= XR_MESH_FLAG_ZLIB;
+      body = compressed;
+    }
+  }
+
+  const out = new Uint8Array(XR_MESH_BINARY_HEADER_BYTES + body.byteLength);
+  const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  outView.setUint16(0, vertexCount, true);
+  outView.setUint32(2, indexCount, true);
+  out[6] = flags;
+  out.set(body, XR_MESH_BINARY_HEADER_BYTES);
+  return encodeBytesToBase64(out);
 }
 
 export function decodeXRMeshPayload(payloadB64: string): DecodedXRMeshPayload | null {
@@ -189,20 +204,33 @@ export function decodeXRMeshPayload(payloadB64: string): DecodedXRMeshPayload | 
   if (indexCount < 3 || indexCount % 3 !== 0 || indexCount > XR_MESH_MAX_INDICES) return null;
 
   const hasSemantics = (flags & XR_MESH_FLAG_HAS_SEMANTICS) !== 0;
-  const expectedLen =
-    XR_MESH_BINARY_HEADER_BYTES + vertexCount * 6 + indexCount * 2 + (hasSemantics ? vertexCount : 0);
-  if (bytes.byteLength !== expectedLen) return null;
+  const isZlib = (flags & XR_MESH_FLAG_ZLIB) !== 0;
+  const expectedBodyLen = vertexCount * 6 + indexCount * 2 + (hasSemantics ? vertexCount : 0);
 
+  let body: Uint8Array;
+  if (isZlib) {
+    try {
+      body = unzlibSync(bytes.subarray(XR_MESH_BINARY_HEADER_BYTES));
+    } catch {
+      return null;
+    }
+    if (body.byteLength !== expectedBodyLen) return null;
+  } else {
+    if (bytes.byteLength !== XR_MESH_BINARY_HEADER_BYTES + expectedBodyLen) return null;
+    body = bytes.subarray(XR_MESH_BINARY_HEADER_BYTES);
+  }
+
+  const bodyView = new DataView(body.buffer, body.byteOffset, body.byteLength);
   const positions = new Float32Array(vertexCount * 3);
-  let off = XR_MESH_BINARY_HEADER_BYTES;
+  let off = 0;
   for (let i = 0; i < positions.length; i++) {
-    positions[i] = view.getInt16(off, true) * 0.001;
+    positions[i] = bodyView.getInt16(off, true) * 0.001;
     off += 2;
   }
 
   const indices = new Uint16Array(indexCount);
   for (let i = 0; i < indexCount; i++) {
-    const idx = view.getUint16(off, true);
+    const idx = bodyView.getUint16(off, true);
     if (idx >= vertexCount) return null;
     indices[i] = idx;
     off += 2;
@@ -210,7 +238,7 @@ export function decodeXRMeshPayload(payloadB64: string): DecodedXRMeshPayload | 
 
   let semantics: Uint8Array | null = null;
   if (hasSemantics) {
-    semantics = bytes.slice(off, off + vertexCount);
+    semantics = body.slice(off, off + vertexCount);
   }
 
   return { vertexCount, indexCount, positions, indices, semantics };

@@ -1,10 +1,13 @@
 package protocol
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 )
@@ -42,6 +45,7 @@ const (
 	MaxXRMeshIndicesPerChunk  = 49152
 	XRMeshBinaryHeaderBytes   = 7
 	XRMeshFlagHasSemantics    = uint8(0x01)
+	XRMeshFlagZlib            = uint8(0x02)
 	MaxXRWorldSyncBatchBytes  = 256 * 1024
 )
 
@@ -199,24 +203,35 @@ func EncodeXRMeshPayload(verticesMm []int16, indices []uint16, semantics []uint8
 		flags |= XRMeshFlagHasSemantics
 	}
 
-	totalLen := XRMeshBinaryHeaderBytes + vertexCount*6 + indexCount*2 + len(semantics)
-	buf := make([]byte, totalLen)
-	binary.LittleEndian.PutUint16(buf[0:2], uint16(vertexCount))
-	binary.LittleEndian.PutUint32(buf[2:6], uint32(indexCount))
-	buf[6] = flags
-
-	off := XRMeshBinaryHeaderBytes
+	rawBodyLen := vertexCount*6 + indexCount*2 + len(semantics)
+	rawBody := make([]byte, rawBodyLen)
+	off := 0
 	for _, v := range verticesMm {
-		binary.LittleEndian.PutUint16(buf[off:off+2], uint16(v))
+		binary.LittleEndian.PutUint16(rawBody[off:off+2], uint16(v))
 		off += 2
 	}
 	for _, idx := range indices {
-		binary.LittleEndian.PutUint16(buf[off:off+2], idx)
+		binary.LittleEndian.PutUint16(rawBody[off:off+2], idx)
 		off += 2
 	}
 	if len(semantics) > 0 {
-		copy(buf[off:], semantics)
+		copy(rawBody[off:], semantics)
 	}
+
+	var compBuf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&compBuf, zlib.DefaultCompression)
+	if err == nil {
+		if _, werr := zw.Write(rawBody); werr == nil && zw.Close() == nil && compBuf.Len() < len(rawBody) {
+			flags |= XRMeshFlagZlib
+			rawBody = compBuf.Bytes()
+		}
+	}
+
+	buf := make([]byte, XRMeshBinaryHeaderBytes+len(rawBody))
+	binary.LittleEndian.PutUint16(buf[0:2], uint16(vertexCount))
+	binary.LittleEndian.PutUint32(buf[2:6], uint32(indexCount))
+	buf[6] = flags
+	copy(buf[XRMeshBinaryHeaderBytes:], rawBody)
 	return base64.StdEncoding.EncodeToString(buf), nil
 }
 
@@ -246,24 +261,48 @@ func DecodeXRMeshPayload(payloadB64 string) ([]int16, []uint16, []uint8, error) 
 	}
 
 	hasSemantics := (flags & XRMeshFlagHasSemantics) != 0
-	expectedLen := XRMeshBinaryHeaderBytes + vertexCount*6 + indexCount*2
+	isZlib := (flags & XRMeshFlagZlib) != 0
+	expectedBodyLen := vertexCount*6 + indexCount*2
 	if hasSemantics {
-		expectedLen += vertexCount
-	}
-	if len(raw) != expectedLen {
-		return nil, nil, nil, fmt.Errorf("payload length %d != expected %d", len(raw), expectedLen)
+		expectedBodyLen += vertexCount
 	}
 
-	off := XRMeshBinaryHeaderBytes
+	var body []byte
+	if isZlib {
+		zr, zerr := zlib.NewReader(bytes.NewReader(raw[XRMeshBinaryHeaderBytes:]))
+		if zerr != nil {
+			return nil, nil, nil, fmt.Errorf("invalid zlib header: %w", zerr)
+		}
+		decompressed, rerr := io.ReadAll(io.LimitReader(zr, int64(expectedBodyLen)+1))
+		cerr := zr.Close()
+		if rerr != nil {
+			return nil, nil, nil, fmt.Errorf("zlib decompress failed: %w", rerr)
+		}
+		if cerr != nil {
+			return nil, nil, nil, fmt.Errorf("zlib checksum failed: %w", cerr)
+		}
+		if len(decompressed) != expectedBodyLen {
+			return nil, nil, nil, fmt.Errorf("decompressed body length %d != expected %d", len(decompressed), expectedBodyLen)
+		}
+		body = decompressed
+	} else {
+		expectedLen := XRMeshBinaryHeaderBytes + expectedBodyLen
+		if len(raw) != expectedLen {
+			return nil, nil, nil, fmt.Errorf("payload length %d != expected %d", len(raw), expectedLen)
+		}
+		body = raw[XRMeshBinaryHeaderBytes:]
+	}
+
+	off := 0
 	verticesMm := make([]int16, vertexCount*3)
 	for i := range verticesMm {
-		verticesMm[i] = int16(binary.LittleEndian.Uint16(raw[off : off+2]))
+		verticesMm[i] = int16(binary.LittleEndian.Uint16(body[off : off+2]))
 		off += 2
 	}
 
 	indices := make([]uint16, indexCount)
 	for i := range indices {
-		idx := binary.LittleEndian.Uint16(raw[off : off+2])
+		idx := binary.LittleEndian.Uint16(body[off : off+2])
 		if int(idx) >= vertexCount {
 			return nil, nil, nil, fmt.Errorf("index %d out of bounds for %d vertices", idx, vertexCount)
 		}
@@ -274,7 +313,7 @@ func DecodeXRMeshPayload(payloadB64 string) ([]int16, []uint16, []uint8, error) 
 	var semantics []uint8
 	if hasSemantics {
 		semantics = make([]uint8, vertexCount)
-		copy(semantics, raw[off:off+vertexCount])
+		copy(semantics, body[off:off+vertexCount])
 	}
 	return verticesMm, indices, semantics, nil
 }

@@ -151,4 +151,46 @@ describe("XRMeshCodec", () => {
     expect(tableClusters.length).toBe(2);
     expect(wallClusters.length).toBe(2);
   });
+
+  test("compresses large semantic meshes with zlib and remains backward compatible with uncompressed payloads", () => {
+    const vertCount = 200;
+    const vertsMm = new Int16Array(vertCount * 3);
+    const semantics = new Uint8Array(vertCount);
+    const wallId = xrSemanticId("WALL");
+    const floorId = xrSemanticId("FLOOR");
+    for (let i = 0; i < vertCount; i++) {
+      vertsMm[i * 3] = (i % 20) * 50;
+      vertsMm[i * 3 + 1] = Math.floor(i / 20) * 50;
+      vertsMm[i * 3 + 2] = 0;
+      semantics[i] = i < vertCount / 2 ? wallId : floorId;
+    }
+    const indices = new Uint16Array(180);
+    for (let i = 0; i < 60; i++) {
+      const base = i * 3;
+      indices[i * 3] = base;
+      indices[i * 3 + 1] = base + 1;
+      indices[i * 3 + 2] = base + 2;
+    }
+
+    const compressedB64 = encodeXRMeshPayload(vertsMm, indices, semantics, true);
+    const rawB64 = encodeXRMeshPayload(vertsMm, indices, semantics, false);
+    expect(compressedB64.length).toBeLessThan(rawB64.length * 0.5);
+
+    const decodedZlib = decodeXRMeshPayload(compressedB64)!;
+    const decodedRaw = decodeXRMeshPayload(rawB64)!;
+    expect(decodedZlib).not.toBeNull();
+    expect(decodedRaw).not.toBeNull();
+    expect(decodedZlib.vertexCount).toBe(vertCount);
+    expect(Array.from(decodedZlib.indices)).toEqual(Array.from(indices));
+    expect(Array.from(decodedZlib.semantics!)).toEqual(Array.from(semantics));
+    expect(decodedZlib.positions[3]).toBeCloseTo(decodedRaw.positions[3], 5);
+
+    // Corrupted or truncated zlib payload is rejected cleanly
+    const rawBytes = Uint8Array.from(atob(compressedB64), (c) => c.charCodeAt(0));
+    rawBytes[Math.min(rawBytes.length - 5, 16)] ^= 0xff;
+    let corruptBin = "";
+    for (let i = 0; i < rawBytes.length; i++) corruptBin += String.fromCharCode(rawBytes[i]);
+    expect(decodeXRMeshPayload(btoa(corruptBin))).toBeNull();
+    expect(decodeXRMeshPayload(compressedB64.slice(0, compressedB64.length - 8))).toBeNull();
+  });
 });

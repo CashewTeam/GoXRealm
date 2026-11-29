@@ -182,6 +182,91 @@ func TestXRMeshPayloadEncodeDecodeAndSanitize(t *testing.T) {
 	}
 }
 
+func TestXRMeshPayloadZlibCompressionAndCompatibility(t *testing.T) {
+	const vertCount = 200
+	vertsMm := make([]int16, vertCount*3)
+	semantics := make([]uint8, vertCount)
+	wallID := XRSemanticID("WALL")
+	floorID := XRSemanticID("FLOOR")
+	for i := 0; i < vertCount; i++ {
+		vertsMm[i*3] = int16((i % 20) * 50)
+		vertsMm[i*3+1] = int16((i / 20) * 50)
+		vertsMm[i*3+2] = 0
+		if i < vertCount/2 {
+			semantics[i] = wallID
+		} else {
+			semantics[i] = floorID
+		}
+	}
+	indices := make([]uint16, 180)
+	for i := 0; i < 60; i++ {
+		base := uint16(i * 3)
+		indices[i*3] = base
+		indices[i*3+1] = base + 1
+		indices[i*3+2] = base + 2
+	}
+
+	encoded, err := EncodeXRMeshPayload(vertsMm, indices, semantics)
+	if err != nil {
+		t.Fatalf("encode zlib failed: %v", err)
+	}
+	rawBytes, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("base64 decode failed: %v", err)
+	}
+	if rawBytes[6]&XRMeshFlagZlib == 0 {
+		t.Fatalf("expected XRMeshFlagZlib to be set, flags=0x%02x", rawBytes[6])
+	}
+	uncompressedLen := XRMeshBinaryHeaderBytes + vertCount*6 + len(indices)*2 + len(semantics)
+	if len(rawBytes) >= uncompressedLen/2 {
+		t.Fatalf("expected >50%% reduction, compressed=%d uncompressed=%d", len(rawBytes), uncompressedLen)
+	}
+
+	gotVerts, gotIdx, gotSem, err := DecodeXRMeshPayload(encoded)
+	if err != nil {
+		t.Fatalf("decode zlib failed: %v", err)
+	}
+	if len(gotVerts) != len(vertsMm) || len(gotIdx) != len(indices) || len(gotSem) != len(semantics) {
+		t.Fatalf("round-trip length mismatch")
+	}
+	for i := range vertsMm {
+		if gotVerts[i] != vertsMm[i] {
+			t.Fatalf("vertex[%d]=%d != %d", i, gotVerts[i], vertsMm[i])
+		}
+	}
+	for i := range indices {
+		if gotIdx[i] != indices[i] {
+			t.Fatalf("index[%d]=%d != %d", i, gotIdx[i], indices[i])
+		}
+	}
+	for i := range semantics {
+		if gotSem[i] != semantics[i] {
+			t.Fatalf("sem[%d]=%d != %d", i, gotSem[i], semantics[i])
+		}
+	}
+
+	// Uncompressed payload without XRMeshFlagZlib still decodes cleanly.
+	rawUncompressed := make([]byte, XRMeshBinaryHeaderBytes+3*6+3*2+3)
+	binary.LittleEndian.PutUint16(rawUncompressed[0:2], 3)
+	binary.LittleEndian.PutUint32(rawUncompressed[2:6], 3)
+	rawUncompressed[6] = XRMeshFlagHasSemantics
+	binary.LittleEndian.PutUint16(rawUncompressed[XRMeshBinaryHeaderBytes+18+2:XRMeshBinaryHeaderBytes+18+4], 1)
+	binary.LittleEndian.PutUint16(rawUncompressed[XRMeshBinaryHeaderBytes+18+4:XRMeshBinaryHeaderBytes+18+6], 2)
+	rawUncompressed[XRMeshBinaryHeaderBytes+24] = wallID
+	rawUncompressed[XRMeshBinaryHeaderBytes+25] = wallID
+	rawUncompressed[XRMeshBinaryHeaderBytes+26] = wallID
+	if _, _, uSem, err := DecodeXRMeshPayload(base64.StdEncoding.EncodeToString(rawUncompressed)); err != nil || len(uSem) != 3 {
+		t.Fatalf("uncompressed legacy decode failed: err=%v len=%d", err, len(uSem))
+	}
+
+	// Corrupted zlib payload is rejected.
+	corrupted := append([]byte(nil), rawBytes...)
+	corrupted[len(corrupted)-1] ^= 0xFF
+	if _, _, _, err := DecodeXRMeshPayload(base64.StdEncoding.EncodeToString(corrupted)); err == nil {
+		t.Fatalf("expected corrupted zlib payload to fail")
+	}
+}
+
 func TestBuildXRMeshSyncBatches(t *testing.T) {
 	p1, err := EncodeXRMeshPayload([]int16{0, 0, 0, 100, 0, 0, 0, 100, 0}, []uint16{0, 1, 2}, []uint8{1, 1, 1})
 	if err != nil {
