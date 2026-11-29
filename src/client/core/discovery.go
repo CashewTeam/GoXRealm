@@ -27,9 +27,10 @@ func DiscoverLANServers(ctx context.Context, port int, timeout time.Duration) ([
 	defer conn.Close()
 
 	probe := []byte(protocol.DiscoveryProbeMagic)
-	// Broadcast on LAN AND probe localhost so servers running on the same machine respond reliably.
-	_, _ = conn.WriteToUDP(probe, &net.UDPAddr{IP: net.IPv4bcast, Port: port})
-	_, _ = conn.WriteToUDP(probe, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	// Broadcast on LAN (global + active IPv4 subnet directed broadcasts) AND probe localhost.
+	for _, target := range lanBroadcastTargets(port) {
+		_, _ = conn.WriteToUDP(probe, target)
+	}
 
 	deadline := time.Now().Add(timeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -68,4 +69,51 @@ func DiscoverLANServers(ctx context.Context, port int, timeout time.Duration) ([
 	}
 
 	return results, nil
+}
+
+func lanBroadcastTargets(port int) []*net.UDPAddr {
+	seen := make(map[string]struct{}, 8)
+	targets := make([]*net.UDPAddr, 0, 8)
+	addIP := func(ip net.IP) {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return
+		}
+		key := ip4.String()
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, &net.UDPAddr{IP: ip4, Port: port})
+	}
+
+	addIP(net.IPv4bcast)
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagBroadcast == 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				ipNet, ok := addr.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ip4 := ipNet.IP.To4()
+				if ip4 == nil || len(ipNet.Mask) != 4 {
+					continue
+				}
+				bcast := make(net.IP, 4)
+				for i := 0; i < 4; i++ {
+					bcast[i] = ip4[i] | ^ipNet.Mask[i]
+				}
+				addIP(bcast)
+			}
+		}
+	}
+	addIP(net.IPv4(127, 0, 0, 1))
+	return targets
 }

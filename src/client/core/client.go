@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +22,17 @@ import (
 	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
 )
+
+const (
+	defaultRealtimeSendInterval = 40 * time.Millisecond
+	defaultHeartbeatTimeout     = 15 * time.Second
+	defaultPingInterval         = 5 * time.Second
+	clientTextQueueSize         = 64
+	clientBinaryQueueSize       = 32
+)
+
+// ErrHeartbeatTimeout indicates no WebSocket frame/pong was received from the server within HeartbeatTimeout.
+var ErrHeartbeatTimeout = errors.New("server heartbeat timeout")
 
 // ConnectOptions configures how Client connects to a VRMLanServer.
 type ConnectOptions struct {
@@ -48,11 +62,129 @@ type Callbacks struct {
 	OnServerError       func(ev protocol.ErrorData)
 }
 
-// Client is the shared pure-Go networking client used by Desktop (MyGo) and Headless apps.
+type remotePlayerState struct {
+	playerID     uint32
+	transformSeq uint32
+	poseSeq      uint32
+	timestampMs  int64
+	hasTransform bool
+	hasPose      bool
+	transform    protocol.Transform
+	pose         protocol.HumanoidPoseFrame
+	version      uint64
+}
+
+type clientSession struct {
+	conn      *websocket.Conn
+	textCh    chan []byte
+	binFIFOCh chan []byte
+	latestMu  sync.Mutex
+	latestTF  []byte
+	latestVMC []byte
+	rtNotify  chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	errMu     sync.Mutex
+	closeErr  error
+}
+
+func newClientSession(conn *websocket.Conn) *clientSession {
+	return &clientSession{
+		conn:      conn,
+		textCh:    make(chan []byte, clientTextQueueSize),
+		binFIFOCh: make(chan []byte, clientBinaryQueueSize),
+		rtNotify:  make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+}
+
+func (s *clientSession) closeWith(reason string, err error) {
+	s.closeOnce.Do(func() {
+		if err != nil {
+			s.errMu.Lock()
+			s.closeErr = err
+			s.errMu.Unlock()
+		}
+		close(s.done)
+		if err != nil {
+			_ = s.conn.CloseNow()
+		} else {
+			_ = s.conn.Close(websocket.StatusNormalClosure, reason)
+		}
+	})
+}
+
+func (s *clientSession) getCloseErr() error {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	return s.closeErr
+}
+
+func (s *clientSession) enqueueText(data []byte) error {
+	cp := append([]byte(nil), data...)
+	select {
+	case <-s.done:
+		return errors.New("not connected")
+	case s.textCh <- cp:
+		return nil
+	default:
+		return errors.New("text send queue full")
+	}
+}
+
+func (s *clientSession) enqueueBinaryFIFO(data []byte) error {
+	cp := append([]byte(nil), data...)
+	select {
+	case <-s.done:
+		return errors.New("not connected")
+	case s.binFIFOCh <- cp:
+		return nil
+	default:
+		// Drop oldest realtime voice/custom frame rather than blocking XR render thread.
+		return nil
+	}
+}
+
+func (s *clientSession) enqueueLatestTransform(frame []byte) error {
+	cp := append([]byte(nil), frame...)
+	select {
+	case <-s.done:
+		return errors.New("not connected")
+	default:
+	}
+	s.latestMu.Lock()
+	s.latestTF = cp
+	s.latestMu.Unlock()
+	select {
+	case s.rtNotify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *clientSession) enqueueLatestVMC(frame []byte) error {
+	cp := append([]byte(nil), frame...)
+	select {
+	case <-s.done:
+		return errors.New("not connected")
+	default:
+	}
+	s.latestMu.Lock()
+	s.latestVMC = cp
+	s.latestMu.Unlock()
+	select {
+	case s.rtNotify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Client is the shared pure-Go networking client used by Desktop (MyGo), Headless, and Android/PICO apps.
 // It transparently handles X25519 key exchange and AES-256-GCM encryption for VRM, voice, and chat.
 type Client struct {
 	mu             sync.RWMutex
 	conn           *websocket.Conn
+	sess           *clientSession
 	cancel         context.CancelFunc
 	connected      bool
 	serverBase     string // normalized "http(s)://host:port"
@@ -63,27 +195,85 @@ type Client struct {
 	seatIndex      int
 	spawnTransform protocol.Transform
 	players        map[uint32]protocol.PlayerState
-	sessionKey  []byte
-	roomKey     []byte
-	callbacks   Callbacks
-	avatarCache *AvatarCache
-	httpClient  *http.Client
-	rttMs       atomic.Int64
-	seqText     atomic.Uint32
-	seqTrans    atomic.Uint32
-	seqVMC      atomic.Uint32
-	seqVoice    atomic.Uint32
-	writeMu     sync.Mutex
+	sessionKey     []byte
+	roomKey        []byte
+	callbacks      Callbacks
+	avatarCache    *AvatarCache
+	httpClient     *http.Client
+	rttMs          atomic.Int64
+	lastRxUnixMs   atomic.Int64
+	rtIntervalNs   atomic.Int64
+	hbTimeoutNs    atomic.Int64
+	seqText        atomic.Uint32
+	seqTrans       atomic.Uint32
+	seqVMC         atomic.Uint32
+	seqVoice       atomic.Uint32
+
+	remoteMu      sync.RWMutex
+	remoteStates  map[uint32]*remotePlayerState
+	remoteVersion atomic.Uint64
+}
+
+func newBaseClient(cb Callbacks, cache *AvatarCache) *Client {
+	c := &Client{
+		players:      make(map[uint32]protocol.PlayerState),
+		remoteStates: make(map[uint32]*remotePlayerState),
+		callbacks:    cb,
+		avatarCache:  cache,
+		httpClient:   &http.Client{Timeout: 10 * time.Second},
+	}
+	c.rtIntervalNs.Store(int64(defaultRealtimeSendInterval))
+	c.hbTimeoutNs.Store(int64(defaultHeartbeatTimeout))
+	return c
 }
 
 func NewClient(cb Callbacks) *Client {
 	cache, _ := NewAvatarCache("")
-	return &Client{
-		players:     make(map[uint32]protocol.PlayerState),
-		callbacks:   cb,
-		avatarCache: cache,
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
+	return newBaseClient(cb, cache)
+}
+
+// NewClientLazyCache creates a Client without touching "./cache" on disk.
+// Mobile/Android callers should call SetAvatarCacheDir before Connect/avatar operations.
+func NewClientLazyCache(cb Callbacks) *Client {
+	return newBaseClient(cb, nil)
+}
+
+// NewClientWithCacheDir creates a Client initialized with an explicit avatar cache directory.
+func NewClientWithCacheDir(cb Callbacks, dir string) (*Client, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("avatar cache dir is empty")
 	}
+	cache, err := NewAvatarCache(dir)
+	if err != nil {
+		return nil, err
+	}
+	return newBaseClient(cb, cache), nil
+}
+
+// SetRealtimeSendInterval configures the conflation send interval for Transform and VMC frames.
+// Default is 40ms (25 Hz). Values <= 0 disable throttling and flush updates immediately.
+func (c *Client) SetRealtimeSendInterval(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.rtIntervalNs.Store(int64(d))
+}
+
+func (c *Client) RealtimeSendInterval() time.Duration {
+	return time.Duration(c.rtIntervalNs.Load())
+}
+
+// SetHeartbeatTimeout configures client-side read-activity timeout for detecting silent disconnects.
+// Default is 15s. Values <= 0 disable client-side timeout detection.
+func (c *Client) SetHeartbeatTimeout(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.hbTimeoutNs.Store(int64(d))
+}
+
+func (c *Client) HeartbeatTimeout() time.Duration {
+	return time.Duration(c.hbTimeoutNs.Load())
 }
 
 func (c *Client) SetAvatarCacheDir(dir string) error {
@@ -225,9 +415,11 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
+	sess := newClientSession(conn)
 
 	c.mu.Lock()
 	c.conn = conn
+	c.sess = sess
 	c.cancel = cancel
 	c.connected = true
 	c.serverBase = httpBase
@@ -249,12 +441,16 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	cb := c.callbacks
 	c.mu.Unlock()
 
+	c.lastRxUnixMs.Store(time.Now().UnixMilli())
+	c.resetRemoteStates(welcome.PlayerID, welcome.Players)
+
 	if cb.OnConnected != nil {
 		cb.OnConnected(welcome)
 	}
 
-	go c.readLoop(runCtx, conn)
-	go c.pingLoop(runCtx)
+	go c.writeLoop(runCtx, sess)
+	go c.readLoop(runCtx, conn, sess)
+	go c.pingLoop(runCtx, sess)
 
 	return welcome, nil
 }
@@ -263,8 +459,10 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 func (c *Client) Disconnect() {
 	c.mu.Lock()
 	conn := c.conn
+	sess := c.sess
 	cancel := c.cancel
 	c.conn = nil
+	c.sess = nil
 	c.cancel = nil
 	c.connected = false
 	c.sessionKey = nil
@@ -272,10 +470,14 @@ func (c *Client) Disconnect() {
 	c.players = make(map[uint32]protocol.PlayerState)
 	c.mu.Unlock()
 
+	c.clearRemoteStates()
+
 	if cancel != nil {
 		cancel()
 	}
-	if conn != nil {
+	if sess != nil {
+		sess.closeWith("client_disconnect", nil)
+	} else if conn != nil {
 		_ = conn.Close(websocket.StatusNormalClosure, "client_disconnect")
 	}
 }
@@ -372,6 +574,43 @@ func (c *Client) Players() []protocol.PlayerState {
 		list = append(list, p)
 	}
 	return list
+}
+
+// ProbeServerHealth queries GET /api/v1/health on serverAddr and returns server metadata plus HTTP RTT in ms.
+func ProbeServerHealth(ctx context.Context, serverAddr string) (protocol.HealthResponse, int64, error) {
+	httpBase, _, err := NormalizeServerURLs(serverAddr)
+	if err != nil {
+		return protocol.HealthResponse{}, 0, err
+	}
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, httpBase+"/api/v1/health", nil)
+	if err != nil {
+		return protocol.HealthResponse{}, 0, err
+	}
+	hc := &http.Client{Timeout: 5 * time.Second}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return protocol.HealthResponse{}, 0, err
+	}
+	defer resp.Body.Close()
+	rttMs := time.Since(start).Milliseconds()
+	if rttMs < 0 {
+		rttMs = 0
+	}
+	if resp.StatusCode != http.StatusOK {
+		return protocol.HealthResponse{}, rttMs, fmt.Errorf("GET /api/v1/health returned %d", resp.StatusCode)
+	}
+	var out protocol.HealthResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
+		return protocol.HealthResponse{}, rttMs, err
+	}
+	return out, rttMs, nil
 }
 
 // FetchRooms queries GET /api/v1/rooms on the connected server.
@@ -501,6 +740,23 @@ func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileN
 	return hash, uploaded, nil
 }
 
+// UploadAndAnnounceAvatarFromFile reads a local file on disk, encrypts/uploads it (HEAD->PUT),
+// and broadcasts avatar_update without requiring callers to duplicate large byte slices across FFI/JNI.
+func (c *Client) UploadAndAnnounceAvatarFromFile(ctx context.Context, filePath string, fileName string) (hash string, uploaded bool, err error) {
+	cleanPath := strings.TrimSpace(filePath)
+	if cleanPath == "" {
+		return "", false, errors.New("avatar file path is empty")
+	}
+	data, err := os.ReadFile(cleanPath)
+	if err != nil {
+		return "", false, err
+	}
+	if strings.TrimSpace(fileName) == "" {
+		fileName = filepath.Base(cleanPath)
+	}
+	return c.UploadAndAnnounceAvatar(ctx, data, fileName)
+}
+
 // GetAvatarFilePath returns the local disk path for a raw (possibly encrypted) cached VRM hash.
 func (c *Client) GetAvatarFilePath(ctx context.Context, hash string) (path string, cacheHit bool, err error) {
 	c.mu.RLock()
@@ -519,10 +775,9 @@ func (c *Client) GetAvatarFilePath(ctx context.Context, hash string) (path strin
 	return cache.EnsureDownloaded(ctx, httpBase, hash)
 }
 
-// GetAvatarBytes downloads/reads the cached VRM by hash and automatically decrypts it
-// if encrypted==true. For convergent v2 avatars, it unseals plainHash first and hits the
-// local plaintext cache directly with zero HTTP download whenever possible.
-func (c *Client) GetAvatarBytes(ctx context.Context, hash string, encrypted bool, ivB64 string) ([]byte, bool, error) {
+// EnsurePlainAvatarFile ensures the decrypted plaintext blob for hash exists in local cache
+// and returns its filesystem path, avoiding large byte-array copies across JNI/FFI.
+func (c *Client) EnsurePlainAvatarFile(ctx context.Context, hash string, encrypted bool, ivB64 string) (localPlainPath string, cacheHit bool, err error) {
 	// If caller did not pass encrypted/iv explicitly, look up metadata from room players.
 	if !encrypted && ivB64 == "" {
 		c.mu.RLock()
@@ -543,61 +798,85 @@ func (c *Client) GetAvatarBytes(ctx context.Context, hash string, encrypted bool
 		roomKey := append([]byte(nil), c.roomKey...)
 		c.mu.RUnlock()
 		if cache == nil {
-			return nil, false, errors.New("avatar cache not initialized")
+			return "", false, errors.New("avatar cache not initialized")
 		}
 		if len(roomKey) != vrmcrypto.KeySize {
-			return nil, false, errors.New("room key unavailable to decrypt avatar")
+			return "", false, errors.New("room key unavailable to decrypt avatar")
 		}
 		plainSum, plainHash, _, err := vrmcrypto.UnsealConvergentAvatarPlainHash(roomKey, ivB64)
 		if err != nil {
-			return nil, false, fmt.Errorf("unseal avatar key failed: %w", err)
+			return "", false, fmt.Errorf("unseal avatar key failed: %w", err)
 		}
 		// Instant local plaintext cache hit (no HTTP download needed!)
 		if cache.HasLocal(plainHash) {
-			if plain, rErr := os.ReadFile(cache.Path(plainHash)); rErr == nil {
-				return plain, true, nil
-			}
+			return cache.Path(plainHash), true, nil
 		}
 		if httpBase == "" {
-			return nil, false, errors.New("not connected")
+			return "", false, errors.New("not connected")
 		}
 		ct, err := cache.FetchBytes(ctx, httpBase, hash)
 		if err != nil {
-			return nil, false, err
+			return "", false, err
 		}
 		plain, err := vrmcrypto.DecryptAvatarConvergent(plainSum, ct)
 		if err != nil {
-			return nil, false, fmt.Errorf("decrypt convergent avatar failed: %w", err)
+			return "", false, fmt.Errorf("decrypt convergent avatar failed: %w", err)
 		}
-		_, _, _ = cache.SaveLocal(plain)
-		return plain, false, nil
+		_, savedPath, err := cache.SaveLocal(plain)
+		if err != nil {
+			return "", false, err
+		}
+		return savedPath, false, nil
 	}
 
 	path, cacheHit, err := c.GetAvatarFilePath(ctx, hash)
 	if err != nil {
-		return nil, false, err
+		return "", false, err
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, cacheHit, err
+	if !encrypted {
+		return path, cacheHit, nil
 	}
 
-	if !encrypted {
-		return raw, cacheHit, nil
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", cacheHit, err
 	}
 	c.mu.RLock()
+	cache := c.avatarCache
 	roomKey := append([]byte(nil), c.roomKey...)
 	c.mu.RUnlock()
+	if cache == nil {
+		return "", cacheHit, errors.New("avatar cache not initialized")
+	}
 	if len(roomKey) != vrmcrypto.KeySize {
-		return nil, cacheHit, errors.New("room key unavailable to decrypt avatar")
+		return "", cacheHit, errors.New("room key unavailable to decrypt avatar")
 	}
 	nonce, err := base64.StdEncoding.DecodeString(ivB64)
 	if err != nil {
-		return nil, cacheHit, fmt.Errorf("invalid avatar iv: %w", err)
+		return "", cacheHit, fmt.Errorf("invalid avatar iv: %w", err)
 	}
 	plain, err := vrmcrypto.DecryptWithNonce(roomKey, nonce, raw)
 	if err != nil {
-		return nil, cacheHit, fmt.Errorf("decrypt avatar failed: %w", err)
+		return "", cacheHit, fmt.Errorf("decrypt avatar failed: %w", err)
+	}
+	_, savedPath, err := cache.SaveLocal(plain)
+	if err != nil {
+		return "", cacheHit, err
+	}
+	return savedPath, cacheHit, nil
+}
+
+// GetAvatarBytes downloads/reads the cached VRM by hash and automatically decrypts it
+// if encrypted==true. For convergent v2 avatars, it unseals plainHash first and hits the
+// local plaintext cache directly with zero HTTP download whenever possible.
+func (c *Client) GetAvatarBytes(ctx context.Context, hash string, encrypted bool, ivB64 string) ([]byte, bool, error) {
+	path, cacheHit, err := c.EnsurePlainAvatarFile(ctx, hash, encrypted, ivB64)
+	if err != nil {
+		return nil, cacheHit, err
+	}
+	plain, err := os.ReadFile(path)
+	if err != nil {
+		return nil, cacheHit, err
 	}
 	return plain, cacheHit, nil
 }
@@ -619,6 +898,22 @@ func (c *Client) SendVMC(oscPayload []byte) error {
 	return c.SendRawBinary(frame)
 }
 
+// SendPoseFrame converts a right-handed HumanoidPoseFrame into a Unity Left-Handed
+// VMC/OSC #bundle at the network boundary and queues it for transmission.
+func (c *Client) SendPoseFrame(frame protocol.HumanoidPoseFrame) error {
+	osc := protocol.EncodePoseToVMCBundle(frame)
+	return c.SendVMC(osc)
+}
+
+// SendPoseCompact decodes a Little-Endian JNI compact pose buffer and sends it via SendPoseFrame.
+func (c *Client) SendPoseCompact(compact []byte) error {
+	frame, err := protocol.DecodeCompactPoseFrame(compact)
+	if err != nil {
+		return err
+	}
+	return c.SendPoseFrame(frame)
+}
+
 func (c *Client) SendVoice(flags uint16, audioPayload []byte) error {
 	frame := protocol.EncodeBinaryFrame(protocol.BinaryHeader{
 		Version:  protocol.ProtocolVersion,
@@ -630,38 +925,41 @@ func (c *Client) SendVoice(flags uint16, audioPayload []byte) error {
 	return c.SendRawBinary(frame)
 }
 
-// SendRawBinary forwards a 12-byte-header binary packet to the server, transparently
-// encrypting Voice frames with AES-256-GCM when a room key is active.
+// SendRawBinary queues a 12-byte-header binary packet for asynchronous transmission,
+// encrypting Voice frames with AES-256-GCM when a room key is active and conflating
+// Transform/VMC frames to always send the latest state without blocking callers.
 func (c *Client) SendRawBinary(frame []byte) error {
 	c.mu.RLock()
-	conn := c.conn
+	sess := c.sess
 	connected := c.connected
 	pid := c.playerID
 	roomKey := c.roomKey
 	c.mu.RUnlock()
-	if !connected || conn == nil {
+	if !connected || sess == nil {
 		return errors.New("not connected")
 	}
 
 	out := frame
-	if len(roomKey) == vrmcrypto.KeySize {
-		if hdr, payload, err := protocol.DecodeBinaryFrame(frame); err == nil {
-			if hdr.MsgType == protocol.MsgVoice && (hdr.Flags&protocol.FlagEncrypted == 0) {
-				hdr.PlayerID = pid
-				hdr.Flags |= protocol.FlagEncrypted
-				nonce := vrmcrypto.BinaryFrameNonce(hdr)
-				if ct, err := vrmcrypto.EncryptWithNonce(roomKey, nonce[:], payload); err == nil {
-					out = protocol.EncodeBinaryFrame(hdr, ct)
-				}
+	hdr, payload, err := protocol.DecodeBinaryFrame(frame)
+	if err == nil {
+		if hdr.MsgType == protocol.MsgVoice && len(roomKey) == vrmcrypto.KeySize && (hdr.Flags&protocol.FlagEncrypted == 0) {
+			hdr.PlayerID = pid
+			hdr.Flags |= protocol.FlagEncrypted
+			nonce := vrmcrypto.BinaryFrameNonce(hdr)
+			if ct, encErr := vrmcrypto.EncryptWithNonce(roomKey, nonce[:], payload); encErr == nil {
+				out = protocol.EncodeBinaryFrame(hdr, ct)
 			}
 		}
+		switch hdr.MsgType {
+		case protocol.MsgTransform:
+			return sess.enqueueLatestTransform(out)
+		case protocol.MsgVMCOSC:
+			return sess.enqueueLatestVMC(out)
+		default:
+			return sess.enqueueBinaryFIFO(out)
+		}
 	}
-
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return conn.Write(ctx, websocket.MessageBinary, out)
+	return sess.enqueueBinaryFIFO(out)
 }
 
 func (c *Client) SendChat(text string) error {
@@ -712,27 +1010,193 @@ func (c *Client) sendAvatarUpdate(hash, fileName string, fileSize int64, encrypt
 
 func (c *Client) sendText(raw []byte) error {
 	c.mu.RLock()
-	conn := c.conn
+	sess := c.sess
 	connected := c.connected
 	c.mu.RUnlock()
-	if !connected || conn == nil {
+	if !connected || sess == nil {
 		return errors.New("not connected")
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return conn.Write(ctx, websocket.MessageText, raw)
+	return sess.enqueueText(raw)
 }
 
-func (c *Client) pingLoop(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+func (c *Client) writeLoop(ctx context.Context, sess *clientSession) {
+	var (
+		tfTimer     *time.Timer
+		tfTimerCh   <-chan time.Time
+		vmcTimer    *time.Timer
+		vmcTimerCh  <-chan time.Time
+		lastTFSent  time.Time
+		lastVMCSent time.Time
+	)
+	stopTimers := func() {
+		if tfTimer != nil {
+			tfTimer.Stop()
+			tfTimer = nil
+			tfTimerCh = nil
+		}
+		if vmcTimer != nil {
+			vmcTimer.Stop()
+			vmcTimer = nil
+			vmcTimerCh = nil
+		}
+	}
+	defer stopTimers()
+
+	writeFrame := func(typ websocket.MessageType, data []byte) bool {
+		wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := sess.conn.Write(wctx, typ, data)
+		cancel()
+		if err != nil {
+			sess.closeWith("write_error", err)
+			return false
+		}
+		return true
+	}
+
+	flushRealtime := func() bool {
+		interval := c.RealtimeSendInterval()
+		now := time.Now()
+
+		var tfData, vmcData []byte
+		sess.latestMu.Lock()
+		if sess.latestTF != nil {
+			if interval <= 0 || lastTFSent.IsZero() || now.Sub(lastTFSent) >= interval {
+				tfData = sess.latestTF
+				sess.latestTF = nil
+			} else if tfTimer == nil {
+				rem := interval - now.Sub(lastTFSent)
+				tfTimer = time.NewTimer(rem)
+				tfTimerCh = tfTimer.C
+			}
+		}
+		if sess.latestVMC != nil {
+			if interval <= 0 || lastVMCSent.IsZero() || now.Sub(lastVMCSent) >= interval {
+				vmcData = sess.latestVMC
+				sess.latestVMC = nil
+			} else if vmcTimer == nil {
+				rem := interval - now.Sub(lastVMCSent)
+				vmcTimer = time.NewTimer(rem)
+				vmcTimerCh = vmcTimer.C
+			}
+		}
+		sess.latestMu.Unlock()
+
+		if tfData != nil {
+			if tfTimer != nil {
+				tfTimer.Stop()
+				tfTimer = nil
+				tfTimerCh = nil
+			}
+			if !writeFrame(websocket.MessageBinary, tfData) {
+				return false
+			}
+			lastTFSent = time.Now()
+		}
+		if vmcData != nil {
+			if vmcTimer != nil {
+				vmcTimer.Stop()
+				vmcTimer = nil
+				vmcTimerCh = nil
+			}
+			if !writeFrame(websocket.MessageBinary, vmcData) {
+				return false
+			}
+			lastVMCSent = time.Now()
+		}
+		return true
+	}
+
+	for {
+		// Prioritize reliable text signaling frames over realtime binary frames.
+		select {
+		case <-ctx.Done():
+			return
+		case <-sess.done:
+			return
+		case data := <-sess.textCh:
+			if !writeFrame(websocket.MessageText, data) {
+				return
+			}
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-sess.done:
+			return
+		case data := <-sess.binFIFOCh:
+			if !writeFrame(websocket.MessageBinary, data) {
+				return
+			}
+			continue
+		default:
+		}
+
+		if !flushRealtime() {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-sess.done:
+			return
+		case data := <-sess.textCh:
+			if !writeFrame(websocket.MessageText, data) {
+				return
+			}
+		case data := <-sess.binFIFOCh:
+			if !writeFrame(websocket.MessageBinary, data) {
+				return
+			}
+		case <-sess.rtNotify:
+			if !flushRealtime() {
+				return
+			}
+		case <-tfTimerCh:
+			tfTimer = nil
+			tfTimerCh = nil
+			if !flushRealtime() {
+				return
+			}
+		case <-vmcTimerCh:
+			vmcTimer = nil
+			vmcTimerCh = nil
+			if !flushRealtime() {
+				return
+			}
+		}
+	}
+}
+
+func (c *Client) pingLoop(ctx context.Context, sess *clientSession) {
+	hbTimeout := c.HeartbeatTimeout()
+	pingInterval := defaultPingInterval
+	if hbTimeout > 0 && hbTimeout/3 < pingInterval {
+		pingInterval = hbTimeout / 3
+		if pingInterval < 50*time.Millisecond {
+			pingInterval = 50 * time.Millisecond
+		}
+	}
+	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sess.done:
+			return
 		case <-ticker.C:
+			if hbTimeout > 0 {
+				lastRx := c.lastRxUnixMs.Load()
+				if lastRx > 0 && time.Since(time.UnixMilli(lastRx)) > hbTimeout {
+					sess.closeWith("heartbeat_timeout", ErrHeartbeatTimeout)
+					return
+				}
+			}
 			raw, err := protocol.MarshalEnvelope(protocol.TypePing, c.seqText.Add(1), protocol.PingData{
 				T: time.Now().UnixMilli(),
 			})
@@ -743,20 +1207,29 @@ func (c *Client) pingLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
+func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clientSession) {
 	var readErr error
 	defer func() {
+		if closeErr := sess.getCloseErr(); closeErr != nil {
+			readErr = closeErr
+		}
+		sess.closeWith("read_loop_exit", nil)
+
 		c.mu.Lock()
 		wasSame := c.conn == conn
 		if wasSame {
 			c.conn = nil
+			c.sess = nil
 			c.connected = false
 		}
 		cb := c.callbacks
 		c.mu.Unlock()
 
-		if wasSame && cb.OnDisconnected != nil {
-			cb.OnDisconnected(readErr)
+		if wasSame {
+			c.clearRemoteStates()
+			if cb.OnDisconnected != nil {
+				cb.OnDisconnected(readErr)
+			}
 		}
 	}()
 
@@ -766,6 +1239,8 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 			readErr = err
 			return
 		}
+		c.lastRxUnixMs.Store(time.Now().UnixMilli())
+
 		switch mt {
 		case websocket.MessageText:
 			c.handleText(data)
@@ -800,7 +1275,20 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 						p.Transform = tf
 						c.players[hdr.PlayerID] = p
 					}
+					selfID := c.playerID
 					c.mu.Unlock()
+					if hdr.PlayerID != selfID {
+						c.updateRemoteTransform(hdr.PlayerID, hdr.SeqNum, tf, time.Now().UnixMilli())
+					}
+				}
+			} else if hdr.MsgType == protocol.MsgVMCOSC {
+				nowMs := time.Now().UnixMilli()
+				if pose, err := protocol.DecodeVMCBundleToPose(outPayload, nowMs); err == nil {
+					if len(pose.Bones) > 0 || len(pose.Blends) > 0 || len(pose.CustomBlends) > 0 || pose.ApplyBlend {
+						if hdr.PlayerID != c.PlayerID() {
+							c.updateRemotePose(hdr.PlayerID, hdr.SeqNum, pose)
+						}
+					}
 				}
 			}
 
@@ -831,7 +1319,11 @@ func (c *Client) handleText(raw []byte) {
 		if json.Unmarshal(env.Data, &p) == nil {
 			c.mu.Lock()
 			c.players[p.PlayerID] = p
+			selfID := c.playerID
 			c.mu.Unlock()
+			if p.PlayerID != selfID {
+				c.updateRemoteTransform(p.PlayerID, 0, p.Transform, time.Now().UnixMilli())
+			}
 			if cb.OnPlayerJoin != nil {
 				cb.OnPlayerJoin(p)
 			}
@@ -842,6 +1334,7 @@ func (c *Client) handleText(raw []byte) {
 			c.mu.Lock()
 			delete(c.players, ev.PlayerID)
 			c.mu.Unlock()
+			c.deleteRemoteState(ev.PlayerID)
 			if cb.OnPlayerLeave != nil {
 				cb.OnPlayerLeave(ev)
 			}
@@ -883,7 +1376,9 @@ func (c *Client) handleText(raw []byte) {
 			for _, p := range ev.Players {
 				c.players[p.PlayerID] = p
 			}
+			selfID := c.playerID
 			c.mu.Unlock()
+			c.resetRemoteStates(selfID, ev.Players)
 			if cb.OnRoomSwitched != nil {
 				cb.OnRoomSwitched(ev)
 			}
@@ -900,7 +1395,11 @@ func (c *Client) handleText(raw []byte) {
 				p.Transform = ev.Transform
 				c.players[ev.PlayerID] = p
 			}
+			selfID := c.playerID
 			c.mu.Unlock()
+			if ev.PlayerID != selfID {
+				c.updateRemoteTransform(ev.PlayerID, 0, ev.Transform, time.Now().UnixMilli())
+			}
 			if cb.OnSeatUpdated != nil {
 				cb.OnSeatUpdated(ev)
 			}
@@ -908,6 +1407,7 @@ func (c *Client) handleText(raw []byte) {
 	case protocol.TypeRoomLayoutUpdated:
 		var ev protocol.RoomLayoutUpdatedData
 		if json.Unmarshal(env.Data, &ev) == nil {
+			nowMs := time.Now().UnixMilli()
 			c.mu.Lock()
 			c.room.LayoutType = ev.LayoutType
 			for _, s := range ev.Seats {
@@ -920,7 +1420,13 @@ func (c *Client) handleText(raw []byte) {
 					c.players[s.PlayerID] = p
 				}
 			}
+			selfID := c.playerID
 			c.mu.Unlock()
+			for _, s := range ev.Seats {
+				if s.PlayerID != selfID {
+					c.updateRemoteTransform(s.PlayerID, 0, s.Transform, nowMs)
+				}
+			}
 			if cb.OnRoomLayoutUpdated != nil {
 				cb.OnRoomLayoutUpdated(ev)
 			}
@@ -977,4 +1483,122 @@ func (c *Client) handleText(raw []byte) {
 			cb.OnServerError(ev)
 		}
 	}
+}
+
+func (c *Client) clearRemoteStates() {
+	c.remoteMu.Lock()
+	c.remoteStates = make(map[uint32]*remotePlayerState)
+	c.remoteMu.Unlock()
+}
+
+func (c *Client) resetRemoteStates(selfID uint32, players []protocol.PlayerState) {
+	nowMs := time.Now().UnixMilli()
+	c.remoteMu.Lock()
+	c.remoteStates = make(map[uint32]*remotePlayerState, len(players))
+	for _, p := range players {
+		if p.PlayerID == selfID {
+			continue
+		}
+		ver := c.remoteVersion.Add(1)
+		c.remoteStates[p.PlayerID] = &remotePlayerState{
+			playerID:     p.PlayerID,
+			timestampMs:  nowMs,
+			hasTransform: true,
+			transform:    p.Transform,
+			version:      ver,
+		}
+	}
+	c.remoteMu.Unlock()
+}
+
+func (c *Client) deleteRemoteState(playerID uint32) {
+	c.remoteMu.Lock()
+	delete(c.remoteStates, playerID)
+	c.remoteMu.Unlock()
+}
+
+func (c *Client) updateRemoteTransform(playerID uint32, seq uint32, tf protocol.Transform, nowMs int64) {
+	c.remoteMu.Lock()
+	st, ok := c.remoteStates[playerID]
+	if !ok {
+		st = &remotePlayerState{playerID: playerID}
+		c.remoteStates[playerID] = st
+	}
+	st.transform = tf
+	if seq > 0 {
+		st.transformSeq = seq
+	} else {
+		st.transformSeq++
+	}
+	st.hasTransform = true
+	if nowMs > st.timestampMs {
+		st.timestampMs = nowMs
+	}
+	st.version = c.remoteVersion.Add(1)
+	c.remoteMu.Unlock()
+}
+
+func (c *Client) updateRemotePose(playerID uint32, seq uint32, pose protocol.HumanoidPoseFrame) {
+	c.remoteMu.Lock()
+	st, ok := c.remoteStates[playerID]
+	if !ok {
+		st = &remotePlayerState{playerID: playerID}
+		c.remoteStates[playerID] = st
+	}
+	st.pose = pose
+	if seq > 0 {
+		st.poseSeq = seq
+	} else {
+		st.poseSeq++
+	}
+	st.hasPose = true
+	if pose.TimestampMs > st.timestampMs {
+		st.timestampMs = pose.TimestampMs
+	}
+	st.version = c.remoteVersion.Add(1)
+	c.remoteMu.Unlock()
+}
+
+// PollRemoteSnapshots returns deep-copied right-handed Transform and HumanoidPoseFrame snapshots
+// for all remote players whose state changed since lastVersion, sorted by PlayerID.
+func (c *Client) PollRemoteSnapshots(lastVersion uint64) (uint64, []protocol.RemotePlayerSnapshot) {
+	c.remoteMu.RLock()
+	latest := c.remoteVersion.Load()
+	var out []protocol.RemotePlayerSnapshot
+	for _, st := range c.remoteStates {
+		if st.version <= lastVersion {
+			continue
+		}
+		snap := protocol.RemotePlayerSnapshot{
+			PlayerID:     st.playerID,
+			TransformSeq: st.transformSeq,
+			PoseSeq:      st.poseSeq,
+			TimestampMs:  st.timestampMs,
+			HasTransform: st.hasTransform,
+			HasPose:      st.hasPose,
+			Transform:    st.transform,
+		}
+		if st.hasPose {
+			snap.Pose = st.pose.Clone()
+		}
+		out = append(out, snap)
+	}
+	c.remoteMu.RUnlock()
+
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].PlayerID < out[j].PlayerID
+		})
+	}
+	return latest, out
+}
+
+// PollRemoteStatesCompact encodes all updated remote states since lastVersion into the
+// Little-Endian JNI compact byte slice. Returns (latestVersion, nil) when nothing changed.
+func (c *Client) PollRemoteStatesCompact(lastVersion uint64) (uint64, []byte) {
+	latest, snaps := c.PollRemoteSnapshots(lastVersion)
+	if len(snaps) == 0 {
+		return latest, nil
+	}
+	return latest, protocol.EncodeRemoteStatesSnapshot(latest, snaps)
 }
