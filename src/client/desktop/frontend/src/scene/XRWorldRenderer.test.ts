@@ -97,7 +97,7 @@ describe("XRWorldRenderer", () => {
       center: [0.5, 0, -0.5],
       size: [3.21, 2.81],
     });
-    expect(p1LabelPos.distanceTo(new THREE.Vector3(0.5, 0.06, -0.5))).toBeLessThan(1e-5);
+    expect(p1LabelPos.distanceTo(new THREE.Vector3(0.5, 0, -0.44))).toBeLessThan(1e-5);
 
     // Sub-rounding jitter should NOT trigger a label canvas redraw.
     renderer.applySync({

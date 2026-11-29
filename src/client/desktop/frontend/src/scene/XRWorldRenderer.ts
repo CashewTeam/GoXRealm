@@ -74,10 +74,8 @@ export function computePlaneLabelLocalPos(plane: XRPlaneData): THREE.Vector3 {
     cz = (minZ + maxZ) * 0.5;
   }
 
-  // Orientation matches PICO PlaneOrientation enum:
-  // 1 = HORIZONTAL_UPWARD, 2 = HORIZONTAL_DOWNWARD.
-  const yOffset = plane.orientation === 1 ? 0.06 : plane.orientation === 2 ? -0.06 : 0;
-  return new THREE.Vector3(cx, cy + yOffset, cz);
+  // PICO PlaneAnchor vertices lie in local XY (z=0) with local +Z as surface normal.
+  return new THREE.Vector3(cx, cy, cz + 0.06);
 }
 
 function buildPlaneGeometry(plane: XRPlaneData): { geo: THREE.BufferGeometry; usedFallbackRect: boolean } {
@@ -112,9 +110,6 @@ function buildPlaneGeometry(plane: XRPlaneData): { geo: THREE.BufferGeometry; us
   const w = Math.max(0.05, Number(plane.size?.[0] ?? 0) || 0.5);
   const h = Math.max(0.05, Number(plane.size?.[1] ?? 0) || 0.5);
   const geo = new THREE.PlaneGeometry(w, h);
-  if (plane.orientation !== 3) {
-    geo.rotateX(-Math.PI / 2);
-  }
   geo.computeVertexNormals();
   return { geo, usedFallbackRect: true };
 }
