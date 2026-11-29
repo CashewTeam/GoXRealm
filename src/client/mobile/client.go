@@ -30,6 +30,8 @@ type ClientListener interface {
 	OnSeatUpdated(eventJSON string)
 	OnRoomSwitched(eventJSON string)
 	OnRoomLayoutUpdated(eventJSON string)
+	OnRoomWorldUpdated(eventJSON string)
+	OnPlayerRoleUpdated(eventJSON string)
 	OnServerError(code string, message string)
 }
 
@@ -115,6 +117,24 @@ func NewMobileClient() *MobileClient {
 			}
 			if b, err := json.Marshal(ev); err == nil {
 				l.OnRoomLayoutUpdated(string(b))
+			}
+		},
+		OnRoomWorldUpdated: func(ev protocol.RoomWorldUpdatedData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnRoomWorldUpdated(string(b))
+			}
+		},
+		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnPlayerRoleUpdated(string(b))
 			}
 		},
 		OnServerError: func(ev protocol.ErrorData) {
@@ -219,6 +239,10 @@ func (m *MobileClient) PlayerUUID() string {
 	return m.core.PlayerUUID()
 }
 
+func (m *MobileClient) IsAdmin() bool {
+	return m.core.IsAdmin()
+}
+
 func (m *MobileClient) RTTMs() int64 {
 	return m.core.RTTMs()
 }
@@ -230,6 +254,20 @@ func (m *MobileClient) SeatIndex() int {
 // SelectSeat requests the server to move the local player to seatIndex (>= 1).
 func (m *MobileClient) SelectSeat(seatIndex int) error {
 	return m.core.SelectSeat(seatIndex)
+}
+
+// UpdateRoomWorld requests updating the room world mode, XR takeover/release, or resetting world origin.
+func (m *MobileClient) UpdateRoomWorld(action string, worldType int) error {
+	return m.core.UpdateRoomWorld(action, protocol.RoomWorldType(worldType), "")
+}
+
+// SendXRWorldSyncJSON decodes an XRWorldSyncData JSON payload and uploads it to the active room.
+func (m *MobileClient) SendXRWorldSyncJSON(syncJSON string) error {
+	var sync protocol.XRWorldSyncData
+	if err := json.Unmarshal([]byte(syncJSON), &sync); err != nil {
+		return err
+	}
+	return m.core.SendXRWorldSync(sync)
 }
 
 // GetRoomInfoJSON returns the current room metadata serialized as JSON.

@@ -110,7 +110,7 @@ func newBridgeWS(conn *websocket.Conn) *bridgeWS {
 	conn.SetReadLimit(4 << 20)
 	return &bridgeWS{
 		conn:   conn,
-		textCh: make(chan []byte, 64),
+		textCh: make(chan []byte, 256),
 		binCh:  make(chan []byte, 64),
 		done:   make(chan struct{}),
 	}
@@ -298,6 +298,13 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.emitEvent("room_layout_updated", ev)
 			b.botGateway.PublishEvent("lifecycle", "room_layout_updated", ev)
 		},
+		OnRoomWorldUpdated: func(ev protocol.RoomWorldUpdatedData) {
+			b.emitEvent("room_world_updated", ev)
+			b.botGateway.PublishEvent("lifecycle", "room_world_updated", ev)
+		},
+		OnXRWorldSync: func(ev protocol.XRWorldSyncData) {
+			b.emitEvent("xr_world_sync", ev)
+		},
 		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
 			b.emitEvent("player_role_updated", ev)
 		},
@@ -435,6 +442,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/rooms/create", b.handleRoomCreate)
 	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
 	mux.HandleFunc("POST /bridge/rooms/layout", b.handleRoomLayoutUpdate)
+	mux.HandleFunc("POST /bridge/rooms/world", b.handleRoomWorldUpdate)
+	mux.HandleFunc("POST /bridge/world/subscribe", b.handleWorldSubscribe)
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
@@ -1952,6 +1961,32 @@ func (b *localBridge) handleRoomLayoutUpdate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := b.client.UpdateRoomLayout(req.LayoutType); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleRoomWorldUpdate(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RoomWorldUpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.UpdateRoomWorld(req.Action, req.WorldType, req.WorldAssetHash); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleWorldSubscribe(w http.ResponseWriter, r *http.Request) {
+	var req protocol.WorldSubscribeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.SetWorldSubscribed(req.Subscribed); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

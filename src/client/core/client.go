@@ -57,6 +57,8 @@ type Callbacks struct {
 	OnRoomSwitched      func(ev protocol.RoomSwitchedData)
 	OnSeatUpdated       func(ev protocol.SeatUpdatedData)
 	OnRoomLayoutUpdated func(ev protocol.RoomLayoutUpdatedData)
+	OnRoomWorldUpdated  func(ev protocol.RoomWorldUpdatedData)
+	OnXRWorldSync       func(ev protocol.XRWorldSyncData)
 	OnPlayerRoleUpdated func(ev protocol.PlayerRoleUpdatedData)
 	OnChat              func(msg protocol.ChatBroadcastData)
 	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
@@ -696,6 +698,39 @@ func (c *Client) SelectSeat(seatIndex int) error {
 func (c *Client) UpdateRoomLayout(layoutType protocol.RoomLayoutType) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdate, c.seqText.Add(1), protocol.RoomLayoutUpdateRequest{
 		LayoutType: protocol.NormalizeRoomLayout(layoutType),
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// UpdateRoomWorld requests changing room worldType, XR takeover/release, or resetting room world origin.
+func (c *Client) UpdateRoomWorld(action string, worldType protocol.RoomWorldType, assetHash string) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, c.seqText.Add(1), protocol.RoomWorldUpdateRequest{
+		Action:         action,
+		WorldType:      protocol.NormalizeRoomWorldType(worldType),
+		WorldAssetHash: assetHash,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// SendXRWorldSync uploads an XR scanned-plane snapshot or delta batch to the room.
+func (c *Client) SendXRWorldSync(sync protocol.XRWorldSyncData) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, c.seqText.Add(1), sync)
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// SetWorldSubscribed toggles XR world sync subscription for this client session.
+func (c *Client) SetWorldSubscribed(subscribed bool) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeWorldSubscribe, c.seqText.Add(1), protocol.WorldSubscribeRequest{
+		Subscribed: subscribed,
 	})
 	if err != nil {
 		return err
@@ -1424,25 +1459,34 @@ func (c *Client) handleText(raw []byte) {
 			nowMs := time.Now().UnixMilli()
 			c.mu.Lock()
 			c.room.LayoutType = ev.LayoutType
-			for _, s := range ev.Seats {
-				if s.PlayerID == c.playerID {
-					c.seatIndex = s.SeatIndex
-					c.spawnTransform = s.Transform
-				} else if p, ok := c.players[s.PlayerID]; ok {
-					p.SeatIndex = s.SeatIndex
-					p.Transform = s.Transform
-					c.players[s.PlayerID] = p
-				}
-			}
-			selfID := c.playerID
+			selfID := c.applySeatsLocked(ev.Seats)
 			c.mu.Unlock()
-			for _, s := range ev.Seats {
-				if s.PlayerID != selfID {
-					c.updateRemoteTransform(s.PlayerID, 0, s.Transform, nowMs)
-				}
-			}
+			c.syncRemoteSeats(selfID, ev.Seats, nowMs)
 			if cb.OnRoomLayoutUpdated != nil {
 				cb.OnRoomLayoutUpdated(ev)
+			}
+		}
+	case protocol.TypeRoomWorldUpdated:
+		var ev protocol.RoomWorldUpdatedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			nowMs := time.Now().UnixMilli()
+			c.mu.Lock()
+			c.room.WorldType = ev.WorldType
+			c.room.WorldOwnerPlayerID = ev.WorldOwnerPlayerID
+			c.room.WorldOwnerName = ev.WorldOwnerName
+			c.room.WorldAssetHash = ev.WorldAssetHash
+			selfID := c.applySeatsLocked(ev.Seats)
+			c.mu.Unlock()
+			c.syncRemoteSeats(selfID, ev.Seats, nowMs)
+			if cb.OnRoomWorldUpdated != nil {
+				cb.OnRoomWorldUpdated(ev)
+			}
+		}
+	case protocol.TypeXRWorldSync:
+		var ev protocol.XRWorldSyncData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			if cb.OnXRWorldSync != nil {
+				cb.OnXRWorldSync(ev)
 			}
 		}
 	case protocol.TypePlayerRoleUpdated:
@@ -1495,6 +1539,28 @@ func (c *Client) handleText(raw []byte) {
 		var ev protocol.ErrorData
 		if json.Unmarshal(env.Data, &ev) == nil && cb.OnServerError != nil {
 			cb.OnServerError(ev)
+		}
+	}
+}
+
+func (c *Client) applySeatsLocked(seats []protocol.PlayerSeatAssignment) uint32 {
+	for _, s := range seats {
+		if s.PlayerID == c.playerID {
+			c.seatIndex = s.SeatIndex
+			c.spawnTransform = s.Transform
+		} else if p, ok := c.players[s.PlayerID]; ok {
+			p.SeatIndex = s.SeatIndex
+			p.Transform = s.Transform
+			c.players[s.PlayerID] = p
+		}
+	}
+	return c.playerID
+}
+
+func (c *Client) syncRemoteSeats(selfID uint32, seats []protocol.PlayerSeatAssignment, nowMs int64) {
+	for _, s := range seats {
+		if s.PlayerID != selfID {
+			c.updateRemoteTransform(s.PlayerID, 0, s.Transform, nowMs)
 		}
 	}
 }

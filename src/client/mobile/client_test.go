@@ -25,6 +25,8 @@ type testListener struct {
 	seatUpdatedCh       chan protocol.SeatUpdatedData
 	roomSwitchedCh      chan protocol.RoomSwitchedData
 	roomLayoutUpdatedCh chan protocol.RoomLayoutUpdatedData
+	roomWorldUpdatedCh  chan protocol.RoomWorldUpdatedData
+	playerRoleUpdatedCh chan protocol.PlayerRoleUpdatedData
 	serverErrCh         chan string
 }
 
@@ -38,6 +40,8 @@ func newTestListener() *testListener {
 		seatUpdatedCh:       make(chan protocol.SeatUpdatedData, 8),
 		roomSwitchedCh:      make(chan protocol.RoomSwitchedData, 4),
 		roomLayoutUpdatedCh: make(chan protocol.RoomLayoutUpdatedData, 4),
+		roomWorldUpdatedCh:  make(chan protocol.RoomWorldUpdatedData, 8),
+		playerRoleUpdatedCh: make(chan protocol.PlayerRoleUpdatedData, 4),
 		serverErrCh:         make(chan string, 4),
 	}
 }
@@ -89,6 +93,20 @@ func (l *testListener) OnRoomLayoutUpdated(eventJSON string) {
 	var ev protocol.RoomLayoutUpdatedData
 	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
 		l.roomLayoutUpdatedCh <- ev
+	}
+}
+
+func (l *testListener) OnRoomWorldUpdated(eventJSON string) {
+	var ev protocol.RoomWorldUpdatedData
+	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
+		l.roomWorldUpdatedCh <- ev
+	}
+}
+
+func (l *testListener) OnPlayerRoleUpdated(eventJSON string) {
+	var ev protocol.PlayerRoleUpdatedData
+	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
+		l.playerRoleUpdatedCh <- ev
 	}
 }
 
@@ -299,6 +317,67 @@ func TestMobileClientEndToEnd(t *testing.T) {
 	}
 	if m1.SeatIndex() != 3 {
 		t.Fatalf("expected m1.SeatIndex()=3, got %d", m1.SeatIndex())
+	}
+
+	// Admin promotion -> XR takeover -> XR plane sync -> reset_origin round-trip
+	if m1.IsAdmin() {
+		t.Fatal("expected m1 not admin initially")
+	}
+	if !srv.SetAdmin(m1.PlayerUUID(), true) {
+		t.Fatal("SetAdmin failed")
+	}
+	select {
+	case roleEv := <-l1.playerRoleUpdatedCh:
+		if !roleEv.IsAdmin || roleEv.PlayerID != uint32(m1.PlayerID()) {
+			t.Fatalf("unexpected OnPlayerRoleUpdated: %+v", roleEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnPlayerRoleUpdated")
+	}
+	if !m1.IsAdmin() {
+		t.Fatal("expected m1.IsAdmin()=true after promotion")
+	}
+
+	if err := m1.UpdateRoomWorld(protocol.RoomWorldActionTakeover, int(protocol.WorldTypeXR)); err != nil {
+		t.Fatalf("m1 UpdateRoomWorld(takeover): %v", err)
+	}
+	select {
+	case worldEv := <-l2.roomWorldUpdatedCh:
+		if worldEv.WorldType != protocol.WorldTypeXR || worldEv.WorldOwnerPlayerID != uint32(m1.PlayerID()) {
+			t.Fatalf("unexpected m2 OnRoomWorldUpdated after takeover: %+v", worldEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 OnRoomWorldUpdated after takeover")
+	}
+	// Drain m1's takeover echo
+	select {
+	case <-l1.roomWorldUpdatedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m1 OnRoomWorldUpdated after takeover")
+	}
+
+	syncJSON, _ := json.Marshal(protocol.XRWorldSyncData{
+		RoomID:   0,
+		Revision: 1,
+		Reset:    true,
+		Upserts: []protocol.XRPlaneData{
+			{ID: "xr-floor", Semantics: "FLOOR", Orientation: 1, Size: [2]float32{3.0, 2.5}},
+		},
+	})
+	if err := m1.SendXRWorldSyncJSON(string(syncJSON)); err != nil {
+		t.Fatalf("m1 SendXRWorldSyncJSON: %v", err)
+	}
+
+	if err := m1.UpdateRoomWorld(protocol.RoomWorldActionResetOrigin, int(protocol.WorldTypeXR)); err != nil {
+		t.Fatalf("m1 UpdateRoomWorld(reset_origin): %v", err)
+	}
+	select {
+	case resetEv := <-l1.roomWorldUpdatedCh:
+		if len(resetEv.Seats) == 0 {
+			t.Fatalf("expected seats in reset_origin event, got %+v", resetEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m1 OnRoomWorldUpdated after reset_origin")
 	}
 
 	m2.Disconnect()
