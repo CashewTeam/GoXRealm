@@ -1,0 +1,295 @@
+package core
+
+import (
+	"encoding/json"
+	"testing"
+
+	"vrmlanserver/src/shared/protocol"
+)
+
+func decodeLastEnvelope(t *testing.T, s *mockSender) protocol.Envelope {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.texts) == 0 {
+		t.Fatalf("expected at least 1 text message, got 0")
+	}
+	var env protocol.Envelope
+	if err := json.Unmarshal(s.texts[len(s.texts)-1], &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	return env
+}
+
+func clearTexts(s *mockSender) {
+	s.mu.Lock()
+	s.texts = nil
+	s.mu.Unlock()
+}
+
+func TestWorldCreateNonAdminAndUpdatePermissions(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	cfg.AdminUUIDs = []string{"00000000-0000-4000-8000-000000000001"}
+	srv := NewServer(cfg)
+
+	deskAdminSender := &mockSender{}
+	deskAdmin, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            "00000000-0000-4000-8000-000000000001",
+		Name:            "DeskAdmin",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, deskAdminSender)
+	if err != nil {
+		t.Fatalf("register desk admin: %v", err)
+	}
+
+	guestSender := &mockSender{}
+	guest, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            "00000000-0000-4000-8000-000000000002",
+		Name:            "Guest",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, guestSender)
+	if err != nil {
+		t.Fatalf("register guest: %v", err)
+	}
+
+	clearTexts(deskAdminSender)
+	clearTexts(guestSender)
+
+	// Non-admin CAN create a room with optional worldType=1.
+	wtXR := protocol.WorldTypeXR
+	createRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomCreate, 1, protocol.RoomCreateRequest{
+		Name:      "GuestXRRoom",
+		WorldType: &wtXR,
+	})
+	srv.HandleTextMessage(guest.ID, createRaw)
+
+	env := decodeLastEnvelope(t, guestSender)
+	if env.Type != protocol.TypeRoomSwitched {
+		t.Fatalf("expected room_switched for non-admin create, got %s", env.Type)
+	}
+	var switched protocol.RoomSwitchedData
+	if err := json.Unmarshal(env.Data, &switched); err != nil {
+		t.Fatalf("unmarshal room_switched: %v", err)
+	}
+	if switched.Room.WorldType != protocol.WorldTypeXR {
+		t.Fatalf("expected created room worldType=XR(1), got %v", switched.Room.WorldType)
+	}
+
+	// Non-admin CANNOT update room world.
+	clearTexts(guestSender)
+	setDefaultRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 2, protocol.RoomWorldUpdateRequest{
+		Action:    protocol.RoomWorldActionSetType,
+		WorldType: protocol.WorldTypeDefault,
+	})
+	srv.HandleTextMessage(guest.ID, setDefaultRaw)
+	env = decodeLastEnvelope(t, guestSender)
+	if env.Type != protocol.TypeError {
+		t.Fatalf("expected error for non-admin room_world_update, got %s", env.Type)
+	}
+
+	// Desktop admin CANNOT takeover XR world.
+	clearTexts(deskAdminSender)
+	takeoverRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 3, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+	})
+	srv.HandleTextMessage(deskAdmin.ID, takeoverRaw)
+	env = decodeLastEnvelope(t, deskAdminSender)
+	if env.Type != protocol.TypeError {
+		t.Fatalf("expected error for desktop takeover, got %s", env.Type)
+	}
+}
+
+func TestXRWorldTakeoverSyncSubscribeResetAndDisconnectPreserve(t *testing.T) {
+	const (
+		xrAdminUUID = "11111111-1111-4111-8111-111111111111"
+		xrPeerUUID  = "22222222-2222-4222-8222-222222222222"
+		deskUUID    = "33333333-3333-4333-8333-333333333333"
+		lateDeskUID = "44444444-4444-4444-8444-444444444444"
+	)
+
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	cfg.AdminUUIDs = []string{xrAdminUUID}
+	srv := NewServer(cfg)
+
+	xrAdminSender := &mockSender{}
+	xrAdmin, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            xrAdminUUID,
+		Name:            "XRAdmin",
+		ClientType:      protocol.ClientTypeXR,
+	}, xrAdminSender)
+	if err != nil {
+		t.Fatalf("register xrAdmin: %v", err)
+	}
+
+	xrPeerSender := &mockSender{}
+	xrPeer, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            xrPeerUUID,
+		Name:            "XRPeer",
+		ClientType:      protocol.ClientTypeXR,
+	}, xrPeerSender)
+	if err != nil {
+		t.Fatalf("register xrPeer: %v", err)
+	}
+
+	deskSender := &mockSender{}
+	desk, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            deskUUID,
+		Name:            "DesktopViewer",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, deskSender)
+	if err != nil {
+		t.Fatalf("register desk: %v", err)
+	}
+
+	if xrPeer.WorldSubscribed() {
+		t.Fatalf("expected XR peer default worldSubscribed=false")
+	}
+	if !desk.WorldSubscribed() {
+		t.Fatalf("expected Desktop default worldSubscribed=true")
+	}
+
+	clearTexts(xrAdminSender)
+	clearTexts(xrPeerSender)
+	clearTexts(deskSender)
+
+	// XR admin takes over Lobby world.
+	takeoverRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 10, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+	})
+	srv.HandleTextMessage(xrAdmin.ID, takeoverRaw)
+
+	env := decodeLastEnvelope(t, deskSender)
+	if env.Type != protocol.TypeRoomWorldUpdated {
+		t.Fatalf("expected room_world_updated, got %s", env.Type)
+	}
+	var updated protocol.RoomWorldUpdatedData
+	_ = json.Unmarshal(env.Data, &updated)
+	if updated.WorldType != protocol.WorldTypeXR || updated.WorldOwnerPlayerID != xrAdmin.ID || updated.WorldOwnerName != "XRAdmin" {
+		t.Fatalf("unexpected takeover broadcast: %+v", updated)
+	}
+
+	// XR admin streams planes; subscribed desktop receives it, unsubscribed XR peer does not.
+	clearTexts(xrAdminSender)
+	clearTexts(xrPeerSender)
+	clearTexts(deskSender)
+
+	syncRaw, _ := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 11, protocol.XRWorldSyncData{
+		RoomID:   0,
+		Revision: 1,
+		Reset:    true,
+		Upserts: []protocol.XRPlaneData{
+			{
+				ID:          "floor-1",
+				Semantics:   "FLOOR",
+				Orientation: 1,
+				Size:        [2]float32{3.5, 2.8},
+				Vertices:    []float32{-1, 0, -1, 1, 0, -1, 1, 0, 1},
+				Indices:     []uint32{0, 1, 2},
+			},
+			{
+				ID:          "table-1",
+				Semantics:   "TABLE",
+				Orientation: 1,
+				Size:        [2]float32{1.2, 0.8},
+			},
+		},
+	})
+	srv.HandleTextMessage(xrAdmin.ID, syncRaw)
+
+	if len(xrAdminSender.texts) != 0 {
+		t.Fatalf("expected uploader not echoed back xr_world_sync")
+	}
+	if len(xrPeerSender.texts) != 0 {
+		t.Fatalf("expected unsubscribed XR peer to skip xr_world_sync, got %d", len(xrPeerSender.texts))
+	}
+	env = decodeLastEnvelope(t, deskSender)
+	if env.Type != protocol.TypeXRWorldSync {
+		t.Fatalf("expected desktop to receive xr_world_sync, got %s", env.Type)
+	}
+
+	// Non-owner cannot reset_origin.
+	clearTexts(deskSender)
+	resetRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 12, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionResetOrigin,
+	})
+	srv.HandleTextMessage(desk.ID, resetRaw)
+	if decodeLastEnvelope(t, deskSender).Type != protocol.TypeError {
+		t.Fatalf("expected non-owner reset_origin error")
+	}
+
+	// Active XR owner resets origin -> broadcasts room_world_updated with all members' seats.
+	clearTexts(deskSender)
+	srv.HandleTextMessage(xrAdmin.ID, resetRaw)
+	env = decodeLastEnvelope(t, deskSender)
+	if env.Type != protocol.TypeRoomWorldUpdated {
+		t.Fatalf("expected room_world_updated on reset_origin, got %s", env.Type)
+	}
+	var resetEv protocol.RoomWorldUpdatedData
+	_ = json.Unmarshal(env.Data, &resetEv)
+	if len(resetEv.Seats) != 3 {
+		t.Fatalf("expected 3 seats in reset_origin broadcast, got %d", len(resetEv.Seats))
+	}
+
+	// Disconnect XR owner -> worldOwnerPlayerId becomes 0, worldType remains XR, xrPlanes preserved!
+	clearTexts(deskSender)
+	srv.UnregisterPlayer(xrAdmin.ID, "disconnect")
+	env = decodeLastEnvelope(t, deskSender)
+	if env.Type != protocol.TypeRoomWorldUpdated {
+		t.Fatalf("expected room_world_updated after owner disconnect, got %s", env.Type)
+	}
+	var dcEv protocol.RoomWorldUpdatedData
+	_ = json.Unmarshal(env.Data, &dcEv)
+	if dcEv.WorldType != protocol.WorldTypeXR || dcEv.WorldOwnerPlayerID != 0 {
+		t.Fatalf("expected preserved XR world with cleared owner, got %+v", dcEv)
+	}
+
+	// Late desktop join: RegisterPlayer sends NO unsolicited xr_world_sync; world_subscribe(true) pulls snapshot.
+	lateSender := &mockSender{}
+	lateDesk, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            lateDeskUID,
+		Name:            "LateDesk",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, lateSender)
+	if err != nil {
+		t.Fatalf("register lateDesk: %v", err)
+	}
+	if len(lateSender.texts) != 0 {
+		t.Fatalf("expected no unsolicited xr_world_sync during RegisterPlayer, got %d", len(lateSender.texts))
+	}
+
+	subRaw, _ := protocol.MarshalEnvelope(protocol.TypeWorldSubscribe, 20, protocol.WorldSubscribeRequest{
+		Subscribed: true,
+	})
+	srv.HandleTextMessage(lateDesk.ID, subRaw)
+	env = decodeLastEnvelope(t, lateSender)
+	if env.Type != protocol.TypeXRWorldSync {
+		t.Fatalf("expected xr_world_sync snapshot after world_subscribe(true), got %s", env.Type)
+	}
+	var snap protocol.XRWorldSyncData
+	_ = json.Unmarshal(env.Data, &snap)
+	if !snap.Reset || len(snap.Upserts) != 2 {
+		t.Fatalf("expected reset=true and 2 preserved planes, got %+v", snap)
+	}
+
+	// Make lateDesk admin and switch back to Default (0) -> clears xrPlanes.
+	srv.SetAdmin(lateDeskUID, true)
+	clearTexts(lateSender)
+	defaultRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 21, protocol.RoomWorldUpdateRequest{
+		Action:    protocol.RoomWorldActionSetType,
+		WorldType: protocol.WorldTypeDefault,
+	})
+	srv.HandleTextMessage(lateDesk.ID, defaultRaw)
+
+	wt, _, planes := srv.rooms[0].SnapshotXRPlanes()
+	if wt != protocol.WorldTypeDefault || len(planes) != 0 {
+		t.Fatalf("expected default worldType and cleared xrPlanes, got wt=%v planes=%d", wt, len(planes))
+	}
+}

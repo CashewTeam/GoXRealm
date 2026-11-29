@@ -67,6 +67,10 @@ const (
 	TypeRoomLayoutUpdate  = "room_layout_update"
 	TypeRoomLayoutUpdated = "room_layout_updated"
 	TypePlayerRoleUpdated = "player_role_updated"
+	TypeRoomWorldUpdate   = "room_world_update"
+	TypeRoomWorldUpdated  = "room_world_updated"
+	TypeXRWorldSync       = "xr_world_sync"
+	TypeWorldSubscribe    = "world_subscribe"
 )
 
 const DiscoveryProbeMagic = "VRM_LAN_DISCOVER_V1"

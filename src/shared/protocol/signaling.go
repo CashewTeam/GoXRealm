@@ -38,11 +38,15 @@ type HelloData struct {
 }
 
 type RoomInfo struct {
-	RoomID      uint32         `json:"roomId"`
-	Name        string         `json:"name"`
-	LayoutType  RoomLayoutType `json:"layoutType"`
-	PlayerCount int            `json:"playerCount,omitempty"`
-	MaxPlayers  int            `json:"maxPlayers,omitempty"`
+	RoomID             uint32         `json:"roomId"`
+	Name               string         `json:"name"`
+	LayoutType         RoomLayoutType `json:"layoutType"`
+	WorldType          RoomWorldType  `json:"worldType"`
+	WorldOwnerPlayerID uint32         `json:"worldOwnerPlayerId,omitempty"`
+	WorldOwnerName     string         `json:"worldOwnerName,omitempty"`
+	WorldAssetHash     string         `json:"worldAssetHash,omitempty"`
+	PlayerCount        int            `json:"playerCount,omitempty"`
+	MaxPlayers         int            `json:"maxPlayers,omitempty"`
 }
 
 type PlayerState struct {
@@ -139,6 +143,7 @@ type RoomCreateRequest struct {
 	Name       string          `json:"name"`
 	MaxPlayers int             `json:"maxPlayers,omitempty"`
 	LayoutType *RoomLayoutType `json:"layoutType,omitempty"`
+	WorldType  *RoomWorldType  `json:"worldType,omitempty"`
 }
 
 type RoomSwitchRequest struct {
@@ -183,6 +188,44 @@ type PlayerRoleUpdatedData struct {
 	PlayerID uint32 `json:"playerId"`
 	UUID     string `json:"uuid,omitempty"`
 	IsAdmin  bool   `json:"isAdmin"`
+}
+
+type XRPlaneData struct {
+	ID          string     `json:"id"`
+	Semantics   string     `json:"semantics"`
+	Orientation uint8      `json:"orientation"`
+	Transform   Transform  `json:"transform"`
+	Center      [3]float32 `json:"center,omitempty"`
+	Size        [2]float32 `json:"size"`
+	Vertices    []float32  `json:"vertices,omitempty"`
+	Indices     []uint32   `json:"indices,omitempty"`
+}
+
+type RoomWorldUpdateRequest struct {
+	Action         string        `json:"action,omitempty"`
+	WorldType      RoomWorldType `json:"worldType"`
+	WorldAssetHash string        `json:"worldAssetHash,omitempty"`
+}
+
+type RoomWorldUpdatedData struct {
+	RoomID             uint32                 `json:"roomId"`
+	WorldType          RoomWorldType          `json:"worldType"`
+	WorldOwnerPlayerID uint32                 `json:"worldOwnerPlayerId,omitempty"`
+	WorldOwnerName     string                 `json:"worldOwnerName,omitempty"`
+	WorldAssetHash     string                 `json:"worldAssetHash,omitempty"`
+	Seats              []PlayerSeatAssignment `json:"seats,omitempty"`
+}
+
+type XRWorldSyncData struct {
+	RoomID   uint32        `json:"roomId"`
+	Revision uint64        `json:"revision"`
+	Reset    bool          `json:"reset"`
+	Upserts  []XRPlaneData `json:"upserts,omitempty"`
+	Removed  []string      `json:"removed,omitempty"`
+}
+
+type WorldSubscribeRequest struct {
+	Subscribed bool `json:"subscribed"`
 }
 
 type DiscoveryInfo struct {

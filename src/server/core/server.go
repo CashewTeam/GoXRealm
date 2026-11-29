@@ -173,6 +173,11 @@ func (s *Server) SetAdmin(uuid string, isAdmin bool) bool {
 		}); err == nil {
 			s.broadcastText(room, out, 0)
 		}
+		if !isAdmin {
+			if worldEv, released := room.ReleaseXRWorld(player.ID, false); released {
+				s.broadcastRoomWorldUpdated(room, worldEv)
+			}
+		}
 	}
 	action := "revoked"
 	if isAdmin {
@@ -222,7 +227,9 @@ func (s *Server) Stop() error {
 		r.mu.Lock()
 		r.players = make(map[uint32]*Player)
 		r.mu.Unlock()
-		if id != protocol.LobbyRoomID {
+		if id == protocol.LobbyRoomID {
+			r.ResetWorldState()
+		} else {
 			delete(s.rooms, id)
 		}
 	}
@@ -299,6 +306,21 @@ func (s *Server) ListRooms() []RoomSnapshot {
 
 // CreateRoom creates a new custom room (roomId >= 1) with its own random AES-256 room key.
 func (s *Server) CreateRoom(name string, maxPlayers int, layoutType ...protocol.RoomLayoutType) (protocol.RoomInfo, error) {
+	var lt *protocol.RoomLayoutType
+	if len(layoutType) > 0 {
+		v := layoutType[0]
+		lt = &v
+	}
+	return s.CreateRoomWithOptions(name, maxPlayers, lt, nil)
+}
+
+// CreateRoomWithOptions creates a new custom room with optional layoutType and worldType overrides.
+func (s *Server) CreateRoomWithOptions(
+	name string,
+	maxPlayers int,
+	layoutType *protocol.RoomLayoutType,
+	worldType *protocol.RoomWorldType,
+) (protocol.RoomInfo, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		trimmed = fmt.Sprintf("Room #%d", s.nextRoomID.Load()+1)
@@ -307,17 +329,22 @@ func (s *Server) CreateRoom(name string, maxPlayers int, layoutType ...protocol.
 		maxPlayers = s.cfg.MaxPlayers
 	}
 	layout := s.cfg.DefaultRoomLayout
-	if len(layoutType) > 0 {
-		layout = protocol.NormalizeRoomLayout(layoutType[0])
+	if layoutType != nil {
+		layout = protocol.NormalizeRoomLayout(*layoutType)
+	}
+	wt := protocol.WorldTypeDefault
+	if worldType != nil {
+		wt = protocol.NormalizeRoomWorldType(*worldType)
 	}
 	id := s.nextRoomID.Add(1)
-	room := newRoom(id, trimmed, maxPlayers, layout)
+	room := newRoom(id, trimmed, maxPlayers, layout, wt)
 
 	s.mu.Lock()
 	s.rooms[id] = room
 	s.mu.Unlock()
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d, layout=%s)", id, trimmed, maxPlayers, layout.String()))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d, layout=%s, world=%s)",
+		id, trimmed, maxPlayers, layout.String(), wt.String()))
 	return room.Info(), nil
 }
 
@@ -459,13 +486,16 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 	player.SetRoomID(targetRoomID)
 
 	if oldRoom != nil {
-		oldRoom.Remove(playerID)
+		_, _, worldEv := oldRoom.RemoveAndCheckWorldOwner(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
 			UUID:     player.UUID,
 			Reason:   "room_switch",
 		}); err == nil {
 			s.broadcastText(oldRoom, leaveBytes, playerID)
+		}
+		if worldEv != nil && oldRoom.Count() > 0 {
+			s.broadcastRoomWorldUpdated(oldRoom, *worldEv)
 		}
 		s.reapEmptyRoomIfCustom(oldRoomID)
 	}
@@ -528,13 +558,16 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		return
 	}
 	if room != nil {
-		room.Remove(playerID)
+		_, _, worldEv := room.RemoveAndCheckWorldOwner(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
 			UUID:     player.UUID,
 			Reason:   reason,
 		}); err == nil {
 			s.broadcastText(room, leaveBytes, playerID)
+		}
+		if worldEv != nil && room.Count() > 0 {
+			s.broadcastRoomWorldUpdated(room, *worldEv)
 		}
 		s.reapEmptyRoomIfCustom(roomID)
 	}
@@ -620,13 +653,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "INVALID_ROOM", "invalid room_create payload")
 			return
 		}
-		var info protocol.RoomInfo
-		var err error
-		if req.LayoutType != nil {
-			info, err = s.CreateRoom(req.Name, req.MaxPlayers, *req.LayoutType)
-		} else {
-			info, err = s.CreateRoom(req.Name, req.MaxPlayers)
-		}
+		info, err := s.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType)
 		if err != nil {
 			s.sendError(player, "ROOM_CREATE_FAILED", err.Error())
 			return
@@ -706,6 +733,105 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 		s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d layout updated to %s by player %d (%s)",
 			room.ID, layout.String(), player.ID, player.Name))
+
+	case protocol.TypeRoomWorldUpdate:
+		if !player.IsAdmin() {
+			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected room_world_update from non-admin player %d (%s)", player.ID, player.Name))
+			s.sendError(player, "FORBIDDEN", "仅管理员可修改房间世界状态")
+			return
+		}
+		if room == nil {
+			s.sendError(player, "ROOM_NOT_FOUND", "room not found")
+			return
+		}
+		var req protocol.RoomWorldUpdateRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_WORLD", "invalid room_world_update payload")
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(req.Action))
+		if action == "" {
+			action = protocol.RoomWorldActionSetType
+		}
+		switch action {
+		case protocol.RoomWorldActionSetType:
+			ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
+			s.broadcastRoomWorldUpdated(room, ev)
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
+				room.ID, ev.WorldType.String(), player.ID, player.Name))
+		case protocol.RoomWorldActionTakeover:
+			if player.ClientType != protocol.ClientTypeXR {
+				s.sendError(player, "FORBIDDEN", "仅 XR 客户端可接管房间世界")
+				return
+			}
+			ev := room.TakeoverXRWorld(player)
+			s.broadcastRoomWorldUpdated(room, ev)
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world taken over by player %d (%s)",
+				room.ID, player.ID, player.Name))
+		case protocol.RoomWorldActionRelease:
+			ev, ok := room.ReleaseXRWorld(player.ID, true)
+			if !ok {
+				return
+			}
+			s.broadcastRoomWorldUpdated(room, ev)
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world released by player %d (%s)",
+				room.ID, player.ID, player.Name))
+		case protocol.RoomWorldActionResetOrigin:
+			if room.WorldOwnerID() != player.ID {
+				s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管者可重置世界原点")
+				return
+			}
+			seats := room.ResetSeats()
+			ev := room.WorldStateEvent(seats)
+			s.broadcastRoomWorldUpdated(room, ev)
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d world origin reset by XR owner %d (%s)",
+				room.ID, player.ID, player.Name))
+		default:
+			s.sendError(player, "INVALID_WORLD", fmt.Sprintf("unknown room_world_update action: %s", action))
+		}
+
+	case protocol.TypeXRWorldSync:
+		if room == nil || !player.IsAdmin() || room.WorldOwnerID() != player.ID {
+			s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管管理员可上传平面")
+			return
+		}
+		var req protocol.XRWorldSyncData
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_WORLD_SYNC", "invalid xr_world_sync payload")
+			return
+		}
+		normalized, accepted := room.ApplyXRWorldSync(player.ID, req)
+		if !accepted {
+			return
+		}
+		if len(normalized.Upserts) == 0 && len(normalized.Removed) == 0 && !normalized.Reset {
+			return
+		}
+		out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, normalized)
+		if err != nil {
+			return
+		}
+		for _, target := range room.SubscribedTargets(player.ID) {
+			s.sendText(target, out)
+		}
+
+	case protocol.TypeWorldSubscribe:
+		var req protocol.WorldSubscribeRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_WORLD_SUBSCRIBE", "invalid world_subscribe payload")
+			return
+		}
+		player.SetWorldSubscribed(req.Subscribed)
+		if req.Subscribed && room != nil {
+			wt, rev, planes := room.SnapshotXRPlanes()
+			if wt == protocol.WorldTypeXR && len(planes) > 0 {
+				for _, batch := range protocol.BuildXRWorldSyncBatches(room.ID, rev, planes, protocol.MaxXRWorldSyncBatchBytes) {
+					if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batch); err == nil {
+						s.sendText(player, out)
+					}
+				}
+			}
+		}
 
 	default:
 		s.events.Publish(LevelWarn, "signal", fmt.Sprintf("unknown message type %q from player %d", env.Type, player.ID))
@@ -800,6 +926,12 @@ func (s *Server) sendError(p *Player, code, msg string) {
 func (s *Server) broadcastText(room *Room, data []byte, excludeID uint32) {
 	for _, target := range room.Targets(excludeID) {
 		s.sendText(target, data)
+	}
+}
+
+func (s *Server) broadcastRoomWorldUpdated(room *Room, ev protocol.RoomWorldUpdatedData) {
+	if out, err := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdated, 0, ev); err == nil {
+		s.broadcastText(room, out, 0)
 	}
 }
 

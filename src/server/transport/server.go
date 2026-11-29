@@ -141,13 +141,7 @@ func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	var info protocol.RoomInfo
-	var err error
-	if req.LayoutType != nil {
-		info, err = s.core.CreateRoom(req.Name, req.MaxPlayers, *req.LayoutType)
-	} else {
-		info, err = s.core.CreateRoom(req.Name, req.MaxPlayers)
-	}
+	info, err := s.core.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

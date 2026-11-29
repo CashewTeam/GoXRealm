@@ -27,6 +27,7 @@ type Player struct {
 	mu              sync.RWMutex
 	roomID          uint32
 	isAdmin         bool
+	worldSubscribed bool
 	seatIndex       int
 	avatarHash      string
 	avatarEncrypted bool
@@ -45,17 +46,18 @@ func newPlayer(id uint32, uuid string, hello protocol.HelloData, roomID uint32, 
 		name = "Player"
 	}
 	return &Player{
-		ID:           id,
-		UUID:         uuid,
-		Name:         name,
-		ClientType:   hello.ClientType,
-		JoinedAt:     now,
-		roomID:       roomID,
-		avatarHash:   hello.AvatarHash,
-		transform:    protocol.DefaultTransform(),
-		lastActiveAt: now,
-		sessionKey:   sessionKey,
-		sender:       sender,
+		ID:              id,
+		UUID:            uuid,
+		Name:            name,
+		ClientType:      hello.ClientType,
+		JoinedAt:        now,
+		roomID:          roomID,
+		worldSubscribed: hello.ClientType != protocol.ClientTypeXR,
+		avatarHash:      hello.AvatarHash,
+		transform:       protocol.DefaultTransform(),
+		lastActiveAt:    now,
+		sessionKey:      sessionKey,
+		sender:          sender,
 	}
 }
 
@@ -81,6 +83,19 @@ func (p *Player) IsAdmin() bool {
 func (p *Player) SetAdmin(isAdmin bool) {
 	p.mu.Lock()
 	p.isAdmin = isAdmin
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Player) WorldSubscribed() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.worldSubscribed
+}
+
+func (p *Player) SetWorldSubscribed(subscribed bool) {
+	p.mu.Lock()
+	p.worldSubscribed = subscribed
 	p.lastActiveAt = time.Now()
 	p.mu.Unlock()
 }

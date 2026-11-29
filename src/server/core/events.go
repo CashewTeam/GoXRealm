@@ -51,11 +51,13 @@ type PlayerSnapshot struct {
 }
 
 type RoomSnapshot struct {
-	RoomID     uint32                  `json:"roomId"`
-	Name       string                  `json:"name"`
-	LayoutType protocol.RoomLayoutType `json:"layoutType"`
-	MaxPlayers int                     `json:"maxPlayers"`
-	Players    []PlayerSnapshot        `json:"players"`
+	RoomID             uint32                  `json:"roomId"`
+	Name               string                  `json:"name"`
+	LayoutType         protocol.RoomLayoutType `json:"layoutType"`
+	WorldType          protocol.RoomWorldType  `json:"worldType"`
+	WorldOwnerPlayerID uint32                  `json:"worldOwnerPlayerId,omitempty"`
+	MaxPlayers         int                     `json:"maxPlayers"`
+	Players            []PlayerSnapshot        `json:"players"`
 }
 
 type eventBus struct {

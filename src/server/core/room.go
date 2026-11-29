@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
@@ -24,20 +25,32 @@ type Room struct {
 	MaxPlayers int
 	Key        []byte
 
-	mu         sync.RWMutex
-	layoutType protocol.RoomLayoutType
-	players    map[uint32]*Player
-	seats      map[int]uint32 // 1-based SeatIndex -> PlayerID
+	mu             sync.RWMutex
+	layoutType     protocol.RoomLayoutType
+	worldType      protocol.RoomWorldType
+	worldOwnerID   uint32
+	worldOwnerName string
+	worldAssetHash string
+	worldRevision  uint64
+	xrPlanes       map[string]protocol.XRPlaneData
+	players        map[uint32]*Player
+	seats          map[int]uint32 // 1-based SeatIndex -> PlayerID
 }
 
-func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType) *Room {
+func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType ...protocol.RoomWorldType) *Room {
 	key, _ := vrmcrypto.GenerateRandomKey()
+	wt := protocol.WorldTypeDefault
+	if len(worldType) > 0 {
+		wt = protocol.NormalizeRoomWorldType(worldType[0])
+	}
 	return &Room{
 		ID:         id,
 		Name:       name,
 		MaxPlayers: maxPlayers,
 		Key:        key,
 		layoutType: protocol.NormalizeRoomLayout(layoutType),
+		worldType:  wt,
+		xrPlanes:   make(map[string]protocol.XRPlaneData),
 		players:    make(map[uint32]*Player),
 		seats:      make(map[int]uint32),
 	}
@@ -85,6 +98,13 @@ func (r *Room) Add(p *Player) ([]protocol.PlayerState, int, protocol.Transform, 
 }
 
 func (r *Room) Remove(playerID uint32) (*Player, bool) {
+	p, ok, _ := r.RemoveAndCheckWorldOwner(playerID)
+	return p, ok
+}
+
+// RemoveAndCheckWorldOwner removes playerID and, if they were the active XR world owner,
+// clears the owner fields while preserving the room's worldType and last xrPlanes snapshot.
+func (r *Room) RemoveAndCheckWorldOwner(playerID uint32) (*Player, bool, *protocol.RoomWorldUpdatedData) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p, ok := r.players[playerID]
@@ -95,7 +115,14 @@ func (r *Room) Remove(playerID uint32) (*Player, bool) {
 		}
 		delete(r.players, playerID)
 	}
-	return p, ok
+	var worldEv *protocol.RoomWorldUpdatedData
+	if r.worldOwnerID == playerID {
+		r.worldOwnerID = 0
+		r.worldOwnerName = ""
+		ev := r.worldStateEventLocked(nil)
+		worldEv = &ev
+	}
+	return p, ok, worldEv
 }
 
 // SelectSeat moves playerID into targetSeat (1..MaxPlayers) if it is unoccupied,
@@ -132,7 +159,17 @@ func (r *Room) SetLayout(layoutType protocol.RoomLayoutType) []protocol.PlayerSe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.layoutType = protocol.NormalizeRoomLayout(layoutType)
+	return r.recomputeSeatsLocked()
+}
 
+// ResetSeats recomputes authoritative seat Transforms under the current layout for all members.
+func (r *Room) ResetSeats() []protocol.PlayerSeatAssignment {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.recomputeSeatsLocked()
+}
+
+func (r *Room) recomputeSeatsLocked() []protocol.PlayerSeatAssignment {
 	assignments := make([]protocol.PlayerSeatAssignment, 0, len(r.players))
 	for _, p := range r.players {
 		seat := p.SeatIndex()
@@ -153,6 +190,172 @@ func (r *Room) SetLayout(layoutType protocol.RoomLayoutType) []protocol.PlayerSe
 	return assignments
 }
 
+func (r *Room) WorldType() protocol.RoomWorldType {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.worldType
+}
+
+func (r *Room) WorldOwnerID() uint32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.worldOwnerID
+}
+
+func (r *Room) WorldStateEvent(seats []protocol.PlayerSeatAssignment) protocol.RoomWorldUpdatedData {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.worldStateEventLocked(seats)
+}
+
+func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) protocol.RoomWorldUpdatedData {
+	return protocol.RoomWorldUpdatedData{
+		RoomID:             r.ID,
+		WorldType:          r.worldType,
+		WorldOwnerPlayerID: r.worldOwnerID,
+		WorldOwnerName:     r.worldOwnerName,
+		WorldAssetHash:     r.worldAssetHash,
+		Seats:              seats,
+	}
+}
+
+func (r *Room) SetWorldType(wt protocol.RoomWorldType, assetHash string) protocol.RoomWorldUpdatedData {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	normalized := protocol.NormalizeRoomWorldType(wt)
+	r.worldType = normalized
+	r.worldOwnerID = 0
+	r.worldOwnerName = ""
+	r.worldRevision = 0
+	if normalized == protocol.WorldTypeUSD {
+		r.worldAssetHash = strings.TrimSpace(assetHash)
+	} else {
+		r.worldAssetHash = ""
+	}
+	if normalized != protocol.WorldTypeXR {
+		r.xrPlanes = make(map[string]protocol.XRPlaneData)
+	}
+	return r.worldStateEventLocked(nil)
+}
+
+func (r *Room) TakeoverXRWorld(p *Player) protocol.RoomWorldUpdatedData {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.worldType = protocol.WorldTypeXR
+	r.worldOwnerID = p.ID
+	r.worldOwnerName = p.Name
+	r.worldAssetHash = ""
+	r.worldRevision = 0
+	return r.worldStateEventLocked(nil)
+}
+
+// ReleaseXRWorld clears the current XR world owner while keeping worldType and cached xrPlanes intact.
+func (r *Room) ReleaseXRWorld(playerID uint32, force bool) (protocol.RoomWorldUpdatedData, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.worldOwnerID == 0 {
+		return protocol.RoomWorldUpdatedData{}, false
+	}
+	if !force && r.worldOwnerID != playerID {
+		return protocol.RoomWorldUpdatedData{}, false
+	}
+	r.worldOwnerID = 0
+	r.worldOwnerName = ""
+	return r.worldStateEventLocked(nil), true
+}
+
+func (r *Room) ResetWorldState() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.worldType = protocol.WorldTypeDefault
+	r.worldOwnerID = 0
+	r.worldOwnerName = ""
+	r.worldAssetHash = ""
+	r.worldRevision = 0
+	r.xrPlanes = make(map[string]protocol.XRPlaneData)
+}
+
+func (r *Room) ApplyXRWorldSync(ownerID uint32, sync protocol.XRWorldSyncData) (protocol.XRWorldSyncData, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.worldType != protocol.WorldTypeXR || r.worldOwnerID == 0 || r.worldOwnerID != ownerID {
+		return protocol.XRWorldSyncData{}, false
+	}
+	if sync.Revision > 0 && sync.Revision < r.worldRevision {
+		return protocol.XRWorldSyncData{}, false
+	}
+	if sync.Revision > 0 {
+		r.worldRevision = sync.Revision
+	} else {
+		r.worldRevision++
+		sync.Revision = r.worldRevision
+	}
+
+	if sync.Reset {
+		r.xrPlanes = make(map[string]protocol.XRPlaneData, len(sync.Upserts))
+	}
+
+	var cleanedRemoved []string
+	if len(sync.Removed) > 0 {
+		cleanedRemoved = make([]string, 0, len(sync.Removed))
+		for _, id := range sync.Removed {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
+				continue
+			}
+			delete(r.xrPlanes, trimmed)
+			cleanedRemoved = append(cleanedRemoved, trimmed)
+		}
+	}
+
+	var cleanedUpserts []protocol.XRPlaneData
+	if len(sync.Upserts) > 0 {
+		cleanedUpserts = make([]protocol.XRPlaneData, 0, len(sync.Upserts))
+		for _, raw := range sync.Upserts {
+			plane, ok := protocol.SanitizeXRPlane(raw)
+			if !ok {
+				continue
+			}
+			if _, exists := r.xrPlanes[plane.ID]; !exists && len(r.xrPlanes) >= protocol.MaxXRPlanesPerRoom {
+				continue
+			}
+			r.xrPlanes[plane.ID] = plane
+			cleanedUpserts = append(cleanedUpserts, plane)
+		}
+	}
+
+	return protocol.XRWorldSyncData{
+		RoomID:   r.ID,
+		Revision: sync.Revision,
+		Reset:    sync.Reset,
+		Upserts:  cleanedUpserts,
+		Removed:  cleanedRemoved,
+	}, true
+}
+
+func (r *Room) SnapshotXRPlanes() (protocol.RoomWorldType, uint64, []protocol.XRPlaneData) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	planes := make([]protocol.XRPlaneData, 0, len(r.xrPlanes))
+	for _, p := range r.xrPlanes {
+		planes = append(planes, p)
+	}
+	return r.worldType, r.worldRevision, planes
+}
+
+func (r *Room) SubscribedTargets(excludeID uint32) []*Player {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	targets := make([]*Player, 0, len(r.players))
+	for id, p := range r.players {
+		if id == excludeID || !p.WorldSubscribed() {
+			continue
+		}
+		targets = append(targets, p)
+	}
+	return targets
+}
+
 func (r *Room) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -163,11 +366,15 @@ func (r *Room) Info() protocol.RoomInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return protocol.RoomInfo{
-		RoomID:      r.ID,
-		Name:        r.Name,
-		LayoutType:  r.layoutType,
-		PlayerCount: len(r.players),
-		MaxPlayers:  r.MaxPlayers,
+		RoomID:             r.ID,
+		Name:               r.Name,
+		LayoutType:         r.layoutType,
+		WorldType:          r.worldType,
+		WorldOwnerPlayerID: r.worldOwnerID,
+		WorldOwnerName:     r.worldOwnerName,
+		WorldAssetHash:     r.worldAssetHash,
+		PlayerCount:        len(r.players),
+		MaxPlayers:         r.MaxPlayers,
 	}
 }
 
@@ -182,11 +389,13 @@ func (r *Room) Snapshot() RoomSnapshot {
 		return list[i].PlayerID < list[j].PlayerID
 	})
 	return RoomSnapshot{
-		RoomID:     r.ID,
-		Name:       r.Name,
-		LayoutType: r.layoutType,
-		MaxPlayers: r.MaxPlayers,
-		Players:    list,
+		RoomID:             r.ID,
+		Name:               r.Name,
+		LayoutType:         r.layoutType,
+		WorldType:          r.worldType,
+		WorldOwnerPlayerID: r.worldOwnerID,
+		MaxPlayers:         r.MaxPlayers,
+		Players:            list,
 	}
 }
 
