@@ -1,5 +1,14 @@
 import * as THREE from "three";
-import { XRPlaneData, XRWorldSyncData } from "../bridge/protocol";
+import { XRMeshChunkData, XRPlaneData, XRWorldMode, XRWorldSyncData } from "../bridge/protocol";
+import {
+  clusterMeshSemanticLabels,
+  DecodedXRMeshPayload,
+  decodeXRMeshPayload,
+  getSemanticMeshColorHex,
+  resolveTriangleSemanticId,
+  SEMANTIC_ID_DOOR,
+  SEMANTIC_ID_WINDOW,
+} from "./XRMeshCodec";
 
 export interface XRPlaneRenderEntry {
   id: string;
@@ -15,6 +24,22 @@ export interface XRPlaneRenderEntry {
   labelTexture: THREE.CanvasTexture | null;
   lastLabelText: string;
   usedFallbackRect: boolean;
+}
+
+export interface XRMeshChunkRenderEntry {
+  id: string;
+  raw: XRMeshChunkData;
+  decoded: DecodedXRMeshPayload;
+  group: THREE.Group;
+  solidMesh: THREE.Mesh | null;
+  wireframeMesh: THREE.Mesh | null;
+  windowMesh: THREE.Mesh | null;
+  doorMesh: THREE.Mesh | null;
+}
+
+interface MeshClusterLabelEntry {
+  group: THREE.Group;
+  material: THREE.MeshBasicMaterial;
 }
 
 export interface SurfaceLabelLayout {
@@ -302,6 +327,26 @@ export class XRWorldRenderer {
     polygonOffsetUnits: -1,
   });
 
+  public readonly meshSolidMaterial = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.85,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+    transparent: false,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+
+  public readonly meshWireframeMaterial = new THREE.MeshBasicMaterial({
+    color: 0x334155,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.22,
+    depthTest: true,
+    depthWrite: false,
+  });
+
   public readonly edgeMaterial = new THREE.LineBasicMaterial({
     color: 0x475569,
   });
@@ -309,6 +354,11 @@ export class XRWorldRenderer {
   public readonly unitLabelGeometry = new THREE.PlaneGeometry(1, 1);
 
   private planes = new Map<string, XRPlaneRenderEntry>();
+  private meshChunks = new Map<string, XRMeshChunkRenderEntry>();
+  private meshLabelsGroup = new THREE.Group();
+  private meshLabelEntries: MeshClusterLabelEntry[] = [];
+  private _activeMode: XRWorldMode = "plane";
+  private meshWireframeEnabled = false;
   private labelsVisible = true;
   private lastRevision = 0;
   public labelRedrawCount = 0;
@@ -316,14 +366,36 @@ export class XRWorldRenderer {
   constructor() {
     this.root.name = "XRWorldGroup";
     this.root.visible = false;
+    this.meshLabelsGroup.name = "XRMeshLabelsGroup";
+    this.root.add(this.meshLabelsGroup);
+  }
+
+  public get activeMode(): XRWorldMode {
+    return this._activeMode;
   }
 
   public get planeCount(): number {
     return this.planes.size;
   }
 
+  public get meshChunkCount(): number {
+    return this.meshChunks.size;
+  }
+
+  public get itemCount(): number {
+    return this._activeMode === "mesh" ? this.meshChunks.size : this.planes.size;
+  }
+
   public getEntry(id: string): XRPlaneRenderEntry | undefined {
     return this.planes.get(id);
+  }
+
+  public getMeshChunkEntry(id: string): XRMeshChunkRenderEntry | undefined {
+    return this.meshChunks.get(id);
+  }
+
+  public getMeshClusterLabelCount(): number {
+    return this.meshLabelEntries.length;
   }
 
   public setLabelsVisible(visible: boolean): void {
@@ -331,16 +403,53 @@ export class XRWorldRenderer {
     for (const entry of this.planes.values()) {
       entry.labelGroup.visible = visible;
     }
+    this.meshLabelsGroup.visible = visible;
+  }
+
+  public setMeshWireframe(enabled: boolean): void {
+    this.meshWireframeEnabled = enabled;
+    for (const entry of this.meshChunks.values()) {
+      if (entry.wireframeMesh) {
+        entry.wireframeMesh.visible = enabled;
+      }
+    }
   }
 
   public applySync(sync: XRWorldSyncData): number {
-    if (sync.reset) {
+    const inferredMode: XRWorldMode =
+      sync.xrMode === "mesh" ||
+      (!sync.xrMode &&
+        ((sync.meshUpserts?.length ?? 0) > 0 || (sync.meshRemoved?.length ?? 0) > 0))
+        ? "mesh"
+        : "plane";
+
+    if (sync.reset || inferredMode !== this._activeMode) {
       this.clear();
+      this._activeMode = inferredMode;
       this.lastRevision = sync.revision || 0;
     } else if (sync.revision > 0 && this.lastRevision > 0 && sync.revision < this.lastRevision) {
-      return this.planes.size;
+      return this.itemCount;
     } else if (sync.revision > 0) {
       this.lastRevision = sync.revision;
+    }
+
+    if (this._activeMode === "mesh") {
+      let meshChanged = false;
+      if (sync.meshRemoved) {
+        for (const id of sync.meshRemoved) {
+          if (this.removeMeshChunk(id)) meshChanged = true;
+        }
+      }
+      if (sync.meshUpserts) {
+        for (const chunk of sync.meshUpserts) {
+          if (!chunk?.id) continue;
+          if (this.upsertMeshChunk(chunk)) meshChanged = true;
+        }
+      }
+      if (meshChanged || sync.reset) {
+        this.rebuildMeshClusterLabels();
+      }
+      return this.meshChunks.size;
     }
 
     if (sync.removed) {
@@ -364,6 +473,14 @@ export class XRWorldRenderer {
       this.root.remove(entry.group);
     }
     this.planes.clear();
+
+    for (const entry of this.meshChunks.values()) {
+      this.disposeMeshEntry(entry);
+      this.root.remove(entry.group);
+    }
+    this.meshChunks.clear();
+    this.clearMeshClusterLabels();
+
     this.lastRevision = 0;
   }
 
@@ -372,6 +489,8 @@ export class XRWorldRenderer {
     this.planeMaterial.dispose();
     this.windowMaterial.dispose();
     this.doorMaterial.dispose();
+    this.meshSolidMaterial.dispose();
+    this.meshWireframeMaterial.dispose();
     this.edgeMaterial.dispose();
     this.unitLabelGeometry.dispose();
   }
@@ -566,5 +685,181 @@ export class XRWorldRenderer {
     entry.edges.geometry.dispose();
     entry.labelMaterial.map?.dispose();
     entry.labelMaterial.dispose();
+  }
+
+  private removeMeshChunk(id: string): boolean {
+    const entry = this.meshChunks.get(id);
+    if (!entry) return false;
+    this.root.remove(entry.group);
+    this.disposeMeshEntry(entry);
+    this.meshChunks.delete(id);
+    return true;
+  }
+
+  private disposeMeshEntry(entry: XRMeshChunkRenderEntry): void {
+    entry.solidMesh?.geometry.dispose();
+    entry.windowMesh?.geometry.dispose();
+    entry.doorMesh?.geometry.dispose();
+  }
+
+  private upsertMeshChunk(chunk: XRMeshChunkData): boolean {
+    const decoded = decodeXRMeshPayload(chunk.payloadB64);
+    if (!decoded) return false;
+
+    const existing = this.meshChunks.get(chunk.id);
+    if (existing) {
+      this.root.remove(existing.group);
+      this.disposeMeshEntry(existing);
+      this.meshChunks.delete(chunk.id);
+    }
+
+    const solidPos: number[] = [];
+    const solidColors: number[] = [];
+    const windowPos: number[] = [];
+    const doorPos: number[] = [];
+    const cTmp = new THREE.Color();
+
+    const { positions, indices, semantics } = decoded;
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const ia = indices[i];
+      const ib = indices[i + 1];
+      const ic = indices[i + 2];
+      const s0 = semantics ? semantics[ia] : 0;
+      const s1 = semantics ? semantics[ib] : 0;
+      const s2 = semantics ? semantics[ic] : 0;
+      const semId = resolveTriangleSemanticId(s0, s1, s2);
+
+      const ax = positions[ia * 3];
+      const ay = positions[ia * 3 + 1];
+      const az = positions[ia * 3 + 2];
+      const bx = positions[ib * 3];
+      const by = positions[ib * 3 + 1];
+      const bz = positions[ib * 3 + 2];
+      const cx = positions[ic * 3];
+      const cy = positions[ic * 3 + 1];
+      const cz = positions[ic * 3 + 2];
+
+      if (semId === SEMANTIC_ID_WINDOW) {
+        windowPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      } else if (semId === SEMANTIC_ID_DOOR) {
+        doorPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      } else {
+        solidPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+        cTmp.setHex(getSemanticMeshColorHex(semId));
+        solidColors.push(cTmp.r, cTmp.g, cTmp.b, cTmp.r, cTmp.g, cTmp.b, cTmp.r, cTmp.g, cTmp.b);
+      }
+    }
+
+    const group = new THREE.Group();
+    group.name = `XRMesh_${chunk.id}`;
+    const pos = chunk.transform?.pos ?? [0, 0, 0];
+    const rot = chunk.transform?.rot ?? [0, 0, 0, 1];
+    group.position.set(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+    group.quaternion.set(rot[0] || 0, rot[1] || 0, rot[2] || 0, rot[3] ?? 1).normalize();
+
+    let solidMesh: THREE.Mesh | null = null;
+    let wireframeMesh: THREE.Mesh | null = null;
+    if (solidPos.length >= 9) {
+      const solidGeo = new THREE.BufferGeometry();
+      solidGeo.setAttribute("position", new THREE.Float32BufferAttribute(solidPos, 3));
+      solidGeo.setAttribute("color", new THREE.Float32BufferAttribute(solidColors, 3));
+      solidGeo.computeVertexNormals();
+      solidGeo.computeBoundingSphere();
+
+      solidMesh = new THREE.Mesh(solidGeo, this.meshSolidMaterial);
+      solidMesh.receiveShadow = true;
+      solidMesh.castShadow = false;
+      solidMesh.renderOrder = 0;
+      group.add(solidMesh);
+
+      wireframeMesh = new THREE.Mesh(solidGeo, this.meshWireframeMaterial);
+      wireframeMesh.visible = this.meshWireframeEnabled;
+      wireframeMesh.renderOrder = 2;
+      group.add(wireframeMesh);
+    }
+
+    let windowMesh: THREE.Mesh | null = null;
+    if (windowPos.length >= 9) {
+      const winGeo = new THREE.BufferGeometry();
+      winGeo.setAttribute("position", new THREE.Float32BufferAttribute(windowPos, 3));
+      winGeo.computeVertexNormals();
+      windowMesh = new THREE.Mesh(winGeo, this.windowMaterial);
+      windowMesh.receiveShadow = false;
+      windowMesh.castShadow = false;
+      windowMesh.renderOrder = 1;
+      group.add(windowMesh);
+    }
+
+    let doorMesh: THREE.Mesh | null = null;
+    if (doorPos.length >= 9) {
+      const doorGeo = new THREE.BufferGeometry();
+      doorGeo.setAttribute("position", new THREE.Float32BufferAttribute(doorPos, 3));
+      doorGeo.computeVertexNormals();
+      doorMesh = new THREE.Mesh(doorGeo, this.doorMaterial);
+      doorMesh.receiveShadow = false;
+      doorMesh.castShadow = false;
+      doorMesh.renderOrder = 1;
+      group.add(doorMesh);
+    }
+
+    this.root.add(group);
+    this.meshChunks.set(chunk.id, {
+      id: chunk.id,
+      raw: chunk,
+      decoded,
+      group,
+      solidMesh,
+      wireframeMesh,
+      windowMesh,
+      doorMesh,
+    });
+    return true;
+  }
+
+  private clearMeshClusterLabels(): void {
+    for (const lbl of this.meshLabelEntries) {
+      this.meshLabelsGroup.remove(lbl.group);
+      lbl.material.map?.dispose();
+      lbl.material.dispose();
+    }
+    this.meshLabelEntries = [];
+  }
+
+  private rebuildMeshClusterLabels(): void {
+    this.clearMeshClusterLabels();
+    this.meshLabelsGroup.visible = this.labelsVisible;
+    if (this.meshChunks.size === 0) return;
+
+    const clusters = clusterMeshSemanticLabels(
+      Array.from(this.meshChunks.values()).map((e) => ({ chunk: e.raw, decoded: e.decoded })),
+      0.25
+    );
+    const localPlusZ = new THREE.Vector3(0, 0, 1);
+
+    for (const cluster of clusters) {
+      const labelText = formatXRPlaneLabel(cluster.semantics, [cluster.sizeW, cluster.sizeH]);
+      const decal = this.createLabelDecal(labelText);
+      const planeQuat = new THREE.Quaternion().setFromUnitVectors(localPlusZ, cluster.normal);
+      const synthPlane: XRPlaneData = {
+        id: cluster.key,
+        semantics: cluster.semantics,
+        orientation: 0,
+        transform: {
+          pos: [cluster.centroid.x, cluster.centroid.y, cluster.centroid.z],
+          rot: [planeQuat.x, planeQuat.y, planeQuat.z, planeQuat.w],
+        },
+        size: [cluster.sizeW, cluster.sizeH],
+      };
+      const layout = computeSurfaceLabelLayout(synthPlane, planeQuat, decal.aspect);
+
+      const wrapper = new THREE.Group();
+      wrapper.position.copy(cluster.centroid);
+      wrapper.quaternion.copy(planeQuat);
+      this.applyLabelLayout(decal.group, decal.frontMesh, decal.backMesh, layout);
+      wrapper.add(decal.group);
+
+      this.meshLabelsGroup.add(wrapper);
+      this.meshLabelEntries.push({ group: wrapper, material: decal.material });
+    }
   }
 }

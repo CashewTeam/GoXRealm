@@ -269,4 +269,65 @@ describe("XRWorldRenderer", () => {
 
     renderer.dispose();
   });
+
+  test("renders binary XR mesh chunks with semantic vertex colors, translucent windows/doors, wireframe, and clustered labels >= 0.25m2", async () => {
+    const { encodeXRMeshPayload, xrSemanticId } = await import("./XRMeshCodec");
+    const wallId = xrSemanticId("WALL");
+    const winId = xrSemanticId("WINDOW");
+    const doorId = xrSemanticId("DOOR");
+    const lampId = xrSemanticId("LAMP");
+
+    // Wall (2m x 2m = 4m2) + Window tri + Door tri + tiny Lamp tri (< 0.25m2)
+    const payload = encodeXRMeshPayload(
+      [
+        -1000, 0, 0, 1000, 0, 0, 1000, 2000, 0, -1000, 2000, 0, // wall quad
+        0, 500, 0, 800, 500, 0, 0, 1300, 0, // window tri
+        -900, 0, 0, -200, 0, 0, -900, 1500, 0, // door tri
+        0, 0, 500, 100, 0, 500, 0, 100, 500, // tiny lamp tri
+      ],
+      [0, 1, 2, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      [wallId, wallId, wallId, wallId, winId, winId, winId, doorId, doorId, doorId, lampId, lampId, lampId]
+    );
+
+    const renderer = new XRWorldRenderer();
+    const count = renderer.applySync({
+      roomId: 3,
+      revision: 1,
+      xrMode: "mesh",
+      reset: true,
+      meshUpserts: [
+        {
+          id: "chunk-1",
+          transform: { pos: [0, 0, -2], rot: [0, 0, 0, 1] },
+          bounds: [2, 2, 1],
+          payloadB64: payload,
+        },
+      ],
+    });
+
+    expect(count).toBe(1);
+    expect(renderer.activeMode).toBe("mesh");
+    expect(renderer.itemCount).toBe(1);
+
+    const entry = renderer.getMeshChunkEntry("chunk-1")!;
+    expect(entry).toBeDefined();
+    expect(entry.solidMesh).not.toBeNull();
+    expect(entry.solidMesh!.material).toBe(renderer.meshSolidMaterial);
+    expect(entry.solidMesh!.geometry.getAttribute("color")).toBeDefined();
+    expect(entry.windowMesh).not.toBeNull();
+    expect(entry.windowMesh!.material).toBe(renderer.windowMaterial);
+    expect(entry.doorMesh).not.toBeNull();
+    expect(entry.doorMesh!.material).toBe(renderer.doorMaterial);
+    expect(entry.wireframeMesh!.visible).toBe(false);
+
+    renderer.setMeshWireframe(true);
+    expect(entry.wireframeMesh!.visible).toBe(true);
+
+    // Clustered labels filter out small < 0.25m2 LAMP while preserving major WALL/WINDOW/DOOR clusters
+    expect(renderer.getMeshClusterLabelCount()).toBeGreaterThanOrEqual(2);
+    renderer.setLabelsVisible(false);
+    expect(renderer.getMeshClusterLabelCount()).toBeGreaterThanOrEqual(2);
+
+    renderer.dispose();
+  });
 });

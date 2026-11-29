@@ -33,6 +33,7 @@ import {
   Transform,
   UploadAvatarResult,
   WelcomeData,
+  XRWorldMode,
   XRWorldSyncData,
 } from "./protocol";
 
@@ -668,15 +669,20 @@ export class BridgeClient {
   }
 
   public async updateRoomWorld(
-    action: "set_type" | "takeover" | "release" | "reset_origin",
+    action: "set_type" | "takeover" | "release" | "reset_origin" | "set_xr_mode",
     worldType: RoomWorldType,
-    worldAssetHash = ""
+    worldAssetHash = "",
+    xrMode?: XRWorldMode
   ): Promise<void> {
     if (this.bridgeAddr) {
+      const payload: Record<string, unknown> = { action, worldType, worldAssetHash };
+      if (xrMode) {
+        payload.xrMode = xrMode;
+      }
       await fetch(`http://${this.bridgeAddr}/bridge/rooms/world`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, worldType, worldAssetHash }),
+        body: JSON.stringify(payload),
       });
     }
   }

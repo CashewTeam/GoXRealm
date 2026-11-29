@@ -18,6 +18,7 @@ import {
   WORLD_TYPE_DEFAULT,
   WORLD_TYPE_USD,
   WORLD_TYPE_XR,
+  normalizeXRWorldMode,
 } from "./bridge/protocol";
 import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
@@ -178,6 +179,7 @@ const btnWorldUsd = document.getElementById("btn-world-usd") as HTMLButtonElemen
 const worldStatusText = document.getElementById("world-status-text")!;
 const chkWorldSubscribe = document.getElementById("chk-world-subscribe") as HTMLInputElement;
 const chkXrLabels = document.getElementById("chk-xr-labels") as HTMLInputElement;
+const chkXrWireframe = document.getElementById("chk-xr-wireframe") as HTMLInputElement;
 const membersPanelCount = document.getElementById("members-panel-count")!;
 const membersHudList = document.getElementById("members-hud-list")!;
 
@@ -321,6 +323,7 @@ let mySeatIndex = 1;
 let myIsAdmin = false;
 let worldSubscribed = true;
 let xrLabelsVisible = true;
+let xrMeshWireframe = false;
 let xrPlaneCount = 0;
 let myDisplayName = "";
 let myFullUuid = "";
@@ -1659,12 +1662,16 @@ function renderWorldHUD(): void {
 
   chkWorldSubscribe.checked = worldSubscribed;
   chkXrLabels.checked = xrLabelsVisible;
+  chkXrWireframe.checked = xrMeshWireframe;
 
   if (worldType === WORLD_TYPE_XR) {
+    const xrMode = normalizeXRWorldMode(currentRoomInfo.xrMode ?? world.getXRMode());
     const ownerName = currentRoomInfo.worldOwnerPlayerId
       ? `接管者：${currentRoomInfo.worldOwnerName || `玩家 #${currentRoomInfo.worldOwnerPlayerId}`}`
       : "已保留快照 · 暂无接管者";
-    worldStatusText.textContent = `XR 世界 · ${ownerName} · ${xrPlaneCount} 个平面`;
+    const unit = xrMode === "mesh" ? "个网格块" : "个平面";
+    const modeLabel = xrMode === "mesh" ? "XR 网格模式" : "XR 平面模式";
+    worldStatusText.textContent = `${modeLabel} · ${ownerName} · ${xrPlaneCount} ${unit}`;
   } else if (worldType === WORLD_TYPE_USD) {
     worldStatusText.textContent = currentRoomInfo.worldAssetHash
       ? `USD 预留模式 · 资产 ${currentRoomInfo.worldAssetHash.slice(0, 8)}`
@@ -2338,13 +2345,14 @@ const bridge = new BridgeClient({
   },
   onRoomWorldUpdated(ev) {
     currentRoomInfo.worldType = ev.worldType;
+    currentRoomInfo.xrMode = ev.xrMode;
     currentRoomInfo.worldOwnerPlayerId = ev.worldOwnerPlayerId;
     currentRoomInfo.worldOwnerName = ev.worldOwnerName;
     currentRoomInfo.worldAssetHash = ev.worldAssetHash;
 
     const wt = normalizeRoomWorldType(ev.worldType);
     world.setWorldType(wt);
-    xrPlaneCount = world.getXRPlaneCount();
+    xrPlaneCount = world.getXRItemCount();
 
     if (ev.seats && ev.seats.length > 0) {
       for (const s of ev.seats) {
@@ -2381,6 +2389,9 @@ const bridge = new BridgeClient({
   },
   onXRWorldSync(ev) {
     if (!worldSubscribed) return;
+    if (ev.xrMode) {
+      currentRoomInfo.xrMode = ev.xrMode;
+    }
     xrPlaneCount = world.applyXRWorldSync(ev);
     renderWorldHUD();
   },
@@ -3191,6 +3202,11 @@ chkWorldSubscribe.addEventListener("change", () => {
 chkXrLabels.addEventListener("change", () => {
   xrLabelsVisible = chkXrLabels.checked;
   world.setXRLabelsVisible(xrLabelsVisible);
+  renderWorldHUD();
+});
+chkXrWireframe.addEventListener("change", () => {
+  xrMeshWireframe = chkXrWireframe.checked;
+  world.setXRMeshWireframe(xrMeshWireframe);
   renderWorldHUD();
 });
 

@@ -8,6 +8,7 @@ import {
   Transform,
   VmcBlendMode,
   WORLD_TYPE_XR,
+  XRWorldMode,
   XRWorldSyncData,
 } from "../bridge/protocol";
 import { VoiceManager } from "../audio/VoiceManager";
@@ -347,8 +348,20 @@ export class World {
     this.xrWorldRenderer.setLabelsVisible(visible);
   }
 
+  public setXRMeshWireframe(enabled: boolean): void {
+    this.xrWorldRenderer.setMeshWireframe(enabled);
+  }
+
   public getXRPlaneCount(): number {
-    return this.xrWorldRenderer.planeCount;
+    return this.xrWorldRenderer.itemCount;
+  }
+
+  public getXRMode(): XRWorldMode {
+    return this.xrWorldRenderer.activeMode;
+  }
+
+  public getXRItemCount(): number {
+    return this.xrWorldRenderer.itemCount;
   }
 
   public setSessionActive(active: boolean, localName?: string, _localPlayerId?: number): void {

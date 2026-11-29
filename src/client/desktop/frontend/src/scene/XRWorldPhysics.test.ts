@@ -338,4 +338,60 @@ describe("XRWorldPhysics", () => {
     expect(jumpedOn.pos.y).toBeCloseTo(0.75, 4);
     expect(jumpedOn.isGrounded).toBe(true);
   });
+
+  test("resolves mesh chunk collisions with door/window pass-through, stairway headroom, and negative floor fallback", async () => {
+    const { encodeXRMeshPayload, xrSemanticId } = await import("./XRMeshCodec");
+    const wallId = xrSemanticId("WALL");
+    const doorId = xrSemanticId("DOOR");
+    const stairId = xrSemanticId("STAIRWAY");
+    const ceilId = xrSemanticId("CEILING");
+
+    const physics = new XRWorldPhysics();
+
+    // Mesh chunk: wall at z=-2 with a DOOR cutout at x=[-0.6, 0.6], solid wall at x=[-3.0, -1.0]
+    const wallDoorPayload = encodeXRMeshPayload(
+      [
+        -3000, 0, 0, -1000, 0, 0, -1000, 2400, 0, -3000, 2400, 0, // solid WALL
+        -600, 0, 0, 600, 0, 0, 600, 2100, 0, -600, 2100, 0, // pass-through DOOR
+      ],
+      [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+      [wallId, wallId, wallId, wallId, doorId, doorId, doorId, doorId]
+    );
+    // Mesh chunk: descending stairs from (3, 0, 0) down to (3, -2.4, -4) + overhanging ceiling at y=2.0 and lowest vertex y=-2.8
+    const stairPayload = encodeXRMeshPayload(
+      [
+        -800, 0, 0, 800, 0, 0, 800, -2400, -4000, -800, -2400, -4000, // STAIRWAY
+        -1500, 2000, 0, 1500, 2000, 0, 1500, 2000, -3000, -1500, 2000, -3000, // CEILING overhang
+        -500, -2800, -4500, 500, -2800, -4500, 0, -2800, -5000, // lowest basement lip at -2.8m
+      ],
+      [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10],
+      [stairId, stairId, stairId, stairId, ceilId, ceilId, ceilId, ceilId, wallId, wallId, wallId]
+    );
+
+    physics.applySync({
+      roomId: 4,
+      revision: 1,
+      xrMode: "mesh",
+      reset: true,
+      meshUpserts: [
+        { id: "m-wall", transform: { pos: [0, 0, -2], rot: [0, 0, 0, 1] }, payloadB64: wallDoorPayload },
+        { id: "m-stair", transform: { pos: [4, 0, 0], rot: [0, 0, 0, 1] }, payloadB64: stairPayload },
+      ],
+    });
+
+    expect(physics.getFallbackFloorY()).toBeCloseTo(-2.8, 4);
+
+    // Pass cleanly through DOOR section of the mesh chunk
+    const passDoor = simulateFrames(physics, new THREE.Vector3(0, 0, -1.0), 0, -0.06, 40);
+    expect(passDoor.pos.z).toBeLessThan(-2.8);
+
+    // Blocked by solid WALL section of the same mesh chunk
+    const hitWall = simulateFrames(physics, new THREE.Vector3(-2.0, 0, -1.0), 0, -0.06, 40);
+    expect(hitWall.pos.z).toBeGreaterThanOrEqual(-2.0 + PLAYER_RADIUS - 0.02);
+
+    // Walk down descending stairway mesh cleanly past y = 0 global floor
+    const downStairs = simulateFrames(physics, new THREE.Vector3(4.0, 0, 0.2), 0, -0.05, 80);
+    expect(downStairs.pos.y).toBeLessThan(-2.0);
+    expect(downStairs.isGrounded).toBe(true);
+  });
 });
