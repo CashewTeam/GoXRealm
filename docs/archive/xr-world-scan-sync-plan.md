@@ -1,4 +1,7 @@
-# XR 世界扫描实时上传与跨端同步实现计划（修订版）
+# XR 世界扫描实时上传与跨端同步实现计划（归档）
+
+> 配合文档：[项目说明 (README)](../../README.md) | [系统架构设计](../architecture.md) | [通信协议规范](../protocol.md) | [第三阶段归档计划](dev-plan-v3.md)
+> **归档状态（2026-11-30）**：原计划已完成落地，并在后续迭代中全面升级为 **纯 XR 空间网格（Spatial Mesh）模式**（移除平面模式 `xrPlanes` / `xrMode` / `set_xr_mode`，升级为带 zlib 压缩与 25 类逐顶点语义的 `payloadB64` 二进制块、桌面端语义聚类标注与三角网格物理碰撞、以及 PICO 端无 / 透明 / 线框三态本地预览）。当前最新规范请以 [protocol.md](../protocol.md) 与 [architecture.md](../architecture.md) 为准。
 
 ## 1. 目标与已确认约束
 
@@ -112,40 +115,40 @@ flowchart LR
 
 ### Phase 1：Go 协议与服务端核心（`VRMLanServer`）
 
-1. **[constants.go](../src/shared/protocol/constants.go)** & **[signaling.go](../src/shared/protocol/signaling.go)**：
+1. **[constants.go](../../src/shared/protocol/constants.go)** & **[signaling.go](../../src/shared/protocol/signaling.go)**：
    - 定义 `RoomWorldType`（`0 / 1 / 2`）、上限常量、`XRPlaneData` 与 4 条精简信令结构；
    - 将 `WorldType`、`WorldOwnerPlayerID`、`WorldOwnerName`、`WorldAssetHash` 加入 `RoomInfo`，并在 `RoomCreateRequest` 增加可选 `WorldType`。
-2. **[room.go](../src/server/core/room.go)**：
+2. **[room.go](../../src/server/core/room.go)**：
    - 新增字段：`worldType`、`worldOwnerID`、`worldOwnerName`、`worldAssetHash`、`xrPlanes map[string]protocol.XRPlaneData`、`lastRevision uint64`；
    - 新增线程安全方法：`SetWorldType(...)`、`TakeoverXRWorld(player)`、`ReleaseXRWorld(playerID)`、`ResetSeats() []protocol.PlayerSeatAssignment`（按当前 `layoutType` 重算房内全部玩家权威座位 Transform）、`ApplyXRWorldSync(...)`、`SnapshotXRPlanes()`；
    - 在 `Remove(playerID)` 中检测若离开者为 `worldOwnerID`，仅清零 owner 字段并**保留 `xrPlanes`**，返回是否需要广播 `room_world_updated`；补充公共切片/JSON 分批工具 `BuildXRWorldSyncBatches(roomID, rev, planes)`（复用给客户端与服务端单播）。
-3. **[player.go](../src/server/core/player.go)**：
+3. **[player.go](../../src/server/core/player.go)**：
    - 新增 `worldSubscribed bool` 及 `WorldSubscribed()` / `SetWorldSubscribed(bool)`；默认策略：`ClientTypeDesktop` / `ClientTypeHeadless` 默认 `true`，`ClientTypeXR` 默认 `false`。
-4. **[server.go](../src/server/core/server.go)**：
+4. **[server.go](../../src/server/core/server.go)**：
    - `CreateRoom` 支持可选初始 `worldType`（不限制非管理员创房）；`Server.Stop()` 重置大厅 `worldType=0`、owner 与 `xrPlanes`；
    - `HandleTextMessage` 处理 `TypeRoomWorldUpdate`（含 `"set_type"` / `"takeover"` / `"release"` / `"reset_origin"`）、`TypeXRWorldSync`、`TypeWorldSubscribe`：`"reset_origin"` 校验当前接管者后调用 `room.ResetSeats()` 并随 `room_world_updated` 广播全员新座位坐标；收到合法 `xr_world_sync` 并应用后，**只 `MarshalEnvelope` 一次**复用广播给同房 `worldSubscribed == true` 的其他成员；收到 `world_subscribe(true)` 且 `worldType == 1` 时分批单播全量快照；
    - `SwitchRoom`、`UnregisterPlayer`、`SetAdmin` 在原接管者离开或被撤权时广播 `room_world_updated`。
-5. **[server_test.go](../src/server/core/server_test.go)**：
+5. **[server_test.go](../../src/server/core/server_test.go)**：
    - 覆盖测试：非管理员可创房但禁止 `room_world_update`；Desktop 禁止 `takeover`；非接管者禁止 `reset_origin`，接管者 `reset_origin` 正确重算并广播全员 `seats`；`RegisterPlayer` 首帧仍是 `Welcome`、客户端发 `world_subscribe(true)` 后才收全量分批快照；`reset=true/false` 分批覆盖与增量广播过滤；接管者断线/切房/撤权后保留 `xrPlanes` 且空自定义房正确回收。
 
 ### Phase 2：Go 通用客户端、Mobile AAR 与 Desktop Bridge（`VRMLanServer`）
 
-1. **[client.go](../src/client/core/client.go)**：
+1. **[client.go](../../src/client/core/client.go)**：
    - `Callbacks` 新增 `OnRoomWorldUpdated`、`OnXRWorldSync`；
    - 新增方法 `UpdateRoomWorld(action, worldType, worldAssetHash)`、`SendXRWorldSync(payload)`、`SetWorldSubscribed(subscribed)`；
    - 在 `handleText` 处理 `TypeRoomWorldUpdated`（同步本地 `c.room`）与 `TypeXRWorldSync`。
-2. **[mobile/client.go](../src/client/mobile/client.go)**（收窄 JNI 接口面）：
+2. **[mobile/client.go](../../src/client/mobile/client.go)**（收窄 JNI 接口面）：
    - 新增方法：`IsAdmin() bool`、`UpdateRoomWorld(action string, worldType int) error`、`SendXRWorldSyncJSON(syncJSON string) error`；
    - `ClientListener` 仅新增 `OnPlayerRoleUpdated(eventJSON string)` 与 `OnRoomWorldUpdated(eventJSON string)`（XR 端当前不订阅远端平面，不暴露多余 `OnXRWorldSync`/`SetWorldSubscribed` 绑定）；
    - 更新 `client_test.go` 并运行 `scripts/build-android.ps1` 重新编译拷贝 `vrmclient.aar` 至 `PICOArchive/SpatialPlaneDemo/app/libs/vrmclient.aar`。
-3. **[desktop/bridge.go](../src/client/desktop/bridge.go)**：
+3. **[desktop/bridge.go](../../src/client/desktop/bridge.go)**：
    - 增大 `bridgeWS.textCh` 缓冲（如 `256`）避免大房间同步脉冲期间静默丢帧；
    - 绑定 `OnRoomWorldUpdated` 与 `OnXRWorldSync` 转发至 WebView；
    - 新增 HTTP 路由：`POST /bridge/rooms/world` 与 `POST /bridge/world/subscribe`。
 
 ### Phase 3：桌面端 Three.js 渲染与游戏内管理员 UI（`src/client/desktop/frontend`）
 
-1. **[protocol.ts](../src/client/desktop/frontend/src/bridge/protocol.ts)** & **[BridgeClient.ts](../src/client/desktop/frontend/src/bridge/BridgeClient.ts)**：
+1. **[protocol.ts](../../src/client/desktop/frontend/src/bridge/protocol.ts)** & **[BridgeClient.ts](../../src/client/desktop/frontend/src/bridge/BridgeClient.ts)**：
    - 同步 `RoomWorldType`、`XRPlaneData`（含 `center`）、`RoomWorldUpdatedData`（含可选 `seats?: PlayerSeatAssignment[]`）、`XRWorldSyncData`（`reset` 语义）；
    - 封装 `updateRoomWorld(...)` 与 `setWorldSubscribed(subscribed)`（与 `updateRoomLayout` 一致，仅走本地 Bridge HTTP 接口，无冗余直连 WS 代码）；
    - 在本地 Bridge WS `onopen` 重连成功且已在房间内时，触发一次 `setWorldSubscribed(currentSubscribed)` 拉取最新快照防止断线丢帧。
@@ -154,11 +157,11 @@ flowchart LR
    - **几何构建**：优先使用 `vertices` + `indices` 构建 `THREE.BufferGeometry` 并执行 `computeVertexNormals()`；当无顶点数据时使用 `size[0], size[1]` 回退矩形（旋转对齐 Phase 4 实测确认的局部平面轴向）；
    - **语义文本框**：利用 `plane.center`（若无则取几何中心）与 `orientation` 计算标签位置，生成 Canvas2D 圆角深色胶囊 `THREE.Sprite`；记录每个平面上次格式化文本（尺寸保留 1 位小数，如 `地板 · FLOOR 3.2×2.8m`），**文本未变时不重绘 CanvasTexture**；
    - 支持 `applySync(sync)`（`sync.reset === true` 先清空再写入，否则增量合并 `upserts` 与 `removed`），删除/替换时仅释放各平面的 `BufferGeometry`、`EdgesGeometry` 与变更的 `Sprite` 纹理。
-3. **[World.ts](../src/client/desktop/frontend/src/scene/World.ts)**：
+3. **[World.ts](../../src/client/desktop/frontend/src/scene/World.ts)**：
    - 将 `buildEnvironment()` 的默认实心地面、网格与 4 根柱子收纳进 `defaultWorldGroup`，并挂载 `xrWorldGroup`（由 `XRWorldRenderer` 管理）；
    - `worldType == 0` 或 `worldType == 2`（USD 预留复用基础参考地面与网格，无需单独空 Group）时隐藏/清空 `xrWorldGroup` 并显示 `defaultWorldGroup`；`worldType == 1` 时隐藏默认柱子与实心底板（仅保留 `y = -0.02` 极淡参考网格防视觉踩空）并展示 `xrWorldGroup`；
    - 在 `setSessionActive(false)` 与切换房间回调时务必清空 `XRWorldRenderer` 并重置 `worldType = 0`。
-4. **游戏内管理员与订阅 UI（[index.html](../src/client/desktop/frontend/index.html)、`style.css`、[main.ts](../src/client/desktop/frontend/src/main.ts)）**：
+4. **游戏内管理员与订阅 UI（[index.html](../../src/client/desktop/frontend/index.html)、`style.css`、[main.ts](../../src/client/desktop/frontend/src/main.ts)）**：
    - 在收到 `welcome` / `room_switched` 并完成房间初始化后，若桌面端订阅开关为开启，主动调用 `bridge.setWorldSubscribed(true)` 获取当前 XR 快照；
    - 在 `onRoomWorldUpdated` 中若包含 `seats`（由 XR 管理员触发的 `reset_origin`），参照 `onRoomLayoutUpdated` 对本端调用 `world.applySeatPose(...)` 并对其他远端玩家调用 `world.snapRemoteToSeat(...)`，同时追加系统提示“XR 管理员已重置世界坐标，全员已按新原点归位”；
    - 在右上角 `#hud-top-right` 面板新增 **「世界与场景」** 卡片：

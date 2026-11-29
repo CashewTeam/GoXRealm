@@ -1,7 +1,7 @@
-# VRM 联机服务端 — 通信协议规范（v2.0）
+# VRM 联机服务端 — 通信协议规范（v3.0）
 
 > 本文档定义服务端与所有客户端（Desktop / Headless / XR）之间的统一通信协议。
-> 配合文档：[项目说明 (README)](../README.md) | [系统架构设计](architecture.md) | [第二阶段归档计划](archive/dev-plan-v2.md) | [第一阶段归档计划](archive/dev-plan.md)
+> 配合文档：[项目说明 (README)](../README.md) | [系统架构设计](architecture.md) | [XR 世界扫描计划归档](archive/xr-world-scan-sync-plan.md) | [第三阶段归档计划 (v3.0)](archive/dev-plan-v3.md) | [第二阶段归档计划 (v2.0)](archive/dev-plan-v2.md) | [第一阶段归档计划 (v1.0)](archive/dev-plan.md)
 > 全平台统一采用 **单端口 `HTTP + WebSocket`（默认 `:25545`）**，一套协议、零重复维护。
 
 ---
@@ -16,7 +16,7 @@
 | `GET /ws` -> **Binary Frame** | WebSocket 二进制 | 角色世界坐标、标准 VMC/OSC 骨骼与形态键、语音流 | 紧凑、零 JSON 开销、慢客户端可丢弃旧帧 |
 | `HEAD/PUT/GET /api/v1/avatars/{hash}` | HTTP REST | VRM 模型基于 SHA-256 的去重查询、上传与下载（支持收敛加密与本地明文流加密直出） | 独立连接、不阻塞实时 WS 通道 |
 | `GET /api/v1/rooms` | HTTP REST | 获取当前所有房间列表（含布局类型与在线人数） | 供客户端刷新房间列表 |
-| `POST /api/v1/rooms` | HTTP REST | 创建自定义房间（`{"name": "...", "maxPlayers": 7, "layoutType": 0}`） | 返回新建的 `RoomInfo` |
+| `POST /api/v1/rooms` | HTTP REST | 创建自定义房间（`{"name": "...", "maxPlayers": 7, "layoutType": 0, "worldType": 0}`，普通成员亦可创房） | 返回新建的 `RoomInfo` |
 | `GET /api/v1/health` | HTTP REST | 健康检查、服务端名称/版本、是否启用密码与在线人数 | 供客户端主页并发探测服务器状态 |
 | `UDP :25545`（可选） | UDP 广播 | 局域网免输 IP 自动发现（`VRM_LAN_DISCOVER_V1`） | 与 TCP 同端口互不冲突 |
 
@@ -34,7 +34,7 @@
 ### 2.2 玩家身份与管理员（`uuid`、`playerId`、`isAdmin`）
 * `uuid`：客户端持久化保存的标准 UUIDv4（小写连字符格式），作为服务端跨会话唯一玩家标识；若同一 `uuid` 重复登录，服务端自动踢出旧连接（原因 `duplicate_login`）并接管会话。
 * `playerId`（`uint32`）：单次连接由服务端自增分配，用于 12 字节二进制帧紧凑寻址。
-* `isAdmin`（`bool`）：由服务端 `config.json` 的 `adminUuids`、客户端内置服务端房主自动授权或服务端 UI 运行时授权决定；仅管理员可切换房间座位布局（`room_layout_update`）。
+* `isAdmin`（`bool`）：由服务端 `config.json` 的 `adminUuids`、客户端内置服务端房主自动授权或服务端/现有管理员运行时授权决定；仅管理员可切换房间座位布局（`room_layout_update`）、更改房间世界类型/释放 XR 控制权（`room_world_update`）或修改成员管理员权限（`player_role_update`）；其中 `room_world_update(action="takeover")` 及 `xr_world_sync` 仅允许具备管理员权限的 XR 客户端（`clientType = 1`）执行。
 
 ### 2.3 房间 ID（`roomId`）与坐标系约定
 * `roomId = 0`：系统内置的**公共大厅（Public Lobby）**，常驻且不可销毁。
@@ -48,6 +48,11 @@
 * **`layoutType = 1` (`Side by side`)**：
   * 全员面向共享方向 **`-Z`**（`rotY = π`），同排横向间距 **`0.96 m`**，每排最多 7 人从中心向两侧交替排布（`z = +1.25 + row * 1.20`）。
 * **`seatIndex`**：入房与切房由服务端分配最小空闲座位号（`>= 1`），并随 `spawnTransform` 下发权威初始坐标与朝向四元数。
+
+### 2.5 房间世界类型（`worldType`）
+* **`0` (`Default`，默认)**：标准虚拟房间场景（地面、参考网格与 4 根立柱）。
+* **`1` (`XR`)**：XR 空间网格（Spatial Mesh）世界。**已全面移除平面模式（Plane Mode）**，仅通过 `xr_world_sync` 同步压缩二进制空间网格分块，并记录当前接管者 `worldOwnerPlayerId` / `worldOwnerName`（可选）。
+* **`2` (`USD`，预留)**：预留第三方 USD 场景类型，房间信息携带可选 `worldAssetHash` 字段。
 
 ---
 
@@ -99,6 +104,10 @@
       "roomId": 0,
       "name": "Public Lobby",
       "layoutType": 0,
+      "worldType": 0,
+      "worldOwnerPlayerId": 0,
+      "worldOwnerName": "",
+      "worldAssetHash": "",
       "playerCount": 2,
       "maxPlayers": 7
     },
@@ -167,16 +176,113 @@
 | :--- | :--- | :--- | :--- |
 | C -> S | `room_list` | `{}` | 查询当前房间列表 |
 | S -> C | `room_list` | `{"rooms": [RoomInfo...]}` | 返回所有活跃房间 |
-| C -> S | `room_create` | `{"name": "新房间", "maxPlayers": 7, "layoutType": 0}` | 创建房间并自动切入 |
+| C -> S | `room_create` | `{"name": "新房间", "maxPlayers": 7, "layoutType": 0, "worldType": 0}` | 创建房间并自动切入（允许普通成员创建，可选初始 `worldType`） |
 | C -> S | `room_switch` | `{"roomId": 1}` | 切换到指定房间 |
 | S -> C | `room_switched` | `{"room": RoomInfo, "seatIndex": 1, "spawnTransform": Transform, "players": [PlayerState...], "roomKeyEnc": "..."}` | 切换成功，下发目标房间成员快照、新 `roomKeyEnc` 与分配座位坐标 |
 | C -> S | `seat_select` | `{"seatIndex": 3}` | 请求移动到目标空座位（若已被占用返回错误） |
 | S -> C | `seat_updated` | `{"playerId": 1, "seatIndex": 3, "transform": Transform}` | 广播成员座位号与最新基准变换 |
 | C -> S | `room_layout_update` | `{"layoutType": 1}` | **仅管理员**请求切换当前房间座位布局（非管理员返回 `FORBIDDEN`） |
 | S -> C | `room_layout_updated` | `{"roomId": 0, "layoutType": 1, "seats": [{"playerId": 1, "seatIndex": 1, "transform": Transform}...]}` | 广播新布局类型与全员重排后的座位变换 |
-| S -> C | `player_role_updated` | `{"playerId": 2, "uuid": "...", "isAdmin": true}` | 服务端 UI 授予或取消玩家管理员时实时广播 |
+| C -> S | `player_role_update` | `{"playerId": 2, "uuid": "...", "isAdmin": true}` | **仅管理员**授予或取消房间成员管理员权限 |
+| S -> C | `player_role_updated` | `{"playerId": 2, "uuid": "...", "isAdmin": true}` | 服务端 UI 或管理员修改成员权限时实时广播 |
 
-### 3.4 角色模型变更（VRM 切换）
+### 3.4 XR 世界控制与空间网格同步（纯 Mesh 模式）
+
+#### 1) 客户端 -> 服务端：`room_world_update`（仅管理员）
+```json
+{
+  "type": "room_world_update",
+  "data": {
+    "action": "takeover",
+    "worldType": 1,
+    "worldAssetHash": ""
+  }
+}
+```
+* **`action` 动作枚举**（为空时默认按 `"set_type"` 处理）：
+  * `"set_type"`：切换 `worldType`（`0=Default` / `1=XR` / `2=USD`）；切离 `XR` 时自动清零接管者并清空缓存网格。
+  * `"takeover"`：**仅 `clientType = 1 (XR)` 管理员允许**，强制将房间切入 `worldType = 1` 并登记当前玩家为接管者（`worldOwnerPlayerId`）。
+  * `"release"`：释放当前接管者（`worldOwnerPlayerId = 0`），并在存活房间内保留最后一份 XR 网格快照；接管者断线、切房或被取消管理员权限时服务端自动执行同等释放并保留快照。
+  * `"reset_origin"`：**仅当前 `worldOwnerPlayerId` 接管者允许**，服务端重算房间内全部成员的权威座位坐标并通过 `room_world_updated.seats` 广播，桌面端全员按新原点归位，XR 接管者随后发送 `reset: true` 全量新坐标系网格。
+
+#### 2) 服务端 -> 房间所有人：`room_world_updated`
+```json
+{
+  "type": "room_world_updated",
+  "data": {
+    "roomId": 0,
+    "worldType": 1,
+    "worldOwnerPlayerId": 2,
+    "worldOwnerName": "PICO-XR",
+    "worldAssetHash": "",
+    "seats": [
+      { "playerId": 1, "seatIndex": 1, "transform": { "pos": [-1.875, 0, 0], "rot": [0, 0.7071068, 0, 0.7071068] } }
+    ]
+  }
+}
+```
+> 注：仅 `reset_origin` 动作会附带 `seats` 数组。
+
+#### 3) 客户端 -> 服务端：`world_subscribe`
+```json
+{
+  "type": "world_subscribe",
+  "data": {
+    "subscribed": true
+  }
+}
+```
+* 客户端在 `welcome` / `room_switched` 完成场景初始化后发送 `subscribed: true`。
+* 若房间处于 `worldType = 1` 且已有缓存 XR 网格，服务端立即按 **`<= 256 KB`（`MaxXRWorldSyncBatchBytes`）** 分批单播当前完整快照（第 0 批 `reset: true`，后续批次 `reset: false`）。
+* **上传者本人与未订阅客户端** 不会收到实时转发的 `xr_world_sync`。
+
+#### 4) XR 接管者 -> 服务端 -> 已订阅客户端：`xr_world_sync`
+```json
+{
+  "type": "xr_world_sync",
+  "data": {
+    "roomId": 0,
+    "revision": 12,
+    "reset": false,
+    "meshUpserts": [
+      {
+        "id": "mesh-anchor-uuid-01",
+        "transform": { "pos": [0.125, 0.0, -1.42], "rot": [0, 0, 0, 1] },
+        "bounds": [2.4, 1.8, 0.6],
+        "payloadB64": "<Base64 压缩二进制网格块>"
+      }
+    ],
+    "meshRemoved": ["mesh-anchor-uuid-old"]
+  }
+}
+```
+* **服务端校验与限额**：仅当前房间 `isAdmin && worldOwnerPlayerId == playerId` 的上传被接受；单房最多缓存 **`256`** 个 Mesh 分块（`MaxXRMeshChunksPerRoom`），单块上限 **`8192`** 顶点（`MaxXRMeshVerticesPerChunk`）与 **`49152`** 索引（`MaxXRMeshIndicesPerChunk`），单条信令包建议不超过 **`256 KB`**。
+* **`payloadB64` 二进制布局（Little-Endian）**：
+
+```text
++--------------------+----------------------+-------------+------------------------------+
+| vertexCount (2B)   | indexCount (4B)      | flags (1B)  | Body (Raw or zlib compressed)|
+| uint16 LE          | uint32 LE            | uint8       |                              |
++--------------------+----------------------+-------------+------------------------------+
+```
+  * **`flags` 位定义**：
+    * `0x01`（`XRMeshFlagHasSemantics`）：Body 末尾附带逐顶点 `uint8` 语义 ID 数组（长度 `vertexCount`）。
+    * `0x02`（`XRMeshFlagZlib`）：Body 使用标准 **zlib（RFC 1950）** 压缩（仅当压缩后体积严格小于原始 Body 时置位）。
+  * **未压缩 Body 顺序**：
+    1. `verticesMm`：`int16 LE × vertexCount × 3`（局部坐标毫米定点，默认按 `5 mm` 栅格量化降噪）；
+    2. `indices`：`uint16 LE × indexCount`（三角形索引，`0 <= idx < vertexCount`）；
+    3. `semantics`（可选）：`uint8 × vertexCount`。
+  * **语义 ID 映射表（`protocol.XRSemanticNames`，0..24）**：
+
+| ID | 名称 | ID | 名称 | ID | 名称 | ID | 名称 | ID | 名称 |
+| :---: | :--- | :---: | :--- | :---: | :--- | :---: | :--- | :---: | :--- |
+| `0` | `UNKNOWN` | `5` | `WINDOW` | `10` | `HUMAN` | `15` | `BED` | `20` | `WASHING_MACHINE` |
+| `1` | `FLOOR` | `6` | `OPENING` | `11` | `BEAM` | `16` | `PLANT` | `21` | `AIR_CONDITIONER` |
+| `2` | `CEILING` | `7` | `TABLE` | `12` | `COLUMN` | `17` | `SCREEN` | `22` | `LAMP` |
+| `3` | `WALL` | `8` | `SOFA` | `13` | `CURTAIN` | `18` | `VIRTUAL_WALL` | `23` | `WALL_ART` |
+| `4` | `DOOR` | `9` | `CHAIR` | `14` | `CABINET` | `19` | `REFRIGERATOR` | `24` | `STAIRWAY` |
+
+### 3.5 角色模型变更（VRM 切换）
 
 #### 1) 客户端 -> 服务端：`avatar_update`
 ```json
@@ -208,7 +314,7 @@
 }
 ```
 
-### 3.5 文本消息（聊天）
+### 3.6 文本消息（聊天）
 
 #### 1) 客户端 -> 服务端：`chat`
 ```json
@@ -238,10 +344,10 @@
 }
 ```
 
-### 3.6 心跳保活（`ping` / `pong`）与错误响应（`error`）
+### 3.7 心跳保活（`ping` / `pong`）与错误响应（`error`）
 * 客户端每 5 秒发送 `{"type": "ping", "data": {"t": 1764258000000}}`，服务端立即回 `pong`（带回原 `t` 用于计算 RTT）。
 * 超过 `heartbeatTimeoutSec`（默认 15 秒）无活跃消息的连接由服务端判定超时并清理。
-* 错误消息格式：`{"type": "error", "data": {"code": "ROOM_FULL", "message": "..."}}`，常见错误码包括 `FORBIDDEN`、`ROOM_FULL`、`ROOM_NOT_FOUND`、`SEAT_OCCUPIED`、`INVALID_SEAT`、`INVALID_AUTH` 等。
+* 错误消息格式：`{"type": "error", "data": {"code": "ROOM_FULL", "message": "..."}}`，常见错误码包括 `FORBIDDEN`、`ROOM_FULL`、`ROOM_NOT_FOUND`、`SEAT_OCCUPIED`、`INVALID_SEAT`、`INVALID_AUTH`、`INVALID_ROLE`、`INVALID_WORLD`、`INVALID_WORLD_SYNC`、`INVALID_WORLD_SUBSCRIBE` 等。
 
 ---
 
@@ -298,7 +404,7 @@ Payload 为 **标准 OSC 1.0 `#bundle`** 二进制包（桌面端 25 Hz 打包�
 | :--- | :--- | :--- |
 | `GET /api/v1/health` | 健康检查（服务名、版本、是否启用密码、在线人数） | `200 OK` JSON |
 | `GET /api/v1/rooms` | 获取所有活跃房间列表 | `200 OK` JSON |
-| `POST /api/v1/rooms` | 创建新房间（`{"name": "...", "maxPlayers": 7, "layoutType": 0}`） | `201 Created` JSON |
+| `POST /api/v1/rooms` | 创建新房间（`{"name": "...", "maxPlayers": 7, "layoutType": 0, "worldType": 0}`） | `201 Created` JSON |
 | `HEAD /api/v1/avatars/{hash}` | 查询服务端或内置本地明文库是否命中该 `blobHash` | `200 OK` / `404 Not Found` |
 | `PUT /api/v1/avatars/{hash}` | 上传 VRM 二进制流，边写入边校验 SHA-256 与大小上限并执行 LRU 淘汰 | `201 Created` / `200 OK` / `400` / `413` |
 | `GET /api/v1/avatars/{hash}` | 下载 VRM 密文流（内置服可从本地明文实时流式加密响应） | `200 OK` / `404 Not Found` |

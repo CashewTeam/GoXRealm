@@ -176,6 +176,8 @@ Pop-Location
 
 - [系统架构设计 (docs/architecture.md)](docs/architecture.md)
 - [通信协议规范 (docs/protocol.md)](docs/protocol.md)
-- [第三阶段开发计划 v3.0 — 桌面端 Bot / AI Agent 托管模式 (docs/dev-plan.md)](docs/dev-plan.md)
+- [XR 世界扫描与跨端同步计划归档 (docs/archive/xr-world-scan-sync-plan.md)](docs/archive/xr-world-scan-sync-plan.md)
+- [第三阶段开发计划归档 v3.0 — 桌面端 Bot / AI Agent 托管模式 (docs/archive/dev-plan-v3.md)](docs/archive/dev-plan-v3.md)
 - [第二阶段开发计划归档 v2.0 (docs/archive/dev-plan-v2.md)](docs/archive/dev-plan-v2.md)
 - [第一阶段开发计划归档 v1.0 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)
+- PICO XR 客户端完整开发与接入说明已迁移至 `PICOArchive/SpatialPlaneDemo/README.md`
