@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { XRMeshChunkData, XRPlaneData, XRWorldMode, XRWorldSyncData } from "../bridge/protocol";
+import { XRMeshChunkData, XRWorldSyncData } from "../bridge/protocol";
 import {
   clusterMeshSemanticLabels,
   DecodedXRMeshPayload,
@@ -9,22 +9,6 @@ import {
   SEMANTIC_ID_DOOR,
   SEMANTIC_ID_WINDOW,
 } from "./XRMeshCodec";
-
-export interface XRPlaneRenderEntry {
-  id: string;
-  group: THREE.Group;
-  mesh: THREE.Mesh;
-  edges: THREE.LineSegments;
-  labelGroup: THREE.Group;
-  labelFrontMesh: THREE.Mesh;
-  labelBackMesh: THREE.Mesh;
-  labelMaterial: THREE.MeshBasicMaterial;
-  labelAspect: number;
-  labelCanvas: HTMLCanvasElement | null;
-  labelTexture: THREE.CanvasTexture | null;
-  lastLabelText: string;
-  usedFallbackRect: boolean;
-}
 
 export interface XRMeshChunkRenderEntry {
   id: string;
@@ -43,7 +27,6 @@ interface MeshClusterLabelEntry {
 }
 
 export interface SurfaceLabelLayout {
-  position: THREE.Vector3;
   rollZ: number;
   width: number;
   height: number;
@@ -80,7 +63,7 @@ const SEMANTIC_ZH_MAP: Record<string, string> = {
   WALL_ART: "墙面装饰",
   STAIRWAY: "楼梯",
   OTHER: "其他",
-  UNKNOWN: "平面",
+  UNKNOWN: "网格",
 };
 
 export function formatXRPlaneLabel(semantics: string, size: [number, number]): string {
@@ -91,77 +74,13 @@ export function formatXRPlaneLabel(semantics: string, size: [number, number]): s
   return `${zh} · ${code} ${w}×${h}m`;
 }
 
-export function computePlaneLabelLocalPos(plane: XRPlaneData): THREE.Vector3 {
-  let cx = 0;
-  let cy = 0;
-  let cz = 0;
-
-  if (plane.center && plane.center.length === 3) {
-    cx = plane.center[0] || 0;
-    cy = plane.center[1] || 0;
-    cz = plane.center[2] || 0;
-  } else if (plane.vertices && plane.vertices.length >= 3) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let maxZ = -Infinity;
-    for (let i = 0; i + 2 < plane.vertices.length; i += 3) {
-      const x = plane.vertices[i];
-      const y = plane.vertices[i + 1];
-      const z = plane.vertices[i + 2];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-      if (z > maxZ) maxZ = z;
-    }
-    cx = (minX + maxX) * 0.5;
-    cy = (minY + maxY) * 0.5;
-    cz = (minZ + maxZ) * 0.5;
-  }
-
-  return new THREE.Vector3(cx, cy, cz);
-}
-
-function computePlaneLocalExtents(plane: XRPlaneData): { extentX: number; extentY: number } {
-  if (plane.vertices && plane.vertices.length >= 6) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (let i = 0; i + 2 < plane.vertices.length; i += 3) {
-      const x = plane.vertices[i];
-      const y = plane.vertices[i + 1];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-    }
-    const spanX = maxX - minX;
-    const spanY = maxY - minY;
-    if (Number.isFinite(spanX) && Number.isFinite(spanY) && (spanX > 0.01 || spanY > 0.01)) {
-      return {
-        extentX: Math.max(0.05, spanX),
-        extentY: Math.max(0.05, spanY),
-      };
-    }
-  }
-  return {
-    extentX: Math.max(0.05, Number(plane.size?.[0] ?? 0) || 0.5),
-    extentY: Math.max(0.05, Number(plane.size?.[1] ?? 0) || 0.5),
-  };
-}
-
 export function computeSurfaceLabelLayout(
-  plane: XRPlaneData,
+  size: [number, number],
   groupQuat: THREE.Quaternion,
   labelAspect: number
 ): SurfaceLabelLayout {
-  const position = computePlaneLabelLocalPos(plane);
-  const { extentX, extentY } = computePlaneLocalExtents(plane);
+  const extentX = Math.max(0.05, Number(size?.[0] ?? 0) || 0.5);
+  const extentY = Math.max(0.05, Number(size?.[1] ?? 0) || 0.5);
 
   const normalW = new THREE.Vector3(0, 0, 1).applyQuaternion(groupQuat).normalize();
   const invQuat = groupQuat.clone().invert();
@@ -195,43 +114,7 @@ export function computeSurfaceLabelLayout(
   const width = Math.min(maxW, maxH * aspect);
   const height = width / aspect;
 
-  return { position, rollZ, width, height };
-}
-
-function buildPlaneGeometry(plane: XRPlaneData): { geo: THREE.BufferGeometry; usedFallbackRect: boolean } {
-  const verts = plane.vertices;
-  const indices = plane.indices;
-  if (
-    verts &&
-    verts.length >= 9 &&
-    verts.length % 3 === 0 &&
-    indices &&
-    indices.length >= 3 &&
-    indices.length % 3 === 0
-  ) {
-    const vertCount = verts.length / 3;
-    let validIndices = true;
-    for (let i = 0; i < indices.length; i++) {
-      if (indices[i] < 0 || indices[i] >= vertCount) {
-        validIndices = false;
-        break;
-      }
-    }
-    if (validIndices) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.Float32BufferAttribute(verts, 3));
-      geo.setIndex(indices);
-      geo.computeVertexNormals();
-      geo.computeBoundingSphere();
-      return { geo, usedFallbackRect: false };
-    }
-  }
-
-  const w = Math.max(0.05, Number(plane.size?.[0] ?? 0) || 0.5);
-  const h = Math.max(0.05, Number(plane.size?.[1] ?? 0) || 0.5);
-  const geo = new THREE.PlaneGeometry(w, h);
-  geo.computeVertexNormals();
-  return { geo, usedFallbackRect: true };
+  return { rollZ, width, height };
 }
 
 const LABEL_CANVAS_HEIGHT = 112;
@@ -289,18 +172,6 @@ function drawSemanticBadgeCanvas(
 export class XRWorldRenderer {
   public readonly root = new THREE.Group();
 
-  // Shared opaque material for structural/solid planes, plus translucent variants for windows/doors.
-  public readonly planeMaterial = new THREE.MeshStandardMaterial({
-    color: 0xcbd5e1,
-    roughness: 0.85,
-    metalness: 0.05,
-    side: THREE.DoubleSide,
-    transparent: false,
-    polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1,
-  });
-
   public readonly windowMaterial = new THREE.MeshStandardMaterial({
     color: 0x93c5fd,
     roughness: 0.25,
@@ -347,17 +218,11 @@ export class XRWorldRenderer {
     depthWrite: false,
   });
 
-  public readonly edgeMaterial = new THREE.LineBasicMaterial({
-    color: 0x475569,
-  });
-
   public readonly unitLabelGeometry = new THREE.PlaneGeometry(1, 1);
 
-  private planes = new Map<string, XRPlaneRenderEntry>();
   private meshChunks = new Map<string, XRMeshChunkRenderEntry>();
   private meshLabelsGroup = new THREE.Group();
   private meshLabelEntries: MeshClusterLabelEntry[] = [];
-  private _activeMode: XRWorldMode = "plane";
   private meshWireframeEnabled = false;
   private labelsVisible = true;
   private lastRevision = 0;
@@ -370,24 +235,12 @@ export class XRWorldRenderer {
     this.root.add(this.meshLabelsGroup);
   }
 
-  public get activeMode(): XRWorldMode {
-    return this._activeMode;
-  }
-
-  public get planeCount(): number {
-    return this.planes.size;
-  }
-
   public get meshChunkCount(): number {
     return this.meshChunks.size;
   }
 
   public get itemCount(): number {
-    return this._activeMode === "mesh" ? this.meshChunks.size : this.planes.size;
-  }
-
-  public getEntry(id: string): XRPlaneRenderEntry | undefined {
-    return this.planes.get(id);
+    return this.meshChunks.size;
   }
 
   public getMeshChunkEntry(id: string): XRMeshChunkRenderEntry | undefined {
@@ -400,9 +253,6 @@ export class XRWorldRenderer {
 
   public setLabelsVisible(visible: boolean): void {
     this.labelsVisible = visible;
-    for (const entry of this.planes.values()) {
-      entry.labelGroup.visible = visible;
-    }
     this.meshLabelsGroup.visible = visible;
   }
 
@@ -416,171 +266,50 @@ export class XRWorldRenderer {
   }
 
   public applySync(sync: XRWorldSyncData): number {
-    const inferredMode: XRWorldMode =
-      sync.xrMode === "mesh" ||
-      (!sync.xrMode &&
-        ((sync.meshUpserts?.length ?? 0) > 0 || (sync.meshRemoved?.length ?? 0) > 0))
-        ? "mesh"
-        : "plane";
-
-    if (sync.reset || inferredMode !== this._activeMode) {
+    if (sync.reset) {
       this.clear();
-      this._activeMode = inferredMode;
       this.lastRevision = sync.revision || 0;
     } else if (sync.revision > 0 && this.lastRevision > 0 && sync.revision < this.lastRevision) {
-      return this.itemCount;
+      return this.meshChunks.size;
     } else if (sync.revision > 0) {
       this.lastRevision = sync.revision;
     }
 
-    if (this._activeMode === "mesh") {
-      let meshChanged = false;
-      if (sync.meshRemoved) {
-        for (const id of sync.meshRemoved) {
-          if (this.removeMeshChunk(id)) meshChanged = true;
-        }
-      }
-      if (sync.meshUpserts) {
-        for (const chunk of sync.meshUpserts) {
-          if (!chunk?.id) continue;
-          if (this.upsertMeshChunk(chunk)) meshChanged = true;
-        }
-      }
-      if (meshChanged || sync.reset) {
-        this.rebuildMeshClusterLabels();
-      }
-      return this.meshChunks.size;
-    }
-
-    if (sync.removed) {
-      for (const id of sync.removed) {
-        this.removePlane(id);
+    let meshChanged = false;
+    if (sync.meshRemoved) {
+      for (const id of sync.meshRemoved) {
+        if (this.removeMeshChunk(id)) meshChanged = true;
       }
     }
-
-    if (sync.upserts) {
-      for (const plane of sync.upserts) {
-        if (!plane?.id) continue;
-        this.upsertPlane(plane);
+    if (sync.meshUpserts) {
+      for (const chunk of sync.meshUpserts) {
+        if (!chunk?.id) continue;
+        if (this.upsertMeshChunk(chunk)) meshChanged = true;
       }
     }
-    return this.planes.size;
+    if (meshChanged || sync.reset) {
+      this.rebuildMeshClusterLabels();
+    }
+    return this.meshChunks.size;
   }
 
   public clear(): void {
-    for (const entry of this.planes.values()) {
-      this.disposeEntry(entry);
-      this.root.remove(entry.group);
-    }
-    this.planes.clear();
-
     for (const entry of this.meshChunks.values()) {
       this.disposeMeshEntry(entry);
       this.root.remove(entry.group);
     }
     this.meshChunks.clear();
     this.clearMeshClusterLabels();
-
     this.lastRevision = 0;
   }
 
   public dispose(): void {
     this.clear();
-    this.planeMaterial.dispose();
     this.windowMaterial.dispose();
     this.doorMaterial.dispose();
     this.meshSolidMaterial.dispose();
     this.meshWireframeMaterial.dispose();
-    this.edgeMaterial.dispose();
     this.unitLabelGeometry.dispose();
-  }
-
-  private removePlane(id: string): void {
-    const entry = this.planes.get(id);
-    if (!entry) return;
-    this.root.remove(entry.group);
-    this.disposeEntry(entry);
-    this.planes.delete(id);
-  }
-
-  private resolvePlaneMaterial(semantics: string): { material: THREE.MeshStandardMaterial; translucent: boolean } {
-    const code = (semantics || "").trim().toUpperCase();
-    if (code === "WINDOW") {
-      return { material: this.windowMaterial, translucent: true };
-    }
-    if (code === "DOOR") {
-      return { material: this.doorMaterial, translucent: true };
-    }
-    return { material: this.planeMaterial, translucent: false };
-  }
-
-  private upsertPlane(plane: XRPlaneData): void {
-    const existing = this.planes.get(plane.id);
-    const { geo, usedFallbackRect } = buildPlaneGeometry(plane);
-    const edgeGeo = new THREE.EdgesGeometry(geo, 15);
-    const labelText = formatXRPlaneLabel(plane.semantics, plane.size);
-    const { material, translucent } = this.resolvePlaneMaterial(plane.semantics);
-
-    if (existing) {
-      existing.mesh.geometry.dispose();
-      existing.mesh.geometry = geo;
-      existing.mesh.material = material;
-      existing.mesh.receiveShadow = !translucent;
-      existing.mesh.renderOrder = translucent ? 1 : 0;
-      existing.edges.geometry.dispose();
-      existing.edges.geometry = edgeGeo;
-      existing.usedFallbackRect = usedFallbackRect;
-
-      this.applyEntryTransform(existing.group, plane);
-      this.updateLabelText(existing, labelText);
-      const layout = computeSurfaceLabelLayout(plane, existing.group.quaternion, existing.labelAspect);
-      this.applyLabelLayout(existing.labelGroup, existing.labelFrontMesh, existing.labelBackMesh, layout);
-      existing.labelGroup.visible = this.labelsVisible;
-      return;
-    }
-
-    const group = new THREE.Group();
-    group.name = `XRPlane_${plane.id}`;
-    this.applyEntryTransform(group, plane);
-
-    const mesh = new THREE.Mesh(geo, material);
-    mesh.receiveShadow = !translucent;
-    mesh.castShadow = false;
-    mesh.renderOrder = translucent ? 1 : 0;
-
-    const edges = new THREE.LineSegments(edgeGeo, this.edgeMaterial);
-    edges.renderOrder = 2;
-
-    const decal = this.createLabelDecal(labelText);
-    const layout = computeSurfaceLabelLayout(plane, group.quaternion, decal.aspect);
-    this.applyLabelLayout(decal.group, decal.frontMesh, decal.backMesh, layout);
-    decal.group.visible = this.labelsVisible;
-
-    group.add(mesh, edges, decal.group);
-    this.root.add(group);
-
-    this.planes.set(plane.id, {
-      id: plane.id,
-      group,
-      mesh,
-      edges,
-      labelGroup: decal.group,
-      labelFrontMesh: decal.frontMesh,
-      labelBackMesh: decal.backMesh,
-      labelMaterial: decal.material,
-      labelAspect: decal.aspect,
-      labelCanvas: decal.canvas,
-      labelTexture: decal.texture,
-      lastLabelText: labelText,
-      usedFallbackRect,
-    });
-  }
-
-  private applyEntryTransform(group: THREE.Group, plane: XRPlaneData): void {
-    const pos = plane.transform?.pos ?? [0, 0, 0];
-    const rot = plane.transform?.rot ?? [0, 0, 0, 1];
-    group.position.set(pos[0] || 0, pos[1] || 0, pos[2] || 0);
-    group.quaternion.set(rot[0] || 0, rot[1] || 0, rot[2] || 0, rot[3] ?? 1).normalize();
   }
 
   private applyLabelLayout(
@@ -589,7 +318,7 @@ export class XRWorldRenderer {
     backMesh: THREE.Mesh,
     layout: SurfaceLabelLayout
   ): void {
-    labelGroup.position.copy(layout.position);
+    labelGroup.position.set(0, 0, 0);
     labelGroup.rotation.set(0, 0, layout.rollZ);
     frontMesh.scale.set(layout.width, layout.height, 1);
     backMesh.scale.set(layout.width, layout.height, 1);
@@ -651,40 +380,6 @@ export class XRWorldRenderer {
     group.add(frontMesh, backMesh);
 
     return { group, frontMesh, backMesh, material, aspect, canvas, texture };
-  }
-
-  private updateLabelText(entry: XRPlaneRenderEntry, nextText: string): void {
-    if (entry.lastLabelText === nextText) {
-      return;
-    }
-    entry.lastLabelText = nextText;
-    this.labelRedrawCount += 1;
-
-    if (entry.labelCanvas) {
-      const drawn = drawSemanticBadgeCanvas(entry.labelCanvas, nextText);
-      entry.labelAspect = drawn.aspect;
-      if (drawn.ok) {
-        if (drawn.resized || !entry.labelTexture) {
-          entry.labelTexture?.dispose();
-          const nextTexture = this.buildLabelTexture(entry.labelCanvas);
-          entry.labelTexture = nextTexture;
-          entry.labelMaterial.map = nextTexture;
-          entry.labelMaterial.needsUpdate = true;
-        } else {
-          entry.labelTexture.needsUpdate = true;
-        }
-      }
-      return;
-    }
-
-    entry.labelAspect = estimateFallbackLabelAspect(nextText);
-  }
-
-  private disposeEntry(entry: XRPlaneRenderEntry): void {
-    entry.mesh.geometry.dispose();
-    entry.edges.geometry.dispose();
-    entry.labelMaterial.map?.dispose();
-    entry.labelMaterial.dispose();
   }
 
   private removeMeshChunk(id: string): boolean {
@@ -840,17 +535,7 @@ export class XRWorldRenderer {
       const labelText = formatXRPlaneLabel(cluster.semantics, [cluster.sizeW, cluster.sizeH]);
       const decal = this.createLabelDecal(labelText);
       const planeQuat = new THREE.Quaternion().setFromUnitVectors(localPlusZ, cluster.normal);
-      const synthPlane: XRPlaneData = {
-        id: cluster.key,
-        semantics: cluster.semantics,
-        orientation: 0,
-        transform: {
-          pos: [cluster.centroid.x, cluster.centroid.y, cluster.centroid.z],
-          rot: [planeQuat.x, planeQuat.y, planeQuat.z, planeQuat.w],
-        },
-        size: [cluster.sizeW, cluster.sizeH],
-      };
-      const layout = computeSurfaceLabelLayout(synthPlane, planeQuat, decal.aspect);
+      const layout = computeSurfaceLabelLayout([cluster.sizeW, cluster.sizeH], planeQuat, decal.aspect);
 
       const wrapper = new THREE.Group();
       wrapper.position.copy(cluster.centroid);

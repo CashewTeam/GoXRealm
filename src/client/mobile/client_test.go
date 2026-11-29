@@ -319,7 +319,7 @@ func TestMobileClientEndToEnd(t *testing.T) {
 		t.Fatalf("expected m1.SeatIndex()=3, got %d", m1.SeatIndex())
 	}
 
-	// Admin promotion -> XR takeover -> XR plane sync -> reset_origin round-trip
+	// Admin promotion -> XR takeover -> XR mesh sync -> reset_origin round-trip
 	if m1.IsAdmin() {
 		t.Fatal("expected m1 not admin initially")
 	}
@@ -356,12 +356,20 @@ func TestMobileClientEndToEnd(t *testing.T) {
 		t.Fatal("timed out waiting for m1 OnRoomWorldUpdated after takeover")
 	}
 
+	floorPayload, err := protocol.EncodeXRMeshPayload(
+		[]int16{0, 0, 0, 1000, 0, 0, 0, 0, 1000},
+		[]uint16{0, 1, 2},
+		[]uint8{protocol.XRSemanticID("FLOOR"), protocol.XRSemanticID("FLOOR"), protocol.XRSemanticID("FLOOR")},
+	)
+	if err != nil {
+		t.Fatalf("encode mesh: %v", err)
+	}
 	syncJSON, _ := json.Marshal(protocol.XRWorldSyncData{
 		RoomID:   0,
 		Revision: 1,
 		Reset:    true,
-		Upserts: []protocol.XRPlaneData{
-			{ID: "xr-floor", Semantics: "FLOOR", Orientation: 1, Size: [2]float32{3.0, 2.5}},
+		MeshUpserts: []protocol.XRMeshChunkData{
+			{ID: "xr-floor", Bounds: [3]float32{3.0, 0.1, 2.5}, PayloadB64: floorPayload},
 		},
 	})
 	if err := m1.SendXRWorldSyncJSON(string(syncJSON)); err != nil {

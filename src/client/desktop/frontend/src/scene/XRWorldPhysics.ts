@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { XRMeshChunkData, XRPlaneData, XRWorldMode, XRWorldSyncData } from "../bridge/protocol";
+import { XRMeshChunkData, XRWorldSyncData } from "../bridge/protocol";
 import { CharacterPosture } from "../vrm/animations/types";
 import {
   decodeXRMeshPayload,
@@ -12,7 +12,6 @@ import {
 export const PLAYER_RADIUS = 0.26;
 export const PLAYER_STEP_HEIGHT = 0.38;
 export const STAIR_HEADROOM_HEIGHT = 2.2;
-export const PORTAL_DEPTH_TOLERANCE = 0.18;
 export const WALKABLE_NORMAL_MIN_Y = 0.55;
 export const STAIR_NORMAL_MIN_Y = 0.35;
 export const GRAVITY = 18.0;
@@ -57,25 +56,6 @@ interface WorldTriangle {
   maxZ: number;
 }
 
-interface Tri2D {
-  ax: number;
-  ay: number;
-  bx: number;
-  by: number;
-  cx: number;
-  cy: number;
-}
-
-interface CompiledPortal {
-  invMatrix: THREE.Matrix4;
-  planeNormal: THREE.Vector3;
-  minX: number;
-  maxX: number;
-  minY: number;
-  maxY: number;
-  triangles2D: Tri2D[];
-}
-
 const GRID_CELL_SIZE = 0.5;
 const GRID_THRESHOLD_TRIANGLES = 24;
 
@@ -108,12 +88,10 @@ function buildTriangleGrid(triangles: WorldTriangle[]): Map<number, WorldTriangl
   return grid;
 }
 
-interface CompiledPlane {
+interface CompiledSurface {
   id: string;
-  semantics: string;
   collidable: boolean;
   isStairway: boolean;
-  isPortal: boolean;
   minX: number;
   maxX: number;
   minY: number;
@@ -122,44 +100,6 @@ interface CompiledPlane {
   maxZ: number;
   triangles: WorldTriangle[];
   grid: Map<number, WorldTriangle[]> | null;
-  portal: CompiledPortal | null;
-}
-
-export function isPlaneCollidable(semantics: string): boolean {
-  const code = (semantics || "").trim().toUpperCase();
-  return code !== "WINDOW" && code !== "DOOR";
-}
-
-function extractPlaneLocalGeometry(plane: XRPlaneData): { verts: number[]; indices: number[] } {
-  const verts = plane.vertices;
-  const indices = plane.indices;
-  if (
-    verts &&
-    verts.length >= 9 &&
-    verts.length % 3 === 0 &&
-    indices &&
-    indices.length >= 3 &&
-    indices.length % 3 === 0
-  ) {
-    const vertCount = verts.length / 3;
-    let validIndices = true;
-    for (let i = 0; i < indices.length; i++) {
-      if (indices[i] < 0 || indices[i] >= vertCount) {
-        validIndices = false;
-        break;
-      }
-    }
-    if (validIndices) {
-      return { verts, indices };
-    }
-  }
-
-  const hw = Math.max(0.05, Number(plane.size?.[0] ?? 0) || 0.5) * 0.5;
-  const hh = Math.max(0.05, Number(plane.size?.[1] ?? 0) || 0.5) * 0.5;
-  return {
-    verts: [-hw, -hh, 0, hw, -hh, 0, hw, hh, 0, -hw, hh, 0],
-    indices: [0, 1, 2, 0, 2, 3],
-  };
 }
 
 function closestPointOnTriangle(
@@ -413,11 +353,6 @@ function closestPointOnTriXZ(
   return { u, v, w, distSq: dx * dx + dz * dz };
 }
 
-function pointInOrNearTri2D(px: number, py: number, tri: Tri2D, margin: number): boolean {
-  const { distSq } = closestPointOnTriXZ(px, py, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy);
-  return distSq <= margin * margin;
-}
-
 function sampleTriangleYAtXZ(x: number, z: number, tri: WorldTriangle, maxEdgeDist: number): number | null {
   const res = closestPointOnTriXZ(x, z, tri.a.x, tri.a.z, tri.b.x, tri.b.z, tri.c.x, tri.c.z);
   if (res.distSq > maxEdgeDist * maxEdgeDist) {
@@ -427,16 +362,14 @@ function sampleTriangleYAtXZ(x: number, z: number, tri: WorldTriangle, maxEdgeDi
 }
 
 export class XRWorldPhysics {
-  private planes = new Map<string, CompiledPlane>();
-  private portals: CompiledPortal[] = [];
-  private stairways: CompiledPlane[] = [];
-  private activeMode: XRWorldMode = "plane";
+  private surfaces = new Map<string, CompiledSurface>();
+  private stairways: CompiledSurface[] = [];
   private lastRevision = 0;
   private fallbackFloorY = 0;
   private querySeq = 0;
 
-  public get planeCount(): number {
-    return this.planes.size;
+  public get surfaceCount(): number {
+    return this.surfaces.size;
   }
 
   public getFallbackFloorY(): number {
@@ -444,70 +377,43 @@ export class XRWorldPhysics {
   }
 
   public clear(): void {
-    this.planes.clear();
-    this.portals = [];
+    this.surfaces.clear();
     this.stairways = [];
     this.lastRevision = 0;
     this.fallbackFloorY = 0;
   }
 
   public applySync(sync: XRWorldSyncData): number {
-    const inferredMode: XRWorldMode =
-      sync.xrMode === "mesh" ||
-      (!sync.xrMode &&
-        ((sync.meshUpserts?.length ?? 0) > 0 || (sync.meshRemoved?.length ?? 0) > 0))
-        ? "mesh"
-        : "plane";
-
-    if (sync.reset || inferredMode !== this.activeMode) {
+    if (sync.reset) {
       this.clear();
-      this.activeMode = inferredMode;
       this.lastRevision = sync.revision || 0;
     } else if (sync.revision > 0 && this.lastRevision > 0 && sync.revision < this.lastRevision) {
-      return this.planes.size;
+      return this.surfaces.size;
     } else if (sync.revision > 0) {
       this.lastRevision = sync.revision;
     }
 
-    if (this.activeMode === "mesh") {
-      if (sync.meshRemoved) {
-        for (const id of sync.meshRemoved) {
-          this.planes.delete(id);
+    if (sync.meshRemoved) {
+      for (const id of sync.meshRemoved) {
+        this.surfaces.delete(id);
+      }
+    }
+    if (sync.meshUpserts) {
+      for (const chunk of sync.meshUpserts) {
+        if (!chunk?.id) continue;
+        const compiled = this.compileMeshChunk(chunk);
+        if (compiled) {
+          this.surfaces.set(chunk.id, compiled);
+        } else {
+          this.surfaces.delete(chunk.id);
         }
       }
-      if (sync.meshUpserts) {
-        for (const chunk of sync.meshUpserts) {
-          if (!chunk?.id) continue;
-          const compiled = this.compileMeshChunk(chunk);
-          if (compiled) {
-            this.planes.set(chunk.id, compiled);
-          } else {
-            this.planes.delete(chunk.id);
-          }
-        }
-      }
-      this.rebuildCaches();
-      return this.planes.size;
     }
-
-    if (sync.removed) {
-      for (const id of sync.removed) {
-        this.planes.delete(id);
-      }
-    }
-
-    if (sync.upserts) {
-      for (const plane of sync.upserts) {
-        if (!plane?.id) continue;
-        this.planes.set(plane.id, this.compilePlane(plane));
-      }
-    }
-
     this.rebuildCaches();
-    return this.planes.size;
+    return this.surfaces.size;
   }
 
-  private compileMeshChunk(chunk: XRMeshChunkData): CompiledPlane | null {
+  private compileMeshChunk(chunk: XRMeshChunkData): CompiledSurface | null {
     const decoded = decodeXRMeshPayload(chunk.payloadB64);
     if (!decoded) return null;
 
@@ -586,10 +492,8 @@ export class XRWorldPhysics {
 
     return {
       id: chunk.id,
-      semantics: "MESH",
       collidable: hasCollidable,
       isStairway: hasStairway,
-      isPortal: false,
       minX,
       maxX,
       minY,
@@ -598,175 +502,27 @@ export class XRWorldPhysics {
       maxZ,
       triangles,
       grid: buildTriangleGrid(triangles),
-      portal: null,
-    };
-  }
-
-  private compilePlane(plane: XRPlaneData): CompiledPlane {
-    const code = (plane.semantics || "").trim().toUpperCase();
-    const collidable = isPlaneCollidable(code);
-    const isStairway = code === "STAIRWAY";
-    const isPortal = !collidable;
-
-    const pos = plane.transform?.pos ?? [0, 0, 0];
-    const rot = plane.transform?.rot ?? [0, 0, 0, 1];
-    const pVec = new THREE.Vector3(pos[0] || 0, pos[1] || 0, pos[2] || 0);
-    const qQuat = new THREE.Quaternion(rot[0] || 0, rot[1] || 0, rot[2] || 0, rot[3] ?? 1).normalize();
-    const matrix = new THREE.Matrix4().compose(pVec, qQuat, new THREE.Vector3(1, 1, 1));
-
-    const { verts, indices } = extractPlaneLocalGeometry(plane);
-    const worldVerts: THREE.Vector3[] = [];
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    let localMinX = Infinity;
-    let localMaxX = -Infinity;
-    let localMinY = Infinity;
-    let localMaxY = -Infinity;
-
-    for (let i = 0; i + 2 < verts.length; i += 3) {
-      const lx = verts[i];
-      const ly = verts[i + 1];
-      const lz = verts[i + 2];
-      if (lx < localMinX) localMinX = lx;
-      if (lx > localMaxX) localMaxX = lx;
-      if (ly < localMinY) localMinY = ly;
-      if (ly > localMaxY) localMaxY = ly;
-
-      const wv = new THREE.Vector3(lx, ly, lz).applyMatrix4(matrix);
-      if (wv.x < minX) minX = wv.x;
-      if (wv.x > maxX) maxX = wv.x;
-      if (wv.y < minY) minY = wv.y;
-      if (wv.y > maxY) maxY = wv.y;
-      if (wv.z < minZ) minZ = wv.z;
-      if (wv.z > maxZ) maxZ = wv.z;
-      worldVerts.push(wv);
-    }
-
-    const triangles: WorldTriangle[] = [];
-    const triangles2D: Tri2D[] = [];
-    const e1 = new THREE.Vector3();
-    const e2 = new THREE.Vector3();
-    for (let i = 0; i + 2 < indices.length; i += 3) {
-      const ia = indices[i];
-      const ib = indices[i + 1];
-      const ic = indices[i + 2];
-      const a = worldVerts[ia];
-      const b = worldVerts[ib];
-      const c = worldVerts[ic];
-      e1.subVectors(b, a);
-      e2.subVectors(c, a);
-      const normal = new THREE.Vector3().crossVectors(e1, e2);
-      if (normal.lengthSq() < 1e-10) continue;
-      normal.normalize();
-
-      triangles.push({
-        a,
-        b,
-        c,
-        normal,
-        collidable,
-        isStairway,
-        lastQueryId: 0,
-        minX: Math.min(a.x, b.x, c.x),
-        maxX: Math.max(a.x, b.x, c.x),
-        minY: Math.min(a.y, b.y, c.y),
-        maxY: Math.max(a.y, b.y, c.y),
-        minZ: Math.min(a.z, b.z, c.z),
-        maxZ: Math.max(a.z, b.z, c.z),
-      });
-
-      if (isPortal) {
-        triangles2D.push({
-          ax: verts[ia * 3],
-          ay: verts[ia * 3 + 1],
-          bx: verts[ib * 3],
-          by: verts[ib * 3 + 1],
-          cx: verts[ic * 3],
-          cy: verts[ic * 3 + 1],
-        });
-      }
-    }
-
-    const portal: CompiledPortal | null = isPortal
-      ? {
-          invMatrix: matrix.clone().invert(),
-          planeNormal: new THREE.Vector3(0, 0, 1).applyQuaternion(qQuat).normalize(),
-          minX: localMinX,
-          maxX: localMaxX,
-          minY: localMinY,
-          maxY: localMaxY,
-          triangles2D,
-        }
-      : null;
-
-    return {
-      id: plane.id,
-      semantics: code,
-      collidable,
-      isStairway,
-      isPortal,
-      minX,
-      maxX,
-      minY,
-      maxY,
-      minZ,
-      maxZ,
-      triangles,
-      grid: buildTriangleGrid(triangles),
-      portal,
     };
   }
 
   private rebuildCaches(): void {
-    this.portals = [];
     this.stairways = [];
     let minWorldY = Infinity;
 
-    for (const plane of this.planes.values()) {
-      if (Number.isFinite(plane.minY) && plane.minY < minWorldY) {
-        minWorldY = plane.minY;
+    for (const surface of this.surfaces.values()) {
+      if (Number.isFinite(surface.minY) && surface.minY < minWorldY) {
+        minWorldY = surface.minY;
       }
-      if (plane.portal) {
-        this.portals.push(plane.portal);
-      }
-      if (plane.isStairway) {
-        this.stairways.push(plane);
+      if (surface.isStairway) {
+        this.stairways.push(surface);
       }
     }
 
     this.fallbackFloorY = minWorldY < 0 ? minWorldY : 0;
   }
 
-  private isInsideAnyPortal(point: THREE.Vector3, triNormal: THREE.Vector3): boolean {
-    if (this.portals.length === 0) return false;
-    const localPt = new THREE.Vector3();
-    for (const portal of this.portals) {
-      if (Math.abs(triNormal.dot(portal.planeNormal)) < 0.7) continue;
-      localPt.copy(point).applyMatrix4(portal.invMatrix);
-      if (Math.abs(localPt.z) > PORTAL_DEPTH_TOLERANCE) continue;
-      if (
-        localPt.x < portal.minX - 0.02 ||
-        localPt.x > portal.maxX + 0.02 ||
-        localPt.y < portal.minY - 0.02 ||
-        localPt.y > portal.maxY + 0.02
-      ) {
-        continue;
-      }
-      for (const tri2d of portal.triangles2D) {
-        if (pointInOrNearTri2D(localPt.x, localPt.y, tri2d, 0.02)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   private forEachTriangleInXZ(
-    surface: CompiledPlane,
+    surface: CompiledSurface,
     minX: number,
     maxX: number,
     minZ: number,
@@ -862,11 +618,10 @@ export class XRWorldPhysics {
 
     let cx = x;
     let cz = z;
-    const probe = new THREE.Vector3();
 
     for (let iter = 0; iter < 4; iter++) {
       let moved = false;
-      for (const plane of this.planes.values()) {
+      for (const plane of this.surfaces.values()) {
         if (!plane.collidable) continue;
         if (
           cx < plane.minX - radius ||
@@ -906,10 +661,6 @@ export class XRWorldPhysics {
               return;
             }
 
-            probe.copy(triPt);
-            if (this.isInsideAnyPortal(probe, tri.normal)) {
-              return;
-            }
             if (!tri.isStairway && this.isClearedByStairway(triPt.x, triPt.y, triPt.z, false)) {
               return;
             }
@@ -965,7 +716,7 @@ export class XRWorldPhysics {
     const query = new THREE.Vector3(x, maxBandY, z);
     const closest = new THREE.Vector3();
 
-    for (const plane of this.planes.values()) {
+    for (const plane of this.surfaces.values()) {
       if (!plane.collidable) continue;
       if (
         x < plane.minX - headRadius ||
@@ -1002,7 +753,6 @@ export class XRWorldPhysics {
           const horizDistSq = (x - closest.x) * (x - closest.x) + (z - closest.z) * (z - closest.z);
           if (horizDistSq > headRadiusSq) return;
           if (closest.y < minBandY || closest.y > maxBandY) return;
-          if (this.isInsideAnyPortal(closest, tri.normal)) return;
           if (!tri.isStairway && this.isClearedByStairway(closest.x, closest.y, closest.z, false)) {
             return;
           }
@@ -1033,9 +783,8 @@ export class XRWorldPhysics {
       [0, -0.14],
     ];
     const footMargin = 0.16;
-    const probePt = new THREE.Vector3();
 
-    for (const plane of this.planes.values()) {
+    for (const plane of this.surfaces.values()) {
       if (!plane.collidable) continue;
       if (
         x < plane.minX - footMargin ||
@@ -1073,8 +822,6 @@ export class XRWorldPhysics {
             const hitY = sampleTriangleYAtXZ(sx, sz, tri, 0.02);
             if (hitY === null || hitY > prevY + stepClearance) continue;
 
-            probePt.set(sx, hitY, sz);
-            if (this.isInsideAnyPortal(probePt, tri.normal)) continue;
             if (hitY > bestGroundY) {
               bestGroundY = hitY;
             }

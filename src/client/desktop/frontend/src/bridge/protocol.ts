@@ -191,18 +191,11 @@ export interface PlayerState {
   transform: Transform;
 }
 
-export type XRWorldMode = "plane" | "mesh";
-
-export function normalizeXRWorldMode(v?: string): XRWorldMode {
-  return typeof v === "string" && v.trim().toLowerCase() === "mesh" ? "mesh" : "plane";
-}
-
 export interface RoomInfo {
   roomId: number;
   name: string;
   layoutType?: number;
   worldType?: number;
-  xrMode?: XRWorldMode;
   worldOwnerPlayerId?: number;
   worldOwnerName?: string;
   worldAssetHash?: string;
@@ -268,17 +261,6 @@ export interface PlayerRoleUpdatedData {
   isAdmin: boolean;
 }
 
-export interface XRPlaneData {
-  id: string;
-  semantics: string;
-  orientation: number;
-  transform: Transform;
-  center?: [number, number, number];
-  size: [number, number];
-  vertices?: number[];
-  indices?: number[];
-}
-
 export interface XRMeshChunkData {
   id: string;
   transform: Transform;
@@ -289,7 +271,6 @@ export interface XRMeshChunkData {
 export interface RoomWorldUpdatedData {
   roomId: number;
   worldType: number;
-  xrMode?: XRWorldMode;
   worldOwnerPlayerId?: number;
   worldOwnerName?: string;
   worldAssetHash?: string;
@@ -299,10 +280,7 @@ export interface RoomWorldUpdatedData {
 export interface XRWorldSyncData {
   roomId: number;
   revision: number;
-  xrMode?: XRWorldMode;
   reset: boolean;
-  upserts?: XRPlaneData[];
-  removed?: string[];
   meshUpserts?: XRMeshChunkData[];
   meshRemoved?: string[];
 }

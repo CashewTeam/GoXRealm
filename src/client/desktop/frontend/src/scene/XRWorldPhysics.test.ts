@@ -1,12 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as THREE from "three";
-import {
-  isPlaneCollidable,
-  JUMP_VELOCITY,
-  PLAYER_RADIUS,
-  XRWorldPhysics,
-} from "./XRWorldPhysics";
-import { XRWorldSyncData } from "../bridge/protocol";
+import { JUMP_VELOCITY, PLAYER_RADIUS, XRWorldPhysics } from "./XRWorldPhysics";
+import { encodeXRMeshPayload, xrSemanticId } from "./XRMeshCodec";
 
 function simulateFrames(
   physics: XRWorldPhysics,
@@ -47,20 +42,20 @@ function simulateFrames(
 }
 
 describe("XRWorldPhysics", () => {
-  test("blocks at vertical WALL and slides diagonally without tunneling", () => {
+  test("blocks at vertical WALL mesh and slides diagonally without tunneling", () => {
+    const wallId = xrSemanticId("WALL");
+    const wallPayload = encodeXRMeshPayload(
+      [-3000, -1500, 0, 3000, -1500, 0, 3000, 1500, 0, -3000, 1500, 0],
+      [0, 1, 2, 0, 2, 3],
+      [wallId, wallId, wallId, wallId]
+    );
     const physics = new XRWorldPhysics();
     physics.applySync({
       roomId: 1,
       revision: 1,
       reset: true,
-      upserts: [
-        {
-          id: "wall-north",
-          semantics: "WALL",
-          orientation: 3,
-          transform: { pos: [0, 1.5, -2.0], rot: [0, 0, 0, 1] },
-          size: [6.0, 3.0],
-        },
+      meshUpserts: [
+        { id: "wall-north", transform: { pos: [0, 1.5, -2.0], rot: [0, 0, 0, 1] }, payloadB64: wallPayload },
       ],
     });
 
@@ -74,95 +69,26 @@ describe("XRWorldPhysics", () => {
     expect(diag.pos.x).toBeGreaterThan(1.5);
   });
 
-  test("disables collision on WINDOW and DOOR including portals coplanar with walls", () => {
-    expect(isPlaneCollidable("WINDOW")).toBe(false);
-    expect(isPlaneCollidable("door")).toBe(false);
-    expect(isPlaneCollidable("WALL")).toBe(true);
-    expect(isPlaneCollidable("STAIRWAY")).toBe(true);
-
+  test("retains global floor at y = 0 in empty worlds and across XR mesh gaps", () => {
     const physics = new XRWorldPhysics();
-    const floorQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI * 0.5);
-    physics.applySync({
-      roomId: 1,
-      revision: 1,
-      reset: true,
-      upserts: [
-        {
-          id: "wall-with-door",
-          semantics: "WALL",
-          orientation: 3,
-          transform: { pos: [0, 1.5, -2.0], rot: [0, 0, 0, 1] },
-          size: [8.0, 3.0],
-        },
-        {
-          id: "door-opening",
-          semantics: "DOOR",
-          orientation: 3,
-          transform: { pos: [0, 1.05, -2.0], rot: [0, 0, 0, 1] },
-          size: [1.1, 2.1],
-        },
-        {
-          id: "window-opening",
-          semantics: "WINDOW",
-          orientation: 3,
-          transform: { pos: [2.5, 1.4, -2.0], rot: [0, 0, 0, 1] },
-          size: [1.4, 1.4],
-        },
-        {
-          id: "floor-under-door",
-          semantics: "FLOOR",
-          orientation: 1,
-          transform: {
-            pos: [0, 0, -2.0],
-            rot: [floorQuat.x, floorQuat.y, floorQuat.z, floorQuat.w],
-          },
-          size: [8.0, 4.0],
-        },
-      ],
-    });
-
-    // Walking straight through DOOR at x = 0 passes cleanly through the wall plane
-    const throughDoor = simulateFrames(physics, new THREE.Vector3(0, 0, -1.0), 0, -0.06, 40);
-    expect(throughDoor.pos.z).toBeLessThan(-2.8);
-    expect(throughDoor.pos.y).toBeCloseTo(0, 4);
-    expect(throughDoor.isGrounded).toBe(true);
-
-    // Jumping through WINDOW at x = 2.5 passes cleanly too
-    const throughWindow = simulateFrames(physics, new THREE.Vector3(2.5, 0.5, -1.0), 0, -0.06, 40, {
-      initialVelY: 2.0,
-      wasGrounded: false,
-    });
-    expect(throughWindow.pos.z).toBeLessThan(-2.8);
-
-    // Walking toward solid wall section at x = -2.5 (away from door/window) is blocked
-    const hitWall = simulateFrames(physics, new THREE.Vector3(-2.5, 0, -1.0), 0, -0.06, 40);
-    expect(hitWall.pos.z).toBeGreaterThanOrEqual(-2.0 + PLAYER_RADIUS - 0.02);
-  });
-
-  test("retains global floor at y = 0 in empty worlds and across XR gaps", () => {
-    const physics = new XRWorldPhysics();
-    expect(physics.getFallbackFloorY()).toBe(0);
-
-    // Empty world catches falling player at y = 0
-    const emptyFall = simulateFrames(physics, new THREE.Vector3(0, 2.0, 0), 0, 0, 60, {
+    const emptyFall = simulateFrames(physics, new THREE.Vector3(0, 1.5, 0), 0, 0, 60, {
       wasGrounded: false,
     });
     expect(emptyFall.pos.y).toBeCloseTo(0, 5);
     expect(emptyFall.isGrounded).toBe(true);
 
-    // XR world with a floating table but no FLOOR still retains y = 0 ground elsewhere
+    const tableId = xrSemanticId("TABLE");
+    const tablePayload = encodeXRMeshPayload(
+      [-500, 0, -500, 500, 0, -500, 500, 0, 500, -500, 0, 500],
+      [0, 1, 2, 0, 2, 3],
+      [tableId, tableId, tableId, tableId]
+    );
     physics.applySync({
       roomId: 1,
       revision: 1,
       reset: true,
-      upserts: [
-        {
-          id: "table-only",
-          semantics: "TABLE",
-          orientation: 1,
-          transform: { pos: [3, 0.75, 0], rot: [0, 0, 0, 1] },
-          size: [1.0, 1.0],
-        },
+      meshUpserts: [
+        { id: "table-only", transform: { pos: [3, 0.75, 0], rot: [0, 0, 0, 1] }, payloadB64: tablePayload },
       ],
     });
     const xrGapFall = simulateFrames(physics, new THREE.Vector3(-4, 1.2, 0), 0.03, 0, 50, {
@@ -172,151 +98,23 @@ describe("XRWorldPhysics", () => {
     expect(xrGapFall.isGrounded).toBe(true);
   });
 
-  test("supports STAIRWAY walking and headroom safe zone under overhanging ceilings and y=0 floor", () => {
+  test("handles table furniture blocking when standing, jumping onto table, and prone crawling underneath", () => {
+    const tableId = xrSemanticId("TABLE");
+    const tabletopPayload = encodeXRMeshPayload(
+      [-1000, 0, -1000, 1000, 0, -1000, 1000, 0, 1000, -1000, 0, 1000],
+      [0, 1, 2, 0, 2, 3],
+      [tableId, tableId, tableId, tableId]
+    );
     const physics = new XRWorldPhysics();
-    const flatQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI * 0.5);
-
-    // Stairs going UP from (0, 0, 0) to (0, 2.4, -4.0), with low overhanging upper FLOOR at y = 2.0
-    const sync: XRWorldSyncData = {
-      roomId: 1,
-      revision: 1,
-      reset: true,
-      upserts: [
-        {
-          id: "stairs-up",
-          semantics: "STAIRWAY",
-          orientation: 4,
-          transform: { pos: [0, 0, 0], rot: [0, 0, 0, 1] },
-          size: [1.6, 4.7],
-          vertices: [-0.8, 0, 0, 0.8, 0, 0, 0.8, 2.4, -4.0, -0.8, 2.4, -4.0],
-          indices: [0, 1, 2, 0, 2, 3],
-        },
-        {
-          id: "overhanging-ceiling",
-          semantics: "CEILING",
-          orientation: 2,
-          transform: {
-            pos: [0, 2.0, -2.0],
-            rot: [flatQuat.x, flatQuat.y, flatQuat.z, flatQuat.w],
-          },
-          size: [4.0, 3.0],
-        },
-      ],
-    };
-    physics.applySync(sync);
-
-    // Walk up the staircase right through y = 2.0 overhang without getting blocked
-    const climbed = simulateFrames(physics, new THREE.Vector3(0, 0, 0.2), 0, -0.05, 84);
-    expect(climbed.pos.z).toBeCloseTo(-4.0, 2);
-    expect(climbed.pos.y).toBeGreaterThan(2.2);
-    expect(climbed.isGrounded).toBe(true);
-
-    // Stairs descending BELOW y = 0 from (0, 0, 0) to (0, -2.4, -4.0) should open y = 0 floor
-    physics.applySync({
-      roomId: 1,
-      revision: 2,
-      reset: true,
-      upserts: [
-        {
-          id: "stairs-down",
-          semantics: "STAIRWAY",
-          orientation: 4,
-          transform: { pos: [0, 0, 0], rot: [0, 0, 0, 1] },
-          size: [1.6, 4.7],
-          vertices: [-0.8, 0, 0, 0.8, 0, 0, 0.8, -2.4, -4.0, -0.8, -2.4, -4.0],
-          indices: [0, 1, 2, 0, 2, 3],
-        },
-      ],
-    });
-    const descended = simulateFrames(physics, new THREE.Vector3(0, 0, 0.2), 0, -0.05, 80);
-    expect(descended.pos.y).toBeLessThan(-2.0);
-    expect(descended.isGrounded).toBe(true);
-  });
-
-  test("sets below-zero fallback global floor from the lowest plane edge", () => {
-    const physics = new XRWorldPhysics();
-    const flatQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI * 0.5);
-
     physics.applySync({
       roomId: 1,
       revision: 1,
       reset: true,
-      upserts: [
-        {
-          id: "basement-floor",
-          semantics: "FLOOR",
-          orientation: 1,
-          transform: {
-            pos: [0, -2.6, 0],
-            rot: [flatQuat.x, flatQuat.y, flatQuat.z, flatQuat.w],
-          },
-          size: [4.0, 4.0],
-        },
-        {
-          id: "sloped-wall-below",
-          semantics: "WALL",
-          orientation: 3,
-          transform: { pos: [0, 0, -5], rot: [0, 0, 0, 1] },
-          size: [2.0, 2.0],
-          vertices: [-1, -3.15, 0, 1, -3.15, 0, 1, 0, 0, -1, 0, 0],
-          indices: [0, 1, 2, 0, 2, 3],
-        },
+      meshUpserts: [
+        { id: "desk", transform: { pos: [0, 0.75, -2.0], rot: [0, 0, 0, 1] }, payloadB64: tabletopPayload },
       ],
     });
 
-    expect(physics.getFallbackFloorY()).toBeCloseTo(-3.15, 5);
-
-    // Falling from y = -1.0 off the edge of the -2.6 basement floor catches at -3.15
-    const caught = simulateFrames(physics, new THREE.Vector3(5.0, -1.0, 0), 0, 0, 90, {
-      wasGrounded: false,
-    });
-    expect(caught.pos.y).toBeCloseTo(-3.15, 5);
-    expect(caught.isGrounded).toBe(true);
-
-    // Resetting with only planes >= 0 restores fallback floor to 0
-    physics.applySync({
-      roomId: 1,
-      revision: 2,
-      reset: true,
-      upserts: [
-        {
-          id: "upper-floor",
-          semantics: "FLOOR",
-          orientation: 1,
-          transform: {
-            pos: [0, 1.2, 0],
-            rot: [flatQuat.x, flatQuat.y, flatQuat.z, flatQuat.w],
-          },
-          size: [4.0, 4.0],
-        },
-      ],
-    });
-    expect(physics.getFallbackFloorY()).toBe(0);
-  });
-
-  test("handles furniture blocking when standing, jumping onto table, and prone crawling underneath", () => {
-    const physics = new XRWorldPhysics();
-    const flatQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI * 0.5);
-
-    physics.applySync({
-      roomId: 1,
-      revision: 1,
-      reset: true,
-      upserts: [
-        {
-          id: "table-1",
-          semantics: "TABLE",
-          orientation: 1,
-          transform: {
-            pos: [0, 0.75, -2.0],
-            rot: [flatQuat.x, flatQuat.y, flatQuat.z, flatQuat.w],
-          },
-          size: [1.6, 1.2],
-        },
-      ],
-    });
-
-    // Standing player walks into 0.75m table edge and gets stopped
     const blocked = simulateFrames(physics, new THREE.Vector3(0, 0, -0.5), 0, -0.05, 35, {
       posture: "stand",
     });
@@ -339,8 +137,7 @@ describe("XRWorldPhysics", () => {
     expect(jumpedOn.isGrounded).toBe(true);
   });
 
-  test("resolves mesh chunk collisions with door/window pass-through, stairway headroom, and negative floor fallback", async () => {
-    const { encodeXRMeshPayload, xrSemanticId } = await import("./XRMeshCodec");
+  test("resolves mesh chunk collisions with door/window pass-through, stairway headroom, and negative floor fallback", () => {
     const wallId = xrSemanticId("WALL");
     const doorId = xrSemanticId("DOOR");
     const stairId = xrSemanticId("STAIRWAY");
@@ -357,7 +154,7 @@ describe("XRWorldPhysics", () => {
       [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
       [wallId, wallId, wallId, wallId, doorId, doorId, doorId, doorId]
     );
-    // Mesh chunk: descending stairs from (3, 0, 0) down to (3, -2.4, -4) + overhanging ceiling at y=2.0 and lowest vertex y=-2.8
+    // Mesh chunk: descending stairs from (4, 0, 0) down to (4, -2.4, -4) + overhanging ceiling at y=2.0 and lowest vertex y=-2.8
     const stairPayload = encodeXRMeshPayload(
       [
         -800, 0, 0, 800, 0, 0, 800, -2400, -4000, -800, -2400, -4000, // STAIRWAY
@@ -371,7 +168,6 @@ describe("XRWorldPhysics", () => {
     physics.applySync({
       roomId: 4,
       revision: 1,
-      xrMode: "mesh",
       reset: true,
       meshUpserts: [
         { id: "m-wall", transform: { pos: [0, 0, -2], rot: [0, 0, 0, 1] }, payloadB64: wallDoorPayload },

@@ -21,25 +21,14 @@ const (
 	WorldTypeUSD     RoomWorldType = 2
 )
 
-// XRWorldMode selects plane or mesh representation when WorldType == WorldTypeXR.
-type XRWorldMode string
-
-const (
-	XRModePlane XRWorldMode = "plane"
-	XRModeMesh  XRWorldMode = "mesh"
-)
-
 const (
 	RoomWorldActionSetType     = "set_type"
 	RoomWorldActionTakeover    = "takeover"
 	RoomWorldActionRelease     = "release"
 	RoomWorldActionResetOrigin = "reset_origin"
-	RoomWorldActionSetXRMode   = "set_xr_mode"
 )
 
 const (
-	MaxXRPlanesPerRoom        = 256
-	MaxXRPlaneVertices        = 512
 	MaxXRMeshChunksPerRoom    = 256
 	MaxXRMeshVerticesPerChunk = 8192
 	MaxXRMeshIndicesPerChunk  = 49152
@@ -102,14 +91,6 @@ func XRSemanticID(name string) uint8 {
 	return 0
 }
 
-// NormalizeXRWorldMode normalizes an XRWorldMode value, defaulting to XRModePlane.
-func NormalizeXRWorldMode(v XRWorldMode) XRWorldMode {
-	if strings.EqualFold(strings.TrimSpace(string(v)), string(XRModeMesh)) {
-		return XRModeMesh
-	}
-	return XRModePlane
-}
-
 // NormalizeRoomWorldType clamps unknown values to WorldTypeDefault (0).
 func NormalizeRoomWorldType(v RoomWorldType) RoomWorldType {
 	switch v {
@@ -131,48 +112,6 @@ func (w RoomWorldType) String() string {
 	default:
 		return "Default"
 	}
-}
-
-// SanitizeXRPlane trims IDs, deep-copies mesh arrays, and drops malformed or oversized meshes
-// so recipients safely fall back to bounding-box dimensions.
-func SanitizeXRPlane(p XRPlaneData) (XRPlaneData, bool) {
-	p.ID = strings.TrimSpace(p.ID)
-	if p.ID == "" {
-		return XRPlaneData{}, false
-	}
-	p.Semantics = strings.TrimSpace(p.Semantics)
-
-	if len(p.Vertices) == 0 || len(p.Indices) == 0 {
-		p.Vertices = nil
-		p.Indices = nil
-		return p, true
-	}
-	if len(p.Vertices)%3 != 0 || len(p.Indices)%3 != 0 {
-		p.Vertices = nil
-		p.Indices = nil
-		return p, true
-	}
-	vertexCount := len(p.Vertices) / 3
-	if vertexCount > MaxXRPlaneVertices {
-		p.Vertices = nil
-		p.Indices = nil
-		return p, true
-	}
-	for _, idx := range p.Indices {
-		if int(idx) >= vertexCount {
-			p.Vertices = nil
-			p.Indices = nil
-			return p, true
-		}
-	}
-
-	vertsCopy := make([]float32, len(p.Vertices))
-	copy(vertsCopy, p.Vertices)
-	idxCopy := make([]uint32, len(p.Indices))
-	copy(idxCopy, p.Indices)
-	p.Vertices = vertsCopy
-	p.Indices = idxCopy
-	return p, true
 }
 
 // EncodeXRMeshPayload packs millimeter-quantized local vertices, triangle indices, and optional
@@ -378,32 +317,8 @@ func buildSyncBatches[T any](
 	return batches
 }
 
-// BuildXRWorldSyncBatches splits planes into envelope batches within maxBatchBytes.
-// Batch 0 carries Reset=true and subsequent batches carry Reset=false.
-func BuildXRWorldSyncBatches(roomID uint32, revision uint64, planes []XRPlaneData, maxBatchBytes int) []XRWorldSyncData {
-	return buildSyncBatches(
-		planes,
-		func(p XRPlaneData) string { return p.ID },
-		func(reset bool, slice []XRPlaneData) XRWorldSyncData {
-			return XRWorldSyncData{
-				RoomID:   roomID,
-				Revision: revision,
-				XRMode:   XRModePlane,
-				Reset:    reset,
-				Upserts:  slice,
-			}
-		},
-		XRWorldSyncData{
-			RoomID:   roomID,
-			Revision: revision,
-			XRMode:   XRModePlane,
-			Reset:    true,
-		},
-		maxBatchBytes,
-	)
-}
-
 // BuildXRMeshSyncBatches splits XR mesh chunks into envelope batches within maxBatchBytes.
+// Batch 0 carries Reset=true and subsequent batches carry Reset=false.
 func BuildXRMeshSyncBatches(roomID uint32, revision uint64, chunks []XRMeshChunkData, maxBatchBytes int) []XRWorldSyncData {
 	return buildSyncBatches(
 		chunks,
@@ -412,7 +327,6 @@ func BuildXRMeshSyncBatches(roomID uint32, revision uint64, chunks []XRMeshChunk
 			return XRWorldSyncData{
 				RoomID:      roomID,
 				Revision:    revision,
-				XRMode:      XRModeMesh,
 				Reset:       reset,
 				MeshUpserts: slice,
 			}
@@ -420,7 +334,6 @@ func BuildXRMeshSyncBatches(roomID uint32, revision uint64, chunks []XRMeshChunk
 		XRWorldSyncData{
 			RoomID:   roomID,
 			Revision: revision,
-			XRMode:   XRModeMesh,
 			Reset:    true,
 		},
 		maxBatchBytes,

@@ -28,12 +28,10 @@ type Room struct {
 	mu             sync.RWMutex
 	layoutType     protocol.RoomLayoutType
 	worldType      protocol.RoomWorldType
-	xrMode         protocol.XRWorldMode
 	worldOwnerID   uint32
 	worldOwnerName string
 	worldAssetHash string
 	worldRevision  uint64
-	xrPlanes       map[string]protocol.XRPlaneData
 	xrMeshes       map[string]protocol.XRMeshChunkData
 	players        map[uint32]*Player
 	seats          map[int]uint32 // 1-based SeatIndex -> PlayerID
@@ -52,8 +50,6 @@ func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLay
 		Key:        key,
 		layoutType: protocol.NormalizeRoomLayout(layoutType),
 		worldType:  wt,
-		xrMode:     protocol.XRModePlane,
-		xrPlanes:   make(map[string]protocol.XRPlaneData),
 		xrMeshes:   make(map[string]protocol.XRMeshChunkData),
 		players:    make(map[uint32]*Player),
 		seats:      make(map[int]uint32),
@@ -213,14 +209,9 @@ func (r *Room) WorldStateEvent(seats []protocol.PlayerSeatAssignment) protocol.R
 }
 
 func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) protocol.RoomWorldUpdatedData {
-	xrMode := r.xrMode
-	if xrMode == "" {
-		xrMode = protocol.XRModePlane
-	}
 	return protocol.RoomWorldUpdatedData{
 		RoomID:             r.ID,
 		WorldType:          r.worldType,
-		XRMode:             xrMode,
 		WorldOwnerPlayerID: r.worldOwnerID,
 		WorldOwnerName:     r.worldOwnerName,
 		WorldAssetHash:     r.worldAssetHash,
@@ -228,7 +219,7 @@ func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) prot
 	}
 }
 
-func (r *Room) SetWorldType(wt protocol.RoomWorldType, assetHash string, xrMode ...protocol.XRWorldMode) protocol.RoomWorldUpdatedData {
+func (r *Room) SetWorldType(wt protocol.RoomWorldType, assetHash string) protocol.RoomWorldUpdatedData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	normalized := protocol.NormalizeRoomWorldType(wt)
@@ -242,21 +233,12 @@ func (r *Room) SetWorldType(wt protocol.RoomWorldType, assetHash string, xrMode 
 		r.worldAssetHash = ""
 	}
 	if normalized != protocol.WorldTypeXR {
-		r.xrMode = protocol.XRModePlane
-		r.xrPlanes = make(map[string]protocol.XRPlaneData)
 		r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
-	} else if len(xrMode) > 0 && strings.TrimSpace(string(xrMode[0])) != "" {
-		nextMode := protocol.NormalizeXRWorldMode(xrMode[0])
-		if nextMode != r.xrMode {
-			r.xrPlanes = make(map[string]protocol.XRPlaneData)
-			r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
-		}
-		r.xrMode = nextMode
 	}
 	return r.worldStateEventLocked(nil)
 }
 
-func (r *Room) TakeoverXRWorld(p *Player, xrMode ...protocol.XRWorldMode) protocol.RoomWorldUpdatedData {
+func (r *Room) TakeoverXRWorld(p *Player) protocol.RoomWorldUpdatedData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.worldType = protocol.WorldTypeXR
@@ -264,29 +246,6 @@ func (r *Room) TakeoverXRWorld(p *Player, xrMode ...protocol.XRWorldMode) protoc
 	r.worldOwnerName = p.Name
 	r.worldAssetHash = ""
 	r.worldRevision = 0
-	if len(xrMode) > 0 && strings.TrimSpace(string(xrMode[0])) != "" {
-		nextMode := protocol.NormalizeXRWorldMode(xrMode[0])
-		if nextMode != r.xrMode {
-			r.xrPlanes = make(map[string]protocol.XRPlaneData)
-			r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
-		}
-		r.xrMode = nextMode
-	} else if r.xrMode == "" {
-		r.xrMode = protocol.XRModePlane
-	}
-	return r.worldStateEventLocked(nil)
-}
-
-func (r *Room) SetXRMode(mode protocol.XRWorldMode) protocol.RoomWorldUpdatedData {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	normalized := protocol.NormalizeXRWorldMode(mode)
-	if r.xrMode != normalized {
-		r.xrMode = normalized
-		r.worldRevision = 0
-		r.xrPlanes = make(map[string]protocol.XRPlaneData)
-		r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
-	}
 	return r.worldStateEventLocked(nil)
 }
 
@@ -309,12 +268,10 @@ func (r *Room) ResetWorldState() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.worldType = protocol.WorldTypeDefault
-	r.xrMode = protocol.XRModePlane
 	r.worldOwnerID = 0
 	r.worldOwnerName = ""
 	r.worldAssetHash = ""
 	r.worldRevision = 0
-	r.xrPlanes = make(map[string]protocol.XRPlaneData)
 	r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
 }
 
@@ -350,101 +307,42 @@ func (r *Room) ApplyXRWorldSync(ownerID uint32, sync protocol.XRWorldSyncData) (
 		sync.Revision = r.worldRevision
 	}
 
-	var mode protocol.XRWorldMode
-	switch {
-	case strings.TrimSpace(string(sync.XRMode)) != "":
-		mode = protocol.NormalizeXRWorldMode(sync.XRMode)
-	case len(sync.MeshUpserts) > 0 || len(sync.MeshRemoved) > 0:
-		mode = protocol.XRModeMesh
-	default:
-		mode = protocol.XRModePlane
+	if sync.Reset {
+		r.xrMeshes = make(map[string]protocol.XRMeshChunkData, len(sync.MeshUpserts))
 	}
-
-	if mode == protocol.XRModeMesh {
-		if sync.Reset || r.xrMode != protocol.XRModeMesh {
-			r.xrMeshes = make(map[string]protocol.XRMeshChunkData, len(sync.MeshUpserts))
-			r.xrPlanes = make(map[string]protocol.XRPlaneData)
-			r.xrMode = protocol.XRModeMesh
-		}
-		cleanedRemoved := cleanTrimmedIDs(sync.MeshRemoved, r.xrMeshes)
-		var cleanedUpserts []protocol.XRMeshChunkData
-		if len(sync.MeshUpserts) > 0 {
-			cleanedUpserts = make([]protocol.XRMeshChunkData, 0, len(sync.MeshUpserts))
-			for _, raw := range sync.MeshUpserts {
-				chunk, ok := protocol.SanitizeXRMeshChunk(raw)
-				if !ok {
-					continue
-				}
-				if _, exists := r.xrMeshes[chunk.ID]; !exists && len(r.xrMeshes) >= protocol.MaxXRMeshChunksPerRoom {
-					continue
-				}
-				r.xrMeshes[chunk.ID] = chunk
-				cleanedUpserts = append(cleanedUpserts, chunk)
-			}
-		}
-		return protocol.XRWorldSyncData{
-			RoomID:      r.ID,
-			Revision:    sync.Revision,
-			XRMode:      protocol.XRModeMesh,
-			Reset:       sync.Reset,
-			MeshUpserts: cleanedUpserts,
-			MeshRemoved: cleanedRemoved,
-		}, true
-	}
-
-	if sync.Reset || r.xrMode != protocol.XRModePlane {
-		r.xrPlanes = make(map[string]protocol.XRPlaneData, len(sync.Upserts))
-		r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
-		r.xrMode = protocol.XRModePlane
-	}
-	cleanedRemoved := cleanTrimmedIDs(sync.Removed, r.xrPlanes)
-	var cleanedUpserts []protocol.XRPlaneData
-	if len(sync.Upserts) > 0 {
-		cleanedUpserts = make([]protocol.XRPlaneData, 0, len(sync.Upserts))
-		for _, raw := range sync.Upserts {
-			plane, ok := protocol.SanitizeXRPlane(raw)
+	cleanedRemoved := cleanTrimmedIDs(sync.MeshRemoved, r.xrMeshes)
+	var cleanedUpserts []protocol.XRMeshChunkData
+	if len(sync.MeshUpserts) > 0 {
+		cleanedUpserts = make([]protocol.XRMeshChunkData, 0, len(sync.MeshUpserts))
+		for _, raw := range sync.MeshUpserts {
+			chunk, ok := protocol.SanitizeXRMeshChunk(raw)
 			if !ok {
 				continue
 			}
-			if _, exists := r.xrPlanes[plane.ID]; !exists && len(r.xrPlanes) >= protocol.MaxXRPlanesPerRoom {
+			if _, exists := r.xrMeshes[chunk.ID]; !exists && len(r.xrMeshes) >= protocol.MaxXRMeshChunksPerRoom {
 				continue
 			}
-			r.xrPlanes[plane.ID] = plane
-			cleanedUpserts = append(cleanedUpserts, plane)
+			r.xrMeshes[chunk.ID] = chunk
+			cleanedUpserts = append(cleanedUpserts, chunk)
 		}
 	}
-
 	return protocol.XRWorldSyncData{
-		RoomID:   r.ID,
-		Revision: sync.Revision,
-		XRMode:   protocol.XRModePlane,
-		Reset:    sync.Reset,
-		Upserts:  cleanedUpserts,
-		Removed:  cleanedRemoved,
+		RoomID:      r.ID,
+		Revision:    sync.Revision,
+		Reset:       sync.Reset,
+		MeshUpserts: cleanedUpserts,
+		MeshRemoved: cleanedRemoved,
 	}, true
 }
 
-func (r *Room) SnapshotXRWorld() (protocol.RoomWorldType, protocol.XRWorldMode, uint64, []protocol.XRPlaneData, []protocol.XRMeshChunkData) {
+func (r *Room) SnapshotXRWorld() (protocol.RoomWorldType, uint64, []protocol.XRMeshChunkData) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	xrMode := r.xrMode
-	if xrMode == "" {
-		xrMode = protocol.XRModePlane
-	}
-	planes := make([]protocol.XRPlaneData, 0, len(r.xrPlanes))
-	for _, p := range r.xrPlanes {
-		planes = append(planes, p)
-	}
 	meshes := make([]protocol.XRMeshChunkData, 0, len(r.xrMeshes))
 	for _, m := range r.xrMeshes {
 		meshes = append(meshes, m)
 	}
-	return r.worldType, xrMode, r.worldRevision, planes, meshes
-}
-
-func (r *Room) SnapshotXRPlanes() (protocol.RoomWorldType, uint64, []protocol.XRPlaneData) {
-	wt, _, rev, planes, _ := r.SnapshotXRWorld()
-	return wt, rev, planes
+	return r.worldType, r.worldRevision, meshes
 }
 
 func (r *Room) SubscribedTargets(excludeID uint32) []*Player {
@@ -469,16 +367,11 @@ func (r *Room) Count() int {
 func (r *Room) Info() protocol.RoomInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	xrMode := r.xrMode
-	if xrMode == "" {
-		xrMode = protocol.XRModePlane
-	}
 	return protocol.RoomInfo{
 		RoomID:             r.ID,
 		Name:               r.Name,
 		LayoutType:         r.layoutType,
 		WorldType:          r.worldType,
-		XRMode:             xrMode,
 		WorldOwnerPlayerID: r.worldOwnerID,
 		WorldOwnerName:     r.worldOwnerName,
 		WorldAssetHash:     r.worldAssetHash,

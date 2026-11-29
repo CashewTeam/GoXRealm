@@ -261,11 +261,6 @@ func (m *MobileClient) UpdateRoomWorld(action string, worldType int) error {
 	return m.core.UpdateRoomWorld(action, protocol.RoomWorldType(worldType), "")
 }
 
-// UpdateRoomWorldWithMode requests updating room world state with an explicit XR sub-mode ("plane" or "mesh").
-func (m *MobileClient) UpdateRoomWorldWithMode(action string, worldType int, xrMode string) error {
-	return m.core.UpdateRoomWorld(action, protocol.RoomWorldType(worldType), "", protocol.XRWorldMode(xrMode))
-}
-
 // SendXRWorldSyncJSON decodes an XRWorldSyncData JSON payload and uploads it to the active room.
 func (m *MobileClient) SendXRWorldSyncJSON(syncJSON string) error {
 	var sync protocol.XRWorldSyncData

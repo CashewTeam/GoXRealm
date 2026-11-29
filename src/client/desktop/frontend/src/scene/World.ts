@@ -8,7 +8,6 @@ import {
   Transform,
   VmcBlendMode,
   WORLD_TYPE_XR,
-  XRWorldMode,
   XRWorldSyncData,
 } from "../bridge/protocol";
 import { VoiceManager } from "../audio/VoiceManager";
@@ -354,10 +353,6 @@ export class World {
 
   public getXRPlaneCount(): number {
     return this.xrWorldRenderer.itemCount;
-  }
-
-  public getXRMode(): XRWorldMode {
-    return this.xrWorldRenderer.activeMode;
   }
 
   public getXRItemCount(): number {

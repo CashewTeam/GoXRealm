@@ -18,7 +18,6 @@ import {
   WORLD_TYPE_DEFAULT,
   WORLD_TYPE_USD,
   WORLD_TYPE_XR,
-  normalizeXRWorldMode,
 } from "./bridge/protocol";
 import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
@@ -1665,13 +1664,10 @@ function renderWorldHUD(): void {
   chkXrWireframe.checked = xrMeshWireframe;
 
   if (worldType === WORLD_TYPE_XR) {
-    const xrMode = normalizeXRWorldMode(currentRoomInfo.xrMode ?? world.getXRMode());
     const ownerName = currentRoomInfo.worldOwnerPlayerId
       ? `接管者：${currentRoomInfo.worldOwnerName || `玩家 #${currentRoomInfo.worldOwnerPlayerId}`}`
       : "已保留快照 · 暂无接管者";
-    const unit = xrMode === "mesh" ? "个网格块" : "个平面";
-    const modeLabel = xrMode === "mesh" ? "XR 网格模式" : "XR 平面模式";
-    worldStatusText.textContent = `${modeLabel} · ${ownerName} · ${xrPlaneCount} ${unit}`;
+    worldStatusText.textContent = `XR 网格模式 · ${ownerName} · ${xrPlaneCount} 个网格块`;
   } else if (worldType === WORLD_TYPE_USD) {
     worldStatusText.textContent = currentRoomInfo.worldAssetHash
       ? `USD 预留模式 · 资产 ${currentRoomInfo.worldAssetHash.slice(0, 8)}`
@@ -2345,7 +2341,6 @@ const bridge = new BridgeClient({
   },
   onRoomWorldUpdated(ev) {
     currentRoomInfo.worldType = ev.worldType;
-    currentRoomInfo.xrMode = ev.xrMode;
     currentRoomInfo.worldOwnerPlayerId = ev.worldOwnerPlayerId;
     currentRoomInfo.worldOwnerName = ev.worldOwnerName;
     currentRoomInfo.worldAssetHash = ev.worldAssetHash;
@@ -2377,7 +2372,7 @@ const bridge = new BridgeClient({
     } else if (wt === WORLD_TYPE_XR) {
       const ownerMsg = ev.worldOwnerPlayerId
         ? `${ev.worldOwnerName || `玩家 #${ev.worldOwnerPlayerId}`} 正在接管扫描上传`
-        : "接管者已释放，保留当前 XR 平面快照";
+        : "接管者已释放，保留当前 XR 网格快照";
       appendSystemMessage(`房间已切换为 XR 扫描世界（${ownerMsg}）`);
     } else if (wt === WORLD_TYPE_USD) {
       appendSystemMessage("房间已切换为 USD（预留）模式");
@@ -2389,9 +2384,6 @@ const bridge = new BridgeClient({
   },
   onXRWorldSync(ev) {
     if (!worldSubscribed) return;
-    if (ev.xrMode) {
-      currentRoomInfo.xrMode = ev.xrMode;
-    }
     xrPlaneCount = world.applyXRWorldSync(ev);
     renderWorldHUD();
   },
