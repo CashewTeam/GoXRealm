@@ -293,3 +293,98 @@ func TestXRWorldTakeoverSyncSubscribeResetAndDisconnectPreserve(t *testing.T) {
 		t.Fatalf("expected default worldType and cleared xrPlanes, got wt=%v planes=%d", wt, len(planes))
 	}
 }
+
+func TestPlayerRoleUpdateAndAutoReleaseXRWorld(t *testing.T) {
+	const (
+		adminUUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		xrUUID    = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	)
+
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	cfg.AdminUUIDs = []string{adminUUID}
+	srv := NewServer(cfg)
+
+	adminSender := &mockSender{}
+	admin, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            adminUUID,
+		Name:            "HostAdmin",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, adminSender)
+	if err != nil {
+		t.Fatalf("register admin: %v", err)
+	}
+
+	xrSender := &mockSender{}
+	xr, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            xrUUID,
+		Name:            "GuestXR",
+		ClientType:      protocol.ClientTypeXR,
+	}, xrSender)
+	if err != nil {
+		t.Fatalf("register xr: %v", err)
+	}
+
+	// Non-admin cannot promote self.
+	clearTexts(xrSender)
+	nonAdminPromote, _ := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdate, 1, protocol.PlayerRoleUpdateRequest{
+		PlayerID: xr.ID,
+		IsAdmin:  true,
+	})
+	srv.HandleTextMessage(xr.ID, nonAdminPromote)
+	if decodeLastEnvelope(t, xrSender).Type != protocol.TypeError {
+		t.Fatalf("expected FORBIDDEN error for non-admin role update")
+	}
+
+	// Admin cannot demote self.
+	clearTexts(adminSender)
+	selfDemote, _ := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdate, 2, protocol.PlayerRoleUpdateRequest{
+		PlayerID: admin.ID,
+		UUID:     admin.UUID,
+		IsAdmin:  false,
+	})
+	srv.HandleTextMessage(admin.ID, selfDemote)
+	if decodeLastEnvelope(t, adminSender).Type != protocol.TypeError {
+		t.Fatalf("expected FORBIDDEN error for self demotion")
+	}
+
+	// Admin promotes GuestXR -> GuestXR takes over XR world.
+	clearTexts(xrSender)
+	grantRaw, _ := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdate, 3, protocol.PlayerRoleUpdateRequest{
+		PlayerID: xr.ID,
+		IsAdmin:  true,
+	})
+	srv.HandleTextMessage(admin.ID, grantRaw)
+	if !xr.IsAdmin() {
+		t.Fatalf("expected GuestXR to become admin")
+	}
+	env := decodeLastEnvelope(t, xrSender)
+	if env.Type != protocol.TypePlayerRoleUpdated {
+		t.Fatalf("expected player_role_updated, got %s", env.Type)
+	}
+
+	takeoverRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 4, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+	})
+	srv.HandleTextMessage(xr.ID, takeoverRaw)
+	if srv.rooms[0].WorldOwnerID() != xr.ID {
+		t.Fatalf("expected GuestXR to own XR world, got %d", srv.rooms[0].WorldOwnerID())
+	}
+
+	// Revoke GuestXR admin -> automatically releases XR takeover while keeping WorldTypeXR.
+	clearTexts(adminSender)
+	revokeRaw, _ := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdate, 5, protocol.PlayerRoleUpdateRequest{
+		PlayerID: xr.ID,
+		IsAdmin:  false,
+	})
+	srv.HandleTextMessage(admin.ID, revokeRaw)
+	if xr.IsAdmin() {
+		t.Fatalf("expected GuestXR admin revoked")
+	}
+	if srv.rooms[0].WorldOwnerID() != 0 || srv.rooms[0].WorldType() != protocol.WorldTypeXR {
+		t.Fatalf("expected XR takeover auto-released with XR world preserved, got owner=%d wt=%v",
+			srv.rooms[0].WorldOwnerID(), srv.rooms[0].WorldType())
+	}
+}

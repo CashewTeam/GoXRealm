@@ -444,6 +444,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/rooms/layout", b.handleRoomLayoutUpdate)
 	mux.HandleFunc("POST /bridge/rooms/world", b.handleRoomWorldUpdate)
 	mux.HandleFunc("POST /bridge/world/subscribe", b.handleWorldSubscribe)
+	mux.HandleFunc("POST /bridge/players/role", b.handlePlayerRoleUpdate)
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
@@ -1987,6 +1988,19 @@ func (b *localBridge) handleWorldSubscribe(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := b.client.SetWorldSubscribed(req.Subscribed); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handlePlayerRoleUpdate(w http.ResponseWriter, r *http.Request) {
+	var req protocol.PlayerRoleUpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.client.UpdatePlayerRole(req.PlayerID, req.UUID, req.IsAdmin); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

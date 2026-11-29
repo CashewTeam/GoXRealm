@@ -833,6 +833,35 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			}
 		}
 
+	case protocol.TypePlayerRoleUpdate:
+		if !player.IsAdmin() {
+			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected player_role_update from non-admin player %d (%s)", player.ID, player.Name))
+			s.sendError(player, "FORBIDDEN", "仅管理员可修改成员管理员权限")
+			return
+		}
+		var req protocol.PlayerRoleUpdateRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_ROLE", "invalid player_role_update payload")
+			return
+		}
+		targetUUID := protocol.NormalizeUUID(req.UUID)
+		if targetUUID == "" && req.PlayerID != 0 {
+			s.mu.RLock()
+			if targetPlayer, exists := s.players[req.PlayerID]; exists {
+				targetUUID = targetPlayer.UUID
+			}
+			s.mu.RUnlock()
+		}
+		if targetUUID == "" {
+			s.sendError(player, "PLAYER_NOT_FOUND", "target player uuid not found")
+			return
+		}
+		if targetUUID == player.UUID && !req.IsAdmin {
+			s.sendError(player, "FORBIDDEN", "不能取消自己的管理员权限")
+			return
+		}
+		s.SetAdmin(targetUUID, req.IsAdmin)
+
 	default:
 		s.events.Publish(LevelWarn, "signal", fmt.Sprintf("unknown message type %q from player %d", env.Type, player.ID))
 	}

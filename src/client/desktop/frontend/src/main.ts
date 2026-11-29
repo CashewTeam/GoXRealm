@@ -178,6 +178,8 @@ const btnWorldUsd = document.getElementById("btn-world-usd") as HTMLButtonElemen
 const worldStatusText = document.getElementById("world-status-text")!;
 const chkWorldSubscribe = document.getElementById("chk-world-subscribe") as HTMLInputElement;
 const chkXrLabels = document.getElementById("chk-xr-labels") as HTMLInputElement;
+const membersPanelCount = document.getElementById("members-panel-count")!;
+const membersHudList = document.getElementById("members-hud-list")!;
 
 const roomCreateModal = document.getElementById("room-create-modal")!;
 const roomCreateForm = document.getElementById("room-create-form") as HTMLFormElement;
@@ -1576,8 +1578,71 @@ function renderSeatingHUD(): void {
   }
 
   world.setRoomSeatingGuides(layout, totalShown, mySeatIndex, occupiedByOthers);
+  renderMembersHUD();
   if (tabListOpen) {
     renderPlayerListOverlay();
+  }
+}
+
+function renderMembersHUD(): void {
+  const list: Array<RoomPlayerEntry & { isSelf: boolean }> =
+    myPlayerId > 0
+      ? [
+          {
+            playerId: myPlayerId,
+            uuid: myFullUuid,
+            name: myDisplayName || "Me",
+            clientType: botStatus?.active ? 0 : 2,
+            seatIndex: mySeatIndex,
+            isAdmin: myIsAdmin,
+            isSelf: true,
+          },
+          ...Array.from(playerSeatMap.values()).map((p) => ({ ...p, isSelf: false })),
+        ]
+      : [];
+  list.sort((a, b) => (a.seatIndex - b.seatIndex) || (a.playerId - b.playerId));
+
+  membersPanelCount.textContent = `${list.length} 人`;
+  membersHudList.innerHTML = "";
+
+  for (const p of list) {
+    const row = document.createElement("div");
+    row.className = "members-hud-row";
+
+    const meta = document.createElement("div");
+    meta.className = "members-hud-meta";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "members-hud-name";
+    nameEl.textContent = p.isSelf ? `${p.name} (我)` : p.name;
+    meta.appendChild(nameEl);
+
+    const kindEl = document.createElement("span");
+    kindEl.className = "members-hud-kind";
+    kindEl.textContent = `${p.seatIndex > 0 ? `#${p.seatIndex} ` : ""}${clientTypeLabel(p.clientType)}`;
+    meta.appendChild(kindEl);
+
+    if (p.isAdmin) {
+      const admChip = document.createElement("span");
+      admChip.className = "player-admin-chip";
+      admChip.textContent = "管理";
+      meta.appendChild(admChip);
+    }
+    row.appendChild(meta);
+
+    if (myIsAdmin && !p.isSelf) {
+      const actionBtn = document.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className = "btn-mini";
+      actionBtn.textContent = p.isAdmin ? "取消管理" : "设为管理员";
+      actionBtn.title = p.isAdmin ? `取消「${p.name}」的管理员权限` : `授予「${p.name}」管理员权限`;
+      actionBtn.addEventListener("click", () => {
+        void bridge.updatePlayerRole(p.playerId, p.uuid, !p.isAdmin);
+      });
+      row.appendChild(actionBtn);
+    }
+
+    membersHudList.appendChild(row);
   }
 }
 
@@ -2133,6 +2198,7 @@ function showHome(errText?: string): void {
   myPlayerId = 0;
   myIsAdmin = false;
   xrPlaneCount = 0;
+  playerSeatMap.clear();
   currentRoomInfo = { roomId: 0, name: "Public Lobby", layoutType: 0, worldType: 0, maxPlayers: 7 };
   document.body.classList.remove("operation-mode");
   setHudMenuOpen(false);
@@ -2143,6 +2209,7 @@ function showHome(errText?: string): void {
   resetVoiceHud();
   world.setSessionActive(false);
   renderWorldHUD();
+  renderMembersHUD();
   resetAvatarHud();
   hideAllModals();
   hud.classList.add("hidden");
@@ -2334,6 +2401,7 @@ const bridge = new BridgeClient({
     if (info) {
       info.isAdmin = ev.isAdmin;
       playerSeatMap.set(ev.playerId, info);
+      renderMembersHUD();
       if (tabListOpen) renderPlayerListOverlay();
     }
     const label = info?.name || `玩家 #${ev.playerId}`;

@@ -1262,7 +1262,8 @@ body {
 }
 
 .seating-panel,
-.world-panel {
+.world-panel,
+.members-panel {
   width: 280px;
   padding: 10px 12px;
   border-radius: 10px;
@@ -1273,6 +1274,47 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.members-hud-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 130px;
+  overflow-y: auto;
+}
+
+.members-hud-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 11px;
+}
+
+.members-hud-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.members-hud-name {
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.members-hud-kind {
+  color: var(--muted);
+  font-size: 10px;
+  flex-shrink: 0;
 }
 
 .world-status {

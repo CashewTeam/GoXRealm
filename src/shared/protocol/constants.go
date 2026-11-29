@@ -66,6 +66,7 @@ const (
 	TypeSeatUpdated       = "seat_updated"
 	TypeRoomLayoutUpdate  = "room_layout_update"
 	TypeRoomLayoutUpdated = "room_layout_updated"
+	TypePlayerRoleUpdate  = "player_role_update"
 	TypePlayerRoleUpdated = "player_role_updated"
 	TypeRoomWorldUpdate   = "room_world_update"
 	TypeRoomWorldUpdated  = "room_world_updated"

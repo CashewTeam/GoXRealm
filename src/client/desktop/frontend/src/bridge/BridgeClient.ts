@@ -691,6 +691,16 @@ export class BridgeClient {
     }
   }
 
+  public async updatePlayerRole(playerId: number, uuid: string, isAdmin: boolean): Promise<void> {
+    if (this.bridgeAddr) {
+      await fetch(`http://${this.bridgeAddr}/bridge/players/role`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playerId, uuid, isAdmin }),
+      });
+    }
+  }
+
   public getLocalPlainAvatarUrl(plainHash: string): string {
     return `http://${this.bridgeAddr}/bridge/avatar/local/${encodeURIComponent(plainHash)}`;
   }

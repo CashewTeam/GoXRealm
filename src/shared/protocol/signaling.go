@@ -184,6 +184,12 @@ type RoomLayoutUpdatedData struct {
 	Seats      []PlayerSeatAssignment `json:"seats"`
 }
 
+type PlayerRoleUpdateRequest struct {
+	PlayerID uint32 `json:"playerId,omitempty"`
+	UUID     string `json:"uuid,omitempty"`
+	IsAdmin  bool   `json:"isAdmin"`
+}
+
 type PlayerRoleUpdatedData struct {
 	PlayerID uint32 `json:"playerId"`
 	UUID     string `json:"uuid,omitempty"`

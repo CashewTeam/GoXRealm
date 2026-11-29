@@ -738,6 +738,19 @@ func (c *Client) SetWorldSubscribed(subscribed bool) error {
 	return c.sendText(raw)
 }
 
+// UpdatePlayerRole grants or revokes administrator permissions for a room member (requires admin).
+func (c *Client) UpdatePlayerRole(playerID uint32, uuid string, isAdmin bool) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdate, c.seqText.Add(1), protocol.PlayerRoleUpdateRequest{
+		PlayerID: playerID,
+		UUID:     protocol.NormalizeUUID(uuid),
+		IsAdmin:  isAdmin,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
 // UploadAndAnnounceAvatar encrypts the VRM using deterministic convergent encryption (when room
 // encryption is active), uploads the opaque ciphertext to the server cache (HEAD->PUT) without
 // storing redundant ciphertext on the client, and broadcasts avatar_update.
