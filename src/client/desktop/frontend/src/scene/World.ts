@@ -22,6 +22,7 @@ import {
   ROUND_BASE_RADIUS,
 } from "./seating";
 import { XRWorldRenderer } from "./XRWorldRenderer";
+import { JUMP_VELOCITY, XRWorldPhysics } from "./XRWorldPhysics";
 import {
   ExpressionListInfo,
   LipSyncDebugState,
@@ -170,6 +171,7 @@ export class World {
   private defaultWorldGroup = new THREE.Group();
   private xrFallbackGrid: THREE.GridHelper | null = null;
   private xrWorldRenderer = new XRWorldRenderer();
+  private xrPhysics = new XRWorldPhysics();
   private remotes = new Map<number, RemoteAvatar>();
 
   // Camera & game-style Pointer Lock look state
@@ -332,10 +334,12 @@ export class World {
     this.xrWorldRenderer.root.visible = isXR;
     if (!isXR) {
       this.xrWorldRenderer.clear();
+      this.xrPhysics.clear();
     }
   }
 
   public applyXRWorldSync(sync: XRWorldSyncData): number {
+    this.xrPhysics.applySync(sync);
     return this.xrWorldRenderer.applySync(sync);
   }
 
@@ -1603,6 +1607,8 @@ export class World {
   private updateLocalPlayer(dt: number): LocomotionInput {
     let isSprinting = false;
     let activeSpeed = 0;
+    let desiredDx = 0;
+    let desiredDz = 0;
 
     if (this.botControlActive) {
       const localYaw = extractYawFromQuat([
@@ -1612,8 +1618,8 @@ export class World {
         this.localQuat.w,
       ]);
       const eyeHeight =
-      (this.activeLocalAvatar ? this.activeLocalAvatar.restEyeHeight : 1.52) *
-      this.currentCameraHeightFactor;
+        (this.activeLocalAvatar ? this.activeLocalAvatar.restEyeHeight : 1.52) *
+        this.currentCameraHeightFactor;
       const botOut = this.botController.step(dt, {
         localPos: this.localPos,
         localYaw,
@@ -1638,8 +1644,8 @@ export class World {
         const speed = baseSpeed * botOut.speedMultiplier;
         activeSpeed = speed;
         isSprinting = this.posture === "stand" && botOut.sprint;
-        this.localPos.x += botOut.worldMoveX * inv * speed * dt;
-        this.localPos.z += botOut.worldMoveZ * inv * speed * dt;
+        desiredDx = botOut.worldMoveX * inv * speed * dt;
+        desiredDz = botOut.worldMoveZ * inv * speed * dt;
       }
 
       if (botOut.targetBodyYaw !== null) {
@@ -1688,7 +1694,8 @@ export class World {
           .addScaledVector(right, moveX)
           .normalize();
 
-        this.localPos.addScaledVector(dir, speed * dt);
+        desiredDx = dir.x * speed * dt;
+        desiredDz = dir.z * speed * dt;
 
         if (this.cameraMode === "third") {
           const targetYaw = Math.atan2(dir.x, dir.z);
@@ -1710,7 +1717,7 @@ export class World {
     if (this.pendingBotJump) {
       this.pendingBotJump = false;
     }
-    if (wantsJump && this.localPos.y <= 0.001) {
+    if (wantsJump && this.wasGrounded) {
       if (this.posture === "prone") {
         // Space stands up smoothly from prone before jumping
         this.posture = "stand";
@@ -1721,18 +1728,25 @@ export class World {
           this.posture = "stand";
           this.applyCameraLayers();
         }
-        this.localVelY = 6.2;
+        this.localVelY = JUMP_VELOCITY;
         justJumped = true;
       }
     }
-    this.localVelY -= 18.0 * dt;
-    this.localPos.y += this.localVelY * dt;
-    if (this.localPos.y < 0) {
-      this.localPos.y = 0;
-      this.localVelY = 0;
-    }
 
-    const isGrounded = this.localPos.y <= 0.001;
+    const stepResult = this.xrPhysics.stepPlayer({
+      pos: this.localPos,
+      deltaX: desiredDx,
+      deltaZ: desiredDz,
+      velY: this.localVelY,
+      dt,
+      posture: this.posture,
+      wasGrounded: this.wasGrounded,
+      justJumped,
+    });
+    this.localPos.copy(stepResult.pos);
+    this.localVelY = stepResult.velY;
+
+    const isGrounded = stepResult.isGrounded;
     const justLanded = !this.wasGrounded && isGrounded;
     this.wasGrounded = isGrounded;
 
