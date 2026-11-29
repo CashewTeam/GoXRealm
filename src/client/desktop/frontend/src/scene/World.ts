@@ -21,6 +21,7 @@ import {
   loadVrmFromUrl,
   VrmAvatarController,
 } from "../vrm/VrmAvatar";
+import { createStickmanVrm } from "../vrm/StickmanAvatar";
 import { CharacterPosture, LocomotionInput } from "../vrm/animations/types";
 import {
   BotController,
@@ -55,7 +56,7 @@ interface RemoteAvatar {
   playerId: number;
   name: string;
   root: THREE.Group;
-  placeholder: THREE.Group;
+  stickmanCtrl: VrmAvatarController;
   nameTag: NameTagHandle;
   chatBubble: ChatBubbleHandle | null;
   audioNode: THREE.PositionalAudio | null;
@@ -66,8 +67,6 @@ interface RemoteAvatar {
   targetPos: THREE.Vector3;
   targetQuat: THREE.Quaternion;
 }
-
-const ACCENT_PALETTE = [0x4f8cff, 0xff6b81, 0x2ed573, 0xffa502, 0xa55eea, 0x1e90ff, 0x00d2d3];
 
 function drawNameTagCanvas(canvas: HTMLCanvasElement, text: string, speaking: boolean): void {
   const ctx = canvas.getContext("2d")!;
@@ -125,41 +124,6 @@ function disposeSprite(sprite: THREE.Sprite): void {
   mat.dispose();
 }
 
-function createPlaceholderBody(colorHex: number): THREE.Group {
-  const bodyGroup = new THREE.Group();
-
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: colorHex,
-    roughness: 0.45,
-    metalness: 0.1,
-  });
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.72, 8, 16), bodyMat);
-  body.position.y = 0.72;
-  body.castShadow = true;
-  bodyGroup.add(body);
-
-  const headMat = new THREE.MeshStandardMaterial({
-    color: 0xf0f4f8,
-    roughness: 0.35,
-  });
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 18, 18), headMat);
-  head.position.y = 1.48;
-  head.castShadow = true;
-  bodyGroup.add(head);
-
-  const visorMat = new THREE.MeshStandardMaterial({
-    color: 0x162033,
-    emissive: colorHex,
-    emissiveIntensity: 0.35,
-    roughness: 0.2,
-  });
-  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.09, 0.08), visorMat);
-  visor.position.set(0, 1.5, 0.19);
-  bodyGroup.add(visor);
-
-  return bodyGroup;
-}
-
 export type CameraMode = "third" | "first";
 
 export class World {
@@ -171,11 +135,15 @@ export class World {
   private voiceManager: VoiceManager | null = null;
 
   private localRoot: THREE.Group | null = null;
-  private localPlaceholder: THREE.Group | null = null;
+  private localStickman: VrmAvatarController | null = null;
   private localNameTag: NameTagHandle | null = null;
   private localChatBubble: ChatBubbleHandle | null = null;
   private localVrm: VrmAvatarController | null = null;
   private pendingVrma: { anim: VRMAnimation; name: string; loop: boolean } | null = null;
+
+  private get activeLocalAvatar(): VrmAvatarController | null {
+    return this.localVrm ?? this.localStickman;
+  }
 
   private localPos = new THREE.Vector3(0, 0, 0);
   private localVelY = 0;
@@ -333,7 +301,7 @@ export class World {
     }
   }
 
-  public setSessionActive(active: boolean, localName?: string, localPlayerId?: number): void {
+  public setSessionActive(active: boolean, localName?: string, _localPlayerId?: number): void {
     this.inputEnabled = active;
     if (!active) {
       this.posture = "stand";
@@ -352,11 +320,14 @@ export class World {
     this.clearRemotePlayers();
 
     if (active && localName) {
-      const color = ACCENT_PALETTE[(localPlayerId ?? 0) % ACCENT_PALETTE.length];
       this.localRoot = new THREE.Group();
-      this.localPlaceholder = createPlaceholderBody(color);
+      const stickmanCtrl = new VrmAvatarController(createStickmanVrm());
+      stickmanCtrl.setupLocalFirstPerson();
+      stickmanCtrl.setExternalVmcBlendMode(this.vmcBlendMode);
+      this.localStickman = stickmanCtrl;
       this.localNameTag = createNameTag(localName);
-      this.localRoot.add(this.localPlaceholder);
+      this.localNameTag.sprite.position.y = stickmanCtrl.headHeight;
+      this.localRoot.add(stickmanCtrl.vrm.scene);
       this.localRoot.add(this.localNameTag.sprite);
 
       const initialTf = computeSeatTransform(ROOM_LAYOUT_ROUND, 1);
@@ -391,7 +362,7 @@ export class World {
       this.localRoot.position.copy(this.localPos);
       this.localRoot.quaternion.copy(this.localQuat);
     }
-    this.localVrm?.resetSpringBones();
+    this.activeLocalAvatar?.resetSpringBones();
     this.updateCamera();
     this.onCoordsUpdate?.(this.localPos);
 
@@ -701,7 +672,7 @@ export class World {
     return {
       posture: this.posture,
       jumped,
-      animState: this.localVrm?.activeAnimState ?? this.posture,
+      animState: this.activeLocalAvatar?.activeAnimState ?? this.posture,
     };
   }
 
@@ -747,11 +718,11 @@ export class World {
       yaw,
       pitch: this.botControlActive ? this.botLookPitch : this.cameraMode === "first" ? this.camPitch : 0,
       posture: this.posture,
-      animState: this.localVrm?.activeAnimState ?? (this.posture === "stand" ? "idle" : this.posture),
+      animState: this.activeLocalAvatar?.activeAnimState ?? (this.posture === "stand" ? "idle" : this.posture),
       motion: this.botController.getState(),
       hasLocalVrm: this.localVrm !== null,
-      vrmaPlaying: this.localVrm?.hasVrma ?? false,
-      vrmaName: this.localVrm?.activeVrmaName ?? "",
+      vrmaPlaying: this.activeLocalAvatar?.hasVrma ?? false,
+      vrmaName: this.activeLocalAvatar?.activeVrmaName ?? "",
       activeExpressions: this.localVrm ? this.localVrm.getBotExpressions() : {},
       availableExpressions: [...exprs.presets, ...exprs.custom],
       remotePlayers,
@@ -771,7 +742,8 @@ export class World {
       this.localQuat.w,
     ]);
     const eyeHeight =
-      (this.localVrm ? this.localVrm.restEyeHeight : 1.52) * this.currentCameraHeightFactor;
+      (this.activeLocalAvatar ? this.activeLocalAvatar.restEyeHeight : 1.52) *
+      this.currentCameraHeightFactor;
     const lookPitch = this.botControlActive
       ? this.botLookPitch
       : this.cameraMode === "first"
@@ -779,29 +751,32 @@ export class World {
         : 0;
 
     const now = performance.now();
-    const candidates: VisionPlayerCandidate[] = Array.from(this.remotes.values()).map((r) => ({
-      playerId: r.playerId,
-      name: r.name,
-      pos: [r.root.position.x, r.root.position.y, r.root.position.z],
-      rot: [r.root.quaternion.x, r.root.quaternion.y, r.root.quaternion.z, r.root.quaternion.w],
-      headHeight: r.vrmCtrl ? r.vrmCtrl.headHeight - 0.15 : 1.85,
-      speaking: r.speakingUntil > now,
-      hasVrm: r.vrmCtrl !== null,
-    }));
+    const candidates: VisionPlayerCandidate[] = Array.from(this.remotes.values()).map((r) => {
+      const avatar = r.vrmCtrl ?? r.stickmanCtrl;
+      return {
+        playerId: r.playerId,
+        name: r.name,
+        pos: [r.root.position.x, r.root.position.y, r.root.position.z],
+        rot: [r.root.quaternion.x, r.root.quaternion.y, r.root.quaternion.z, r.root.quaternion.w],
+        headHeight: avatar.headHeight - 0.15,
+        speaking: r.speakingUntil > now,
+        hasVrm: r.vrmCtrl !== null,
+      };
+    });
 
     // Ensure first_person capture matches first-person body hiding without mutating normal HUD view state.
     const prevNameVisible = this.localNameTag?.sprite.visible ?? true;
     const prevChatVisible = this.localChatBubble?.sprite.visible ?? true;
     const prevVrmVisible = this.localVrm?.vrm.scene.visible ?? true;
-    const prevPlaceholderVisible = this.localPlaceholder?.visible ?? true;
+    const prevStickmanVisible = this.localStickman?.vrm.scene.visible ?? true;
 
     if (mode === "first_person") {
       if (this.localNameTag) this.localNameTag.sprite.visible = false;
       if (this.localChatBubble) this.localChatBubble.sprite.visible = false;
       if (this.localVrm && !this.localVrm.supportsFirstPersonLayers) {
         this.localVrm.vrm.scene.visible = false;
-      } else if (this.localPlaceholder && !this.localVrm) {
-        this.localPlaceholder.visible = false;
+      } else if (this.localStickman && !this.localVrm && !this.localStickman.supportsFirstPersonLayers) {
+        this.localStickman.vrm.scene.visible = false;
       }
     }
 
@@ -819,7 +794,7 @@ export class World {
         if (this.localNameTag) this.localNameTag.sprite.visible = prevNameVisible;
         if (this.localChatBubble) this.localChatBubble.sprite.visible = prevChatVisible;
         if (this.localVrm) this.localVrm.vrm.scene.visible = prevVrmVisible;
-        if (this.localPlaceholder) this.localPlaceholder.visible = prevPlaceholderVisible;
+        if (this.localStickman) this.localStickman.vrm.scene.visible = prevStickmanVisible;
       }
     }
   }
@@ -1002,21 +977,18 @@ export class World {
       this.camera.layers.enable(VRMFirstPerson.DEFAULT_THIRDPERSON_ONLY_LAYER);
     }
 
-    // Hide local name tag / chat bubble / placeholder head (and full body when crouching/prone) in first-person.
+    // Hide local name tag / chat bubble / head (and full body when crouching/prone) in first-person.
     if (this.localNameTag) {
       this.localNameTag.sprite.visible = !isFirst;
     }
     if (this.localChatBubble) {
       this.localChatBubble.sprite.visible = !isFirst;
     }
-    if (this.localPlaceholder) {
+    if (this.localStickman) {
       if (this.localVrm) {
-        this.localPlaceholder.visible = false;
+        this.localStickman.vrm.scene.visible = false;
       } else {
-        this.localPlaceholder.visible = !hideLocalBody;
-        // Hide placeholder head (child 1) & visor (child 2) in first-person; keep torso visible when standing.
-        if (this.localPlaceholder.children[1]) this.localPlaceholder.children[1].visible = !isFirst;
-        if (this.localPlaceholder.children[2]) this.localPlaceholder.children[2].visible = !isFirst;
+        this.localStickman.vrm.scene.visible = !hideLocalBody;
       }
     }
     if (this.localVrm) {
@@ -1039,6 +1011,11 @@ export class World {
       this.localVrm.dispose();
       this.localVrm = null;
     }
+    if (this.localStickman) {
+      this.localRoot?.remove(this.localStickman.vrm.scene);
+      this.localStickman.dispose();
+      this.localStickman = null;
+    }
     if (this.localNameTag) {
       disposeSprite(this.localNameTag.sprite);
       this.localNameTag = null;
@@ -1046,7 +1023,6 @@ export class World {
     if (this.localRoot) {
       this.scene.remove(this.localRoot);
       this.localRoot = null;
-      this.localPlaceholder = null;
     }
     this.pendingVrma = null;
   }
@@ -1062,8 +1038,9 @@ export class World {
       this.localVrm.dispose();
       this.localVrm = null;
     }
-    if (this.localPlaceholder) {
-      this.localPlaceholder.visible = false;
+    if (this.localStickman) {
+      this.localStickman.stopVrma();
+      this.localStickman.vrm.scene.visible = false;
     }
 
     const ctrl = new VrmAvatarController(vrm);
@@ -1085,18 +1062,17 @@ export class World {
   public async loadLocalVrma(buffer: ArrayBuffer, name: string, loop = true): Promise<void> {
     const anim = await loadVrmaFromBuffer(buffer);
     this.pendingVrma = { anim, name, loop };
-    if (this.localVrm) {
-      this.localVrm.playVrma(anim, name, loop);
-    }
+    this.activeLocalAvatar?.playVrma(anim, name, loop);
   }
 
   public toggleLocalVrmaPause(): boolean {
-    return this.localVrm ? this.localVrm.toggleVrmaPause() : false;
+    return this.activeLocalAvatar ? this.activeLocalAvatar.toggleVrmaPause() : false;
   }
 
   public stopLocalVrma(): void {
     this.pendingVrma = null;
     this.localVrm?.stopVrma();
+    this.localStickman?.stopVrma();
   }
 
   public get hasLocalVrm(): boolean {
@@ -1197,11 +1173,11 @@ export class World {
   public upsertRemotePlayer(p: PlayerState, avatarUrl?: string): void {
     let remote = this.remotes.get(p.playerId);
     if (!remote) {
-      const color = ACCENT_PALETTE[p.playerId % ACCENT_PALETTE.length];
       const root = new THREE.Group();
-      const placeholder = createPlaceholderBody(color);
+      const stickmanCtrl = new VrmAvatarController(createStickmanVrm());
       const nameTag = createNameTag(p.name);
-      root.add(placeholder);
+      nameTag.sprite.position.y = stickmanCtrl.headHeight;
+      root.add(stickmanCtrl.vrm.scene);
       root.add(nameTag.sprite);
 
       let audioNode: THREE.PositionalAudio | null = null;
@@ -1219,7 +1195,7 @@ export class World {
         playerId: p.playerId,
         name: p.name,
         root,
-        placeholder,
+        stickmanCtrl,
         nameTag,
         chatBubble: null,
         audioNode,
@@ -1259,7 +1235,7 @@ export class World {
         current.vrmCtrl.dispose();
         current.vrmCtrl = null;
       }
-      current.placeholder.visible = false;
+      current.stickmanCtrl.vrm.scene.visible = false;
       const ctrl = new VrmAvatarController(vrm);
       current.root.add(vrm.scene);
       ctrl.resetSpringBones();
@@ -1284,6 +1260,8 @@ export class World {
         remote.root.remove(remote.vrmCtrl.vrm.scene);
         remote.vrmCtrl.dispose();
       }
+      remote.root.remove(remote.stickmanCtrl.vrm.scene);
+      remote.stickmanCtrl.dispose();
       disposeSprite(remote.nameTag.sprite);
       this.voiceManager?.removeRemoteChannel(playerId);
       this.scene.remove(remote.root);
@@ -1301,19 +1279,22 @@ export class World {
   public setBotVmcBlendMode(mode: VmcBlendMode): void {
     this.vmcBlendMode = mode === "full" ? "full" : "upper_body";
     this.localVrm?.setExternalVmcBlendMode(this.vmcBlendMode);
+    this.localStickman?.setExternalVmcBlendMode(this.vmcBlendMode);
   }
 
   public applyLocalExternalVmc(oscBytes: Uint8Array): void {
-    if (!this.localVrm) return;
+    const avatar = this.activeLocalAvatar;
+    if (!avatar) return;
     const frame = decodeVmcPacket(oscBytes);
-    this.localVrm.applyLocalExternalVmcFrame(frame);
+    avatar.applyLocalExternalVmcFrame(frame);
   }
 
   public applyRemoteVmc(playerId: number, oscBytes: Uint8Array): void {
     const remote = this.remotes.get(playerId);
-    if (!remote || !remote.vrmCtrl) return;
+    if (!remote) return;
+    const avatar = remote.vrmCtrl ?? remote.stickmanCtrl;
     const frame = decodeVmcPacket(oscBytes);
-    remote.vrmCtrl.applyVmcFrame(frame);
+    avatar.applyVmcFrame(frame);
   }
 
   public clearRemotePlayers(): void {
@@ -1517,8 +1498,9 @@ export class World {
   private stepFrame(dt: number, now: number, renderScene: boolean): void {
     if (this.inputEnabled && this.localRoot) {
       const locomotion = this.updateLocalPlayer(dt);
-      this.localVrm?.setLookPitch(locomotion.lookPitch ?? 0);
-      this.localVrm?.updateLocal(dt, locomotion);
+      const localAvatar = this.activeLocalAvatar;
+      localAvatar?.setLookPitch(locomotion.lookPitch ?? 0);
+      localAvatar?.updateLocal(dt, locomotion);
       this.updateCamera(dt);
 
       if (this.localChatBubble && now > this.localChatBubble.expiresAt) {
@@ -1535,8 +1517,8 @@ export class World {
           pos: [this.localPos.x, this.localPos.y, this.localPos.z],
           rot: [this.localQuat.x, this.localQuat.y, this.localQuat.z, this.localQuat.w],
         });
-        if (this.localVrm && this.onLocalVmc) {
-          const osc = this.localVrm.sampleVmcBundle();
+        if (localAvatar && this.onLocalVmc) {
+          const osc = localAvatar.sampleVmcBundle();
           if (osc.byteLength > 0) {
             this.onLocalVmc(osc);
           }
@@ -1553,7 +1535,7 @@ export class World {
     for (const remote of this.remotes.values()) {
       remote.root.position.lerp(remote.targetPos, alpha);
       remote.root.quaternion.slerp(remote.targetQuat, alpha);
-      remote.vrmCtrl?.updateRemote(dt);
+      (remote.vrmCtrl ?? remote.stickmanCtrl).updateRemote(dt);
 
       if (remote.speakingUntil > 0 && now > remote.speakingUntil) {
         remote.speakingUntil = 0;
@@ -1582,7 +1564,9 @@ export class World {
         this.localQuat.z,
         this.localQuat.w,
       ]);
-      const eyeHeight = (this.localVrm ? this.localVrm.restEyeHeight : 1.52) * this.currentCameraHeightFactor;
+      const eyeHeight =
+      (this.activeLocalAvatar ? this.activeLocalAvatar.restEyeHeight : 1.52) *
+      this.currentCameraHeightFactor;
       const botOut = this.botController.step(dt, {
         localPos: this.localPos,
         localYaw,
@@ -1705,11 +1689,6 @@ export class World {
     const justLanded = !this.wasGrounded && isGrounded;
     this.wasGrounded = isGrounded;
 
-    if (this.localPlaceholder && !this.localVrm) {
-      const targetScaleY = this.posture === "prone" ? 0.35 : this.posture === "crouch" ? 0.65 : 1.0;
-      this.localPlaceholder.scale.y += (targetScaleY - this.localPlaceholder.scale.y) * (1 - Math.exp(-12 * dt));
-    }
-
     this.localRoot!.position.copy(this.localPos);
     this.localRoot!.quaternion.copy(this.localQuat);
     this.onCoordsUpdate?.(this.localPos);
@@ -1742,7 +1721,9 @@ export class World {
     }
 
     if (this.cameraMode === "first") {
-      const eyeHeight = (this.localVrm ? this.localVrm.restEyeHeight : 1.52) * this.currentCameraHeightFactor;
+      const eyeHeight =
+      (this.activeLocalAvatar ? this.activeLocalAvatar.restEyeHeight : 1.52) *
+      this.currentCameraHeightFactor;
       this.tempEyePos.set(this.localPos.x, this.localPos.y + eyeHeight, this.localPos.z);
 
       const cosPitch = Math.cos(this.camPitch);

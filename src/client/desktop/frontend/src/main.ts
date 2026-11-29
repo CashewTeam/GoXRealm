@@ -3048,7 +3048,7 @@ fileVrma.addEventListener("change", async () => {
     appendSystemMessage(
       world.hasLocalVrm
         ? `正在播放动画：${file.name}（实时 VMC 同步中）`
-        : `已预加载动画：${file.name}（导入 VRM 后自动播放）`
+        : `正在火柴人上播放动画：${file.name}（实时 VMC 同步中）`
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
