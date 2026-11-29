@@ -388,3 +388,152 @@ func TestPlayerRoleUpdateAndAutoReleaseXRWorld(t *testing.T) {
 			srv.rooms[0].WorldOwnerID(), srv.rooms[0].WorldType())
 	}
 }
+
+func TestXRMeshModeSyncModeSwitchAndLateReplay(t *testing.T) {
+	const (
+		adminUUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		xrUUID    = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		lateUUID  = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	)
+
+	cfg := DefaultConfig()
+	cfg.ServerName = "XRMeshTest"
+	cfg.AvatarCacheDir = t.TempDir()
+	cfg.AdminUUIDs = []string{adminUUID}
+	srv := NewServer(cfg)
+	adminSender := &mockSender{}
+	xrSender := &mockSender{}
+	lateSender := &mockSender{}
+
+	admin, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            adminUUID,
+		Name:            "AdminPC",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, adminSender)
+	if err != nil {
+		t.Fatalf("register admin: %v", err)
+	}
+
+	xr, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            xrUUID,
+		Name:            "XRScanner",
+		ClientType:      protocol.ClientTypeXR,
+	}, xrSender)
+	if err != nil {
+		t.Fatalf("register xr: %v", err)
+	}
+
+	// Admin grants XR client admin so it can own XR world.
+	grantRaw, _ := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdate, 1, protocol.PlayerRoleUpdateRequest{
+		PlayerID: xr.ID,
+		IsAdmin:  true,
+	})
+	srv.HandleTextMessage(admin.ID, grantRaw)
+
+	// Admin subscribes desktop client to world updates.
+	subRaw, _ := protocol.MarshalEnvelope(protocol.TypeWorldSubscribe, 2, protocol.WorldSubscribeRequest{Subscribed: true})
+	srv.HandleTextMessage(admin.ID, subRaw)
+
+	// XR owner takes over directly in mesh mode.
+	clearTexts(adminSender)
+	takeoverRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 3, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+		XRMode: protocol.XRModeMesh,
+	})
+	srv.HandleTextMessage(xr.ID, takeoverRaw)
+
+	ev := decodeLastEnvelope(t, adminSender)
+	if ev.Type != protocol.TypeRoomWorldUpdated {
+		t.Fatalf("expected room_world_updated, got %s", ev.Type)
+	}
+	var updated protocol.RoomWorldUpdatedData
+	if err := json.Unmarshal(ev.Data, &updated); err != nil {
+		t.Fatalf("unmarshal updated: %v", err)
+	}
+	if updated.XRMode != protocol.XRModeMesh || updated.WorldOwnerPlayerID != xr.ID {
+		t.Fatalf("expected xrMode=mesh owned by xr, got %+v", updated)
+	}
+
+	// Non-owner admin cannot call set_xr_mode while XR owner holds takeover.
+	clearTexts(adminSender)
+	switchByOther, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 4, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionSetXRMode,
+		XRMode: protocol.XRModePlane,
+	})
+	srv.HandleTextMessage(admin.ID, switchByOther)
+	if decodeLastEnvelope(t, adminSender).Type != protocol.TypeError {
+		t.Fatalf("expected FORBIDDEN when non-owner switches xr_mode during active takeover")
+	}
+
+	// XR owner uploads binary mesh chunk + delta removal.
+	payload, err := protocol.EncodeXRMeshPayload(
+		[]int16{0, 0, 0, 500, 0, 0, 0, 1000, 0},
+		[]uint16{0, 1, 2},
+		[]uint8{protocol.XRSemanticID("WALL"), protocol.XRSemanticID("WALL"), protocol.XRSemanticID("WINDOW")},
+	)
+	if err != nil {
+		t.Fatalf("encode mesh: %v", err)
+	}
+
+	clearTexts(adminSender)
+	meshSyncRaw, _ := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 5, protocol.XRWorldSyncData{
+		RoomID:   1,
+		Revision: 10,
+		XRMode:   protocol.XRModeMesh,
+		Reset:    true,
+		MeshUpserts: []protocol.XRMeshChunkData{
+			{ID: "chunk-a", Bounds: [3]float32{1, 1, 0.2}, PayloadB64: payload},
+			{ID: "chunk-bad", PayloadB64: "not-valid-base64"},
+		},
+	})
+	srv.HandleTextMessage(xr.ID, meshSyncRaw)
+
+	syncEnv := decodeLastEnvelope(t, adminSender)
+	if syncEnv.Type != protocol.TypeXRWorldSync {
+		t.Fatalf("expected xr_world_sync broadcast, got %s", syncEnv.Type)
+	}
+	var synced protocol.XRWorldSyncData
+	if err := json.Unmarshal(syncEnv.Data, &synced); err != nil {
+		t.Fatalf("unmarshal sync: %v", err)
+	}
+	if synced.XRMode != protocol.XRModeMesh || len(synced.MeshUpserts) != 1 || synced.MeshUpserts[0].ID != "chunk-a" {
+		t.Fatalf("expected sanitized single mesh chunk-a, got %+v", synced)
+	}
+
+	// Late subscriber receives full mesh replay on TypeWorldSubscribe.
+	late, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            lateUUID,
+		Name:            "LateViewer",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, lateSender)
+	if err != nil {
+		t.Fatalf("register late: %v", err)
+	}
+	clearTexts(lateSender)
+	srv.HandleTextMessage(late.ID, subRaw)
+	replayEnv := decodeLastEnvelope(t, lateSender)
+	if replayEnv.Type != protocol.TypeXRWorldSync {
+		t.Fatalf("expected mesh replay on subscribe, got %s", replayEnv.Type)
+	}
+	var replayed protocol.XRWorldSyncData
+	if err := json.Unmarshal(replayEnv.Data, &replayed); err != nil {
+		t.Fatalf("unmarshal replay: %v", err)
+	}
+	if !replayed.Reset || replayed.XRMode != protocol.XRModeMesh || len(replayed.MeshUpserts) != 1 || replayed.MeshUpserts[0].ID != "chunk-a" {
+		t.Fatalf("unexpected late mesh replay: %+v", replayed)
+	}
+
+	// Owner switches XR mode back to plane -> clears cached meshes cleanly.
+	switchBack, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 6, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionSetXRMode,
+		XRMode: protocol.XRModePlane,
+	})
+	srv.HandleTextMessage(xr.ID, switchBack)
+	_, xrMode, _, _, meshes := srv.rooms[0].SnapshotXRWorld()
+	if xrMode != protocol.XRModePlane || len(meshes) != 0 {
+		t.Fatalf("expected mode=plane and cleared meshes after mode switch, got mode=%s meshes=%d", xrMode, len(meshes))
+	}
+}

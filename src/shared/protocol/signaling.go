@@ -42,6 +42,7 @@ type RoomInfo struct {
 	Name               string         `json:"name"`
 	LayoutType         RoomLayoutType `json:"layoutType"`
 	WorldType          RoomWorldType  `json:"worldType"`
+	XRMode             XRWorldMode    `json:"xrMode,omitempty"`
 	WorldOwnerPlayerID uint32         `json:"worldOwnerPlayerId,omitempty"`
 	WorldOwnerName     string         `json:"worldOwnerName,omitempty"`
 	WorldAssetHash     string         `json:"worldAssetHash,omitempty"`
@@ -207,15 +208,24 @@ type XRPlaneData struct {
 	Indices     []uint32   `json:"indices,omitempty"`
 }
 
+type XRMeshChunkData struct {
+	ID         string     `json:"id"`
+	Transform  Transform  `json:"transform"`
+	Bounds     [3]float32 `json:"bounds,omitempty"`
+	PayloadB64 string     `json:"payloadB64"`
+}
+
 type RoomWorldUpdateRequest struct {
 	Action         string        `json:"action,omitempty"`
 	WorldType      RoomWorldType `json:"worldType"`
+	XRMode         XRWorldMode   `json:"xrMode,omitempty"`
 	WorldAssetHash string        `json:"worldAssetHash,omitempty"`
 }
 
 type RoomWorldUpdatedData struct {
 	RoomID             uint32                 `json:"roomId"`
 	WorldType          RoomWorldType          `json:"worldType"`
+	XRMode             XRWorldMode            `json:"xrMode,omitempty"`
 	WorldOwnerPlayerID uint32                 `json:"worldOwnerPlayerId,omitempty"`
 	WorldOwnerName     string                 `json:"worldOwnerName,omitempty"`
 	WorldAssetHash     string                 `json:"worldAssetHash,omitempty"`
@@ -223,11 +233,14 @@ type RoomWorldUpdatedData struct {
 }
 
 type XRWorldSyncData struct {
-	RoomID   uint32        `json:"roomId"`
-	Revision uint64        `json:"revision"`
-	Reset    bool          `json:"reset"`
-	Upserts  []XRPlaneData `json:"upserts,omitempty"`
-	Removed  []string      `json:"removed,omitempty"`
+	RoomID      uint32            `json:"roomId"`
+	Revision    uint64            `json:"revision"`
+	XRMode      XRWorldMode       `json:"xrMode,omitempty"`
+	Reset       bool              `json:"reset"`
+	Upserts     []XRPlaneData     `json:"upserts,omitempty"`
+	Removed     []string          `json:"removed,omitempty"`
+	MeshUpserts []XRMeshChunkData `json:"meshUpserts,omitempty"`
+	MeshRemoved []string          `json:"meshRemoved,omitempty"`
 }
 
 type WorldSubscribeRequest struct {

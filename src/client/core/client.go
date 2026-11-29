@@ -705,11 +705,16 @@ func (c *Client) UpdateRoomLayout(layoutType protocol.RoomLayoutType) error {
 	return c.sendText(raw)
 }
 
-// UpdateRoomWorld requests changing room worldType, XR takeover/release, or resetting room world origin.
-func (c *Client) UpdateRoomWorld(action string, worldType protocol.RoomWorldType, assetHash string) error {
+// UpdateRoomWorld requests changing room worldType, XR takeover/release/mode switch, or resetting room world origin.
+func (c *Client) UpdateRoomWorld(action string, worldType protocol.RoomWorldType, assetHash string, xrMode ...protocol.XRWorldMode) error {
+	var mode protocol.XRWorldMode
+	if len(xrMode) > 0 && xrMode[0] != "" {
+		mode = protocol.NormalizeXRWorldMode(xrMode[0])
+	}
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, c.seqText.Add(1), protocol.RoomWorldUpdateRequest{
 		Action:         action,
 		WorldType:      protocol.NormalizeRoomWorldType(worldType),
+		XRMode:         mode,
 		WorldAssetHash: assetHash,
 	})
 	if err != nil {
@@ -1485,6 +1490,7 @@ func (c *Client) handleText(raw []byte) {
 			nowMs := time.Now().UnixMilli()
 			c.mu.Lock()
 			c.room.WorldType = ev.WorldType
+			c.room.XRMode = ev.XRMode
 			c.room.WorldOwnerPlayerID = ev.WorldOwnerPlayerID
 			c.room.WorldOwnerName = ev.WorldOwnerName
 			c.room.WorldAssetHash = ev.WorldAssetHash

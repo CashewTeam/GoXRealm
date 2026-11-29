@@ -1,6 +1,10 @@
 package protocol
 
-import "testing"
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"testing"
+)
 
 func TestRoomWorldTypeNormalizeAndString(t *testing.T) {
 	if got := NormalizeRoomWorldType(WorldTypeDefault); got != WorldTypeDefault || got.String() != "Default" {
@@ -97,5 +101,114 @@ func TestBuildXRWorldSyncBatches(t *testing.T) {
 	}
 	if len(seen) != 3 || !seen["p1"] || !seen["p2"] || !seen["p3"] {
 		t.Fatalf("expected all planes across batches, got %v", seen)
+	}
+}
+
+func TestXRSemanticTableAndNormalizeXRWorldMode(t *testing.T) {
+	if NormalizeXRWorldMode("") != XRModePlane || NormalizeXRWorldMode("PLANE") != XRModePlane {
+		t.Fatalf("expected default/plane mode to normalize to %q", XRModePlane)
+	}
+	if NormalizeXRWorldMode(" MeSh ") != XRModeMesh {
+		t.Fatalf("expected mesh mode to normalize to %q", XRModeMesh)
+	}
+	if XRSemanticID("stairway") != 24 || XRSemanticCode(24) != "STAIRWAY" {
+		t.Fatalf("unexpected stairway semantic mapping")
+	}
+	if XRSemanticID("NOT_A_SEMANTIC") != 0 || XRSemanticCode(255) != "UNKNOWN" {
+		t.Fatalf("expected unknown semantic fallback")
+	}
+}
+
+func TestXRMeshPayloadEncodeDecodeAndSanitize(t *testing.T) {
+	vertsMm := []int16{0, 0, 0, 1000, 0, 0, 0, 1500, 0, -500, 200, 300}
+	indices := []uint16{0, 1, 2, 0, 2, 3}
+	semantics := []uint8{XRSemanticID("WALL"), XRSemanticID("WALL"), XRSemanticID("WINDOW"), XRSemanticID("DOOR")}
+
+	encoded, err := EncodeXRMeshPayload(vertsMm, indices, semantics)
+	if err != nil {
+		t.Fatalf("encode failed: %v", err)
+	}
+	gotVerts, gotIdx, gotSem, err := DecodeXRMeshPayload(encoded)
+	if err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if len(gotVerts) != len(vertsMm) || len(gotIdx) != len(indices) || len(gotSem) != len(semantics) {
+		t.Fatalf("round-trip length mismatch")
+	}
+	for i := range vertsMm {
+		if gotVerts[i] != vertsMm[i] {
+			t.Fatalf("vertex[%d]=%d != %d", i, gotVerts[i], vertsMm[i])
+		}
+	}
+	for i := range indices {
+		if gotIdx[i] != indices[i] {
+			t.Fatalf("index[%d]=%d != %d", i, gotIdx[i], indices[i])
+		}
+	}
+	for i := range semantics {
+		if gotSem[i] != semantics[i] {
+			t.Fatalf("sem[%d]=%d != %d", i, gotSem[i], semantics[i])
+		}
+	}
+
+	// Without semantics flag
+	encodedNoSem, err := EncodeXRMeshPayload(vertsMm[:9], indices[:3], nil)
+	if err != nil {
+		t.Fatalf("encode without semantics failed: %v", err)
+	}
+	_, _, decNoSem, err := DecodeXRMeshPayload(encodedNoSem)
+	if err != nil || decNoSem != nil {
+		t.Fatalf("expected nil semantics slice when flag absent, err=%v len=%d", err, len(decNoSem))
+	}
+
+	// Out-of-range index & oversized vertexCount crafted payload rejection
+	badBuf := make([]byte, XRMeshBinaryHeaderBytes+3*6+3*2)
+	binary.LittleEndian.PutUint16(badBuf[0:2], 3)
+	binary.LittleEndian.PutUint32(badBuf[2:6], 3)
+	binary.LittleEndian.PutUint16(badBuf[XRMeshBinaryHeaderBytes+3*6+4:XRMeshBinaryHeaderBytes+3*6+6], 9)
+	if _, ok := SanitizeXRMeshChunk(XRMeshChunkData{ID: "bad-idx", PayloadB64: base64.StdEncoding.EncodeToString(badBuf)}); ok {
+		t.Fatalf("expected out-of-range index payload to be rejected")
+	}
+
+	oversizeHeader := make([]byte, XRMeshBinaryHeaderBytes)
+	binary.LittleEndian.PutUint16(oversizeHeader[0:2], uint16(MaxXRMeshVerticesPerChunk+1))
+	binary.LittleEndian.PutUint32(oversizeHeader[2:6], 3)
+	if _, ok := SanitizeXRMeshChunk(XRMeshChunkData{ID: "too-big", PayloadB64: base64.StdEncoding.EncodeToString(oversizeHeader)}); ok {
+		t.Fatalf("expected oversized vertexCount payload to be rejected")
+	}
+
+	if _, ok := SanitizeXRMeshChunk(XRMeshChunkData{ID: "   ", PayloadB64: encoded}); ok {
+		t.Fatalf("expected blank mesh chunk id to be rejected")
+	}
+}
+
+func TestBuildXRMeshSyncBatches(t *testing.T) {
+	p1, err := EncodeXRMeshPayload([]int16{0, 0, 0, 100, 0, 0, 0, 100, 0}, []uint16{0, 1, 2}, []uint8{1, 1, 1})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	chunks := []XRMeshChunkData{
+		{ID: "m3", Bounds: [3]float32{1, 1, 1}, PayloadB64: p1},
+		{ID: "m1", Bounds: [3]float32{2, 2, 2}, PayloadB64: p1},
+		{ID: "m2", Bounds: [3]float32{1, 2, 1}, PayloadB64: p1},
+	}
+	batches := BuildXRMeshSyncBatches(5, 11, chunks, 240)
+	if len(batches) < 2 {
+		t.Fatalf("expected multiple mesh batches under tight limit, got %d", len(batches))
+	}
+	seen := make(map[string]bool)
+	for i, b := range batches {
+		if b.XRMode != XRModeMesh || b.RoomID != 5 || b.Revision != 11 {
+			t.Fatalf("batch %d metadata mismatch: %+v", i, b)
+		}
+		if (i == 0 && !b.Reset) || (i > 0 && b.Reset) {
+			t.Fatalf("unexpected Reset=%v at batch %d", b.Reset, i)
+		}
+		for _, c := range b.MeshUpserts {
+			seen[c.ID] = true
+		}
+	}
+	if len(seen) != 3 || !seen["m1"] || !seen["m2"] || !seen["m3"] {
+		t.Fatalf("expected all 3 chunks across batches, got %v", seen)
 	}
 }

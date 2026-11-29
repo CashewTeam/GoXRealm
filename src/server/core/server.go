@@ -755,19 +755,33 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 		switch action {
 		case protocol.RoomWorldActionSetType:
-			ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
+			ev := room.SetWorldType(req.WorldType, req.WorldAssetHash, req.XRMode)
 			s.broadcastRoomWorldUpdated(room, ev)
-			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
-				room.ID, ev.WorldType.String(), player.ID, player.Name))
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s (%s) by player %d (%s)",
+				room.ID, ev.WorldType.String(), ev.XRMode, player.ID, player.Name))
 		case protocol.RoomWorldActionTakeover:
 			if player.ClientType != protocol.ClientTypeXR {
 				s.sendError(player, "FORBIDDEN", "仅 XR 客户端可接管房间世界")
 				return
 			}
-			ev := room.TakeoverXRWorld(player)
+			ev := room.TakeoverXRWorld(player, req.XRMode)
 			s.broadcastRoomWorldUpdated(room, ev)
-			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world taken over by player %d (%s)",
-				room.ID, player.ID, player.Name))
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world (%s) taken over by player %d (%s)",
+				room.ID, ev.XRMode, player.ID, player.Name))
+		case protocol.RoomWorldActionSetXRMode:
+			if room.WorldType() != protocol.WorldTypeXR {
+				s.sendError(player, "INVALID_WORLD", "仅 XR 世界可切换平面/网格模式")
+				return
+			}
+			ownerID := room.WorldOwnerID()
+			if ownerID != 0 && ownerID != player.ID {
+				s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管者可切换扫描模式")
+				return
+			}
+			ev := room.SetXRMode(req.XRMode)
+			s.broadcastRoomWorldUpdated(room, ev)
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR mode switched to %s by player %d (%s)",
+				room.ID, ev.XRMode, player.ID, player.Name))
 		case protocol.RoomWorldActionRelease:
 			ev, ok := room.ReleaseXRWorld(player.ID, true)
 			if !ok {
@@ -792,7 +806,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 
 	case protocol.TypeXRWorldSync:
 		if room == nil || !player.IsAdmin() || room.WorldOwnerID() != player.ID {
-			s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管管理员可上传平面")
+			s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管管理员可上传平面或网格")
 			return
 		}
 		var req protocol.XRWorldSyncData
@@ -804,7 +818,9 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		if !accepted {
 			return
 		}
-		if len(normalized.Upserts) == 0 && len(normalized.Removed) == 0 && !normalized.Reset {
+		if len(normalized.Upserts) == 0 && len(normalized.Removed) == 0 &&
+			len(normalized.MeshUpserts) == 0 && len(normalized.MeshRemoved) == 0 &&
+			!normalized.Reset {
 			return
 		}
 		out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, normalized)
@@ -823,9 +839,15 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 		player.SetWorldSubscribed(req.Subscribed)
 		if req.Subscribed && room != nil {
-			wt, rev, planes := room.SnapshotXRPlanes()
-			if wt == protocol.WorldTypeXR && len(planes) > 0 {
-				for _, batch := range protocol.BuildXRWorldSyncBatches(room.ID, rev, planes, protocol.MaxXRWorldSyncBatchBytes) {
+			wt, xrMode, rev, planes, meshes := room.SnapshotXRWorld()
+			if wt == protocol.WorldTypeXR {
+				var batches []protocol.XRWorldSyncData
+				if xrMode == protocol.XRModeMesh && len(meshes) > 0 {
+					batches = protocol.BuildXRMeshSyncBatches(room.ID, rev, meshes, protocol.MaxXRWorldSyncBatchBytes)
+				} else if len(planes) > 0 {
+					batches = protocol.BuildXRWorldSyncBatches(room.ID, rev, planes, protocol.MaxXRWorldSyncBatchBytes)
+				}
+				for _, batch := range batches {
 					if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batch); err == nil {
 						s.sendText(player, out)
 					}

@@ -1974,7 +1974,7 @@ func (b *localBridge) handleRoomWorldUpdate(w http.ResponseWriter, r *http.Reque
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.UpdateRoomWorld(req.Action, req.WorldType, req.WorldAssetHash); err != nil {
+	if err := b.client.UpdateRoomWorld(req.Action, req.WorldType, req.WorldAssetHash, req.XRMode); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
