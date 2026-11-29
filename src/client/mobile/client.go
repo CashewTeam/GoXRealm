@@ -1,0 +1,327 @@
+// Package mobile provides a gomobile-bind-compatible facade over client/core
+// so Android / PICO XR apps can integrate VRMLanServer networking via .aar:
+//
+//	gomobile bind -target=android/arm64 -androidapi 26 -o vrmclient.aar ./src/client/mobile
+//
+// Exported methods deliberately restrict parameter and return types to those
+// supported by gomobile (primitives, string, []byte, error, and simple interfaces).
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/shared/protocol"
+)
+
+// ClientListener receives low-frequency asynchronous lifecycle & signaling events on Android/PICO.
+// High-frequency Transform / HumanoidPose frames should be pulled once per frame via PollRemoteStates.
+type ClientListener interface {
+	OnConnected(welcomeJSON string)
+	OnDisconnected(reason string)
+	OnPlayerJoin(playerJSON string)
+	OnPlayerLeave(playerID int64, reason string)
+	OnAvatarUpdated(eventJSON string)
+	OnServerError(code string, message string)
+}
+
+// MobileClient wraps clientcore.Client for Android / PICO gomobile embedding.
+type MobileClient struct {
+	mu       sync.RWMutex
+	listener ClientListener
+	core     *clientcore.Client
+}
+
+// NewMobileClient creates a MobileClient with lazy cache initialization.
+// Call SetCacheDir with Android's private cache directory before Connect or file operations.
+func NewMobileClient() *MobileClient {
+	m := &MobileClient{}
+	m.core = clientcore.NewClientLazyCache(clientcore.Callbacks{
+		OnConnected: func(welcome protocol.WelcomeData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(welcome); err == nil {
+				l.OnConnected(string(b))
+			}
+		},
+		OnDisconnected: func(err error) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			reason := ""
+			if err != nil {
+				reason = err.Error()
+			}
+			l.OnDisconnected(reason)
+		},
+		OnPlayerJoin: func(p protocol.PlayerState) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(p); err == nil {
+				l.OnPlayerJoin(string(b))
+			}
+		},
+		OnPlayerLeave: func(ev protocol.PlayerLeaveData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			l.OnPlayerLeave(int64(ev.PlayerID), ev.Reason)
+		},
+		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnAvatarUpdated(string(b))
+			}
+		},
+		OnServerError: func(ev protocol.ErrorData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			l.OnServerError(ev.Code, ev.Message)
+		},
+	})
+	return m
+}
+
+func (m *MobileClient) getListener() ClientListener {
+	m.mu.RLock()
+	l := m.listener
+	m.mu.RUnlock()
+	return l
+}
+
+// SetListener registers or replaces the asynchronous signaling listener.
+func (m *MobileClient) SetListener(l ClientListener) {
+	m.mu.Lock()
+	m.listener = l
+	m.mu.Unlock()
+}
+
+// SetCacheDir sets the writable Android cache directory for downloaded/decrypted files.
+func (m *MobileClient) SetCacheDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("cache dir is empty")
+	}
+	return m.core.SetAvatarCacheDir(dir)
+}
+
+// SetRealtimeSendIntervalMs configures the conflation send interval for Transform and Pose frames.
+func (m *MobileClient) SetRealtimeSendIntervalMs(intervalMs int) {
+	if intervalMs <= 0 {
+		m.core.SetRealtimeSendInterval(0)
+		return
+	}
+	m.core.SetRealtimeSendInterval(time.Duration(intervalMs) * time.Millisecond)
+}
+
+// SetHeartbeatTimeoutMs configures client-side read-activity timeout in milliseconds.
+func (m *MobileClient) SetHeartbeatTimeoutMs(timeoutMs int) {
+	if timeoutMs <= 0 {
+		m.core.SetHeartbeatTimeout(0)
+		return
+	}
+	m.core.SetHeartbeatTimeout(time.Duration(timeoutMs) * time.Millisecond)
+}
+
+// Connect connects to VRMLanServer as ClientTypeXR (1) and returns WelcomeData serialized as JSON.
+func (m *MobileClient) Connect(serverAddr, uuid, name, password, avatarHash string, roomID int, timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 10000
+	}
+	if roomID < 0 {
+		roomID = 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	welcome, err := m.core.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: serverAddr,
+		UUID:       uuid,
+		Name:       name,
+		ClientType: protocol.ClientTypeXR,
+		RoomID:     uint32(roomID),
+		AvatarHash: avatarHash,
+		Password:   password,
+	})
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(welcome)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// Disconnect closes the active WebSocket session cleanly.
+func (m *MobileClient) Disconnect() {
+	m.core.Disconnect()
+}
+
+func (m *MobileClient) IsConnected() bool {
+	return m.core.IsConnected()
+}
+
+func (m *MobileClient) IsEncrypted() bool {
+	return m.core.IsEncrypted()
+}
+
+func (m *MobileClient) PlayerID() int64 {
+	return int64(m.core.PlayerID())
+}
+
+func (m *MobileClient) PlayerUUID() string {
+	return m.core.PlayerUUID()
+}
+
+func (m *MobileClient) RTTMs() int64 {
+	return m.core.RTTMs()
+}
+
+// GetRoomInfoJSON returns the current room metadata serialized as JSON.
+func (m *MobileClient) GetRoomInfoJSON() (string, error) {
+	b, err := json.Marshal(m.core.Room())
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// GetPlayersJSON returns all players in the current room serialized as a JSON array.
+func (m *MobileClient) GetPlayersJSON() (string, error) {
+	players := m.core.Players()
+	if len(players) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(players)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// DiscoverLANServersJSON broadcasts UDP discovery probes and returns discovered servers as a JSON array.
+func (m *MobileClient) DiscoverLANServersJSON(port int, timeoutMs int) (string, error) {
+	if port <= 0 {
+		port = 25545
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 1200
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	list, err := clientcore.DiscoverLANServers(ctx, port, time.Duration(timeoutMs)*time.Millisecond)
+	if err != nil {
+		return "", err
+	}
+	if len(list) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+type healthProbeResult struct {
+	Health protocol.HealthResponse `json:"health"`
+	RTTMs  int64                   `json:"rttMs"`
+}
+
+// ProbeServerHealthJSON queries GET /api/v1/health and returns {"health":..., "rttMs":...} JSON.
+func (m *MobileClient) ProbeServerHealthJSON(serverAddr string, timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	health, rttMs, err := clientcore.ProbeServerHealth(ctx, serverAddr)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(healthProbeResult{
+		Health: health,
+		RTTMs:  rttMs,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// SendTransform queues a right-handed Y-up local transform for asynchronous conflated transmission.
+func (m *MobileClient) SendTransform(px, py, pz, rx, ry, rz, rw float32) error {
+	return m.core.SendTransform(protocol.Transform{
+		Pos: [3]float32{px, py, pz},
+		Rot: [4]float32{rx, ry, rz, rw},
+	})
+}
+
+// SendPoseCompact sends a Little-Endian right-handed compact HumanoidPoseFrame buffer.
+func (m *MobileClient) SendPoseCompact(compactFrame []byte) error {
+	return m.core.SendPoseCompact(compactFrame)
+}
+
+// SendVMCRaw forwards an already-encoded Unity Left-Handed VMC/OSC packet.
+func (m *MobileClient) SendVMCRaw(oscBundle []byte) error {
+	return m.core.SendVMC(oscBundle)
+}
+
+// PollRemoteStates returns all remote Transform and right-handed HumanoidPoseFrame updates
+// newer than lastSeq encoded in Little-Endian compact format (returns nil when unchanged).
+func (m *MobileClient) PollRemoteStates(lastSeq int64) ([]byte, error) {
+	if lastSeq < 0 {
+		lastSeq = 0
+	}
+	_, compact := m.core.PollRemoteStatesCompact(uint64(lastSeq))
+	return compact, nil
+}
+
+// EnsurePlainAvatarFile downloads/decrypts an encrypted blob into the local cache and returns its file path.
+func (m *MobileClient) EnsurePlainAvatarFile(hash string, encrypted bool, iv string, timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	plainPath, _, err := m.core.EnsurePlainAvatarFile(ctx, hash, encrypted, iv)
+	if err != nil {
+		return "", err
+	}
+	return plainPath, nil
+}
+
+// UploadAvatarFile reads a local file, encrypts & uploads it (HEAD->PUT), broadcasts avatar_update,
+// and returns the resulting blob hash.
+func (m *MobileClient) UploadAvatarFile(filePath string, fileName string, timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	hash, _, err := m.core.UploadAndAnnounceAvatarFromFile(ctx, filePath, fileName)
+	if err != nil {
+		return "", err
+	}
+	return hash, nil
+}
