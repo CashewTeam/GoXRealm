@@ -1,15 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import * as THREE from "three";
-import { computePlaneLabelLocalPos, formatXRPlaneLabel, XRWorldRenderer } from "./XRWorldRenderer";
+import {
+  computePlaneLabelLocalPos,
+  computeSurfaceLabelLayout,
+  formatXRPlaneLabel,
+  SURFACE_LABEL_OFFSET,
+  XRWorldRenderer,
+} from "./XRWorldRenderer";
 
 describe("XRWorldRenderer", () => {
   test("formats Chinese + English semantic labels with 1-decimal meters", () => {
     expect(formatXRPlaneLabel("floor", [3.24, 2.76])).toBe("地板 · FLOOR 3.2×2.8m");
     expect(formatXRPlaneLabel("TABLE", [1.2, 0.8])).toBe("桌子 · TABLE 1.2×0.8m");
+    expect(formatXRPlaneLabel("CURTAIN", [1.8, 0.2])).toBe("窗帘 · CURTAIN 1.8×0.2m");
+    expect(formatXRPlaneLabel("SOFA", [2.1, 0.9])).toBe("沙发 · SOFA 2.1×0.9m");
     expect(formatXRPlaneLabel("CUSTOM_ITEM", [0.5, 0.4])).toBe("CUSTOM_ITEM · CUSTOM_ITEM 0.5×0.4m");
   });
 
-  test("builds shared opaque light-gray mesh from polygon vertices and falls back cleanly", () => {
+  test("builds shared opaque light-gray mesh and depth-tested dual-sided surface decals", () => {
     const renderer = new XRWorldRenderer();
     const count = renderer.applySync({
       roomId: 0,
@@ -22,7 +30,7 @@ describe("XRWorldRenderer", () => {
           orientation: 1,
           transform: { pos: [0, 0, 0], rot: [0, 0, 0, 1] },
           size: [2, 2],
-          vertices: [-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1],
+          vertices: [-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0],
           indices: [0, 1, 2, 0, 2, 3],
         },
         {
@@ -48,7 +56,71 @@ describe("XRWorldRenderer", () => {
     expect(floor.mesh.geometry.getAttribute("normal").count).toBe(4);
     expect(wall.usedFallbackRect).toBe(true);
 
+    // Surface decal properties (front + back faces with depthTest enabled).
+    expect(wall.labelGroup).toBeDefined();
+    expect(wall.labelFrontMesh.position.z).toBeCloseTo(SURFACE_LABEL_OFFSET, 5);
+    expect(wall.labelFrontMesh.rotation.y).toBeCloseTo(0, 5);
+    expect(wall.labelBackMesh.position.z).toBeCloseTo(-SURFACE_LABEL_OFFSET, 5);
+    expect(wall.labelBackMesh.rotation.y).toBeCloseTo(Math.PI, 5);
+    expect(wall.labelMaterial.depthTest).toBe(true);
+    expect(wall.labelMaterial.depthWrite).toBe(false);
+    expect(wall.labelMaterial.side).toBe(THREE.FrontSide);
+    expect(wall.labelMaterial.polygonOffset).toBe(true);
+
     renderer.dispose();
+  });
+
+  test("computeSurfaceLabelLayout keeps vertical labels upright and scales proportionally to surface bounds", () => {
+    // Wall rotated 90° and 180° around local Z: label +Y must still point along world +Y.
+    for (const zAngle of [Math.PI * 0.5, Math.PI]) {
+      const quat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), zAngle);
+      const layout = computeSurfaceLabelLayout(
+        {
+          id: "wall-rot",
+          semantics: "WALL",
+          orientation: 3,
+          transform: { pos: [0, 1.4, -2], rot: [quat.x, quat.y, quat.z, quat.w] },
+          size: [7.2, 2.9],
+        },
+        quat,
+        4.8
+      );
+      const labelQuat = quat.clone().multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), layout.rollZ));
+      const worldUp = new THREE.Vector3(0, 1, 0).applyQuaternion(labelQuat);
+      expect(worldUp.y).toBeGreaterThan(0.99);
+      expect(layout.width).toBeLessThanOrEqual(0.86 + 1e-6);
+      expect(layout.height).toBeLessThanOrEqual(0.17 + 1e-6);
+    }
+
+    // Horizontal table with Y longer than X aligns decal along longer axis.
+    const flatQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI * 0.5);
+    const tallTableLayout = computeSurfaceLabelLayout(
+      {
+        id: "tall-table",
+        semantics: "TABLE",
+        orientation: 1,
+        transform: { pos: [0, 0.75, 0], rot: [flatQuat.x, flatQuat.y, flatQuat.z, flatQuat.w] },
+        size: [0.6, 1.8],
+      },
+      flatQuat,
+      4.5
+    );
+    expect(Math.abs(Math.abs(tallTableLayout.rollZ) - Math.PI * 0.5)).toBeLessThan(1e-5);
+
+    // Small surface shrinks decal strictly within its local span.
+    const smallLayout = computeSurfaceLabelLayout(
+      {
+        id: "small-plane",
+        semantics: "UNKNOWN",
+        orientation: 3,
+        transform: { pos: [0, 1, -1], rot: [0, 0, 0, 1] },
+        size: [0.3, 0.3],
+      },
+      new THREE.Quaternion(),
+      4.5
+    );
+    expect(smallLayout.width).toBeLessThanOrEqual(0.3 * 0.86 + 1e-6);
+    expect(smallLayout.height).toBeLessThanOrEqual(0.3 * 0.68 + 1e-6);
   });
 
   test("handles multi-batch reset=true/false, delta removal, label dedup, and visibility", () => {
@@ -97,7 +169,7 @@ describe("XRWorldRenderer", () => {
       center: [0.5, 0, -0.5],
       size: [3.21, 2.81],
     });
-    expect(p1LabelPos.distanceTo(new THREE.Vector3(0.5, 0, -0.44))).toBeLessThan(1e-5);
+    expect(p1LabelPos.distanceTo(new THREE.Vector3(0.5, 0, -0.5))).toBeLessThan(1e-5);
 
     // Sub-rounding jitter should NOT trigger a label canvas redraw.
     renderer.applySync({
@@ -119,10 +191,82 @@ describe("XRWorldRenderer", () => {
     expect(renderer.labelRedrawCount).toBe(2);
 
     renderer.setLabelsVisible(false);
-    expect(renderer.getEntry("p1")!.labelSprite.visible).toBe(false);
+    expect(renderer.getEntry("p1")!.labelGroup.visible).toBe(false);
 
     renderer.clear();
     expect(renderer.planeCount).toBe(0);
+    renderer.dispose();
+  });
+
+  test("renders WINDOW and DOOR planes semi-transparently and updates material on semantics change", () => {
+    const renderer = new XRWorldRenderer();
+    renderer.applySync({
+      roomId: 2,
+      revision: 1,
+      reset: true,
+      upserts: [
+        {
+          id: "win-1",
+          semantics: "WINDOW",
+          orientation: 3,
+          transform: { pos: [0, 1.5, -2], rot: [0, 0, 0, 1] },
+          size: [1.4, 1.2],
+        },
+        {
+          id: "door-1",
+          semantics: "DOOR",
+          orientation: 3,
+          transform: { pos: [2, 1.0, -2], rot: [0, 0, 0, 1] },
+          size: [0.9, 2.0],
+        },
+        {
+          id: "other-1",
+          semantics: "UNKNOWN",
+          orientation: 3,
+          transform: { pos: [-2, 1.0, -2], rot: [0, 0, 0, 1] },
+          size: [1.0, 1.0],
+        },
+      ],
+    });
+
+    const win = renderer.getEntry("win-1")!;
+    const door = renderer.getEntry("door-1")!;
+    const other = renderer.getEntry("other-1")!;
+
+    expect(win.mesh.material).toBe(renderer.windowMaterial);
+    expect(renderer.windowMaterial.transparent).toBe(true);
+    expect(renderer.windowMaterial.depthWrite).toBe(false);
+    expect(renderer.windowMaterial.opacity).toBeLessThan(1);
+    expect(win.mesh.receiveShadow).toBe(false);
+
+    expect(door.mesh.material).toBe(renderer.doorMaterial);
+    expect(renderer.doorMaterial.transparent).toBe(true);
+    expect(renderer.doorMaterial.depthWrite).toBe(false);
+    expect(renderer.doorMaterial.opacity).toBeLessThan(1);
+    expect(door.mesh.receiveShadow).toBe(false);
+
+    expect(other.mesh.material).toBe(renderer.planeMaterial);
+    expect(renderer.planeMaterial.transparent).toBe(false);
+    expect(other.mesh.receiveShadow).toBe(true);
+
+    // Re-syncing semantics from UNKNOWN -> WINDOW switches material dynamically.
+    renderer.applySync({
+      roomId: 2,
+      revision: 2,
+      reset: false,
+      upserts: [
+        {
+          id: "other-1",
+          semantics: "WINDOW",
+          orientation: 3,
+          transform: { pos: [-2, 1.0, -2], rot: [0, 0, 0, 1] },
+          size: [1.0, 1.0],
+        },
+      ],
+    });
+    expect(other.mesh.material).toBe(renderer.windowMaterial);
+    expect(other.mesh.receiveShadow).toBe(false);
+
     renderer.dispose();
   });
 });

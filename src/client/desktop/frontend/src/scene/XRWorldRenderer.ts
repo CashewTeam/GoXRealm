@@ -6,12 +6,25 @@ export interface XRPlaneRenderEntry {
   group: THREE.Group;
   mesh: THREE.Mesh;
   edges: THREE.LineSegments;
-  labelSprite: THREE.Sprite;
+  labelGroup: THREE.Group;
+  labelFrontMesh: THREE.Mesh;
+  labelBackMesh: THREE.Mesh;
+  labelMaterial: THREE.MeshBasicMaterial;
+  labelAspect: number;
   labelCanvas: HTMLCanvasElement | null;
   labelTexture: THREE.CanvasTexture | null;
   lastLabelText: string;
   usedFallbackRect: boolean;
 }
+
+export interface SurfaceLabelLayout {
+  position: THREE.Vector3;
+  rollZ: number;
+  width: number;
+  height: number;
+}
+
+export const SURFACE_LABEL_OFFSET = 0.008;
 
 const SEMANTIC_ZH_MAP: Record<string, string> = {
   FLOOR: "地板",
@@ -22,6 +35,7 @@ const SEMANTIC_ZH_MAP: Record<string, string> = {
   OPENING: "开口",
   TABLE: "桌子",
   COUCH: "沙发",
+  SOFA: "沙发",
   SEAT: "座椅",
   CHAIR: "座椅",
   BED: "床",
@@ -30,6 +44,16 @@ const SEMANTIC_ZH_MAP: Record<string, string> = {
   PLANT: "绿植",
   STORAGE: "储物柜",
   CABINET: "柜子",
+  HUMAN: "人类",
+  BEAM: "房梁",
+  COLUMN: "柱子",
+  CURTAIN: "窗帘",
+  VIRTUAL_WALL: "虚拟墙",
+  REFRIGERATOR: "冰箱",
+  WASHING_MACHINE: "洗衣机",
+  AIR_CONDITIONER: "空调",
+  WALL_ART: "墙面装饰",
+  STAIRWAY: "楼梯",
   OTHER: "其他",
   UNKNOWN: "平面",
 };
@@ -74,8 +98,79 @@ export function computePlaneLabelLocalPos(plane: XRPlaneData): THREE.Vector3 {
     cz = (minZ + maxZ) * 0.5;
   }
 
-  // PICO PlaneAnchor vertices lie in local XY (z=0) with local +Z as surface normal.
-  return new THREE.Vector3(cx, cy, cz + 0.06);
+  return new THREE.Vector3(cx, cy, cz);
+}
+
+function computePlaneLocalExtents(plane: XRPlaneData): { extentX: number; extentY: number } {
+  if (plane.vertices && plane.vertices.length >= 6) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i + 2 < plane.vertices.length; i += 3) {
+      const x = plane.vertices[i];
+      const y = plane.vertices[i + 1];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    if (Number.isFinite(spanX) && Number.isFinite(spanY) && (spanX > 0.01 || spanY > 0.01)) {
+      return {
+        extentX: Math.max(0.05, spanX),
+        extentY: Math.max(0.05, spanY),
+      };
+    }
+  }
+  return {
+    extentX: Math.max(0.05, Number(plane.size?.[0] ?? 0) || 0.5),
+    extentY: Math.max(0.05, Number(plane.size?.[1] ?? 0) || 0.5),
+  };
+}
+
+export function computeSurfaceLabelLayout(
+  plane: XRPlaneData,
+  groupQuat: THREE.Quaternion,
+  labelAspect: number
+): SurfaceLabelLayout {
+  const position = computePlaneLabelLocalPos(plane);
+  const { extentX, extentY } = computePlaneLocalExtents(plane);
+
+  const normalW = new THREE.Vector3(0, 0, 1).applyQuaternion(groupQuat).normalize();
+  const invQuat = groupQuat.clone().invert();
+
+  let rollZ = 0;
+  if (Math.abs(normalW.y) < 0.85) {
+    const upLocal = new THREE.Vector3(0, 1, 0).applyQuaternion(invQuat);
+    rollZ = Math.atan2(-upLocal.x, upLocal.y);
+  } else {
+    const refUpW = normalW.y >= 0 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 0, 1);
+    const refUpLocal = refUpW.applyQuaternion(invQuat);
+    const candidates = extentY > extentX * 1.15 ? [Math.PI * 0.5, -Math.PI * 0.5] : [0, Math.PI];
+    let bestScore = -Infinity;
+    for (const theta of candidates) {
+      const score = -Math.sin(theta) * refUpLocal.x + Math.cos(theta) * refUpLocal.y;
+      if (score > bestScore) {
+        bestScore = score;
+        rollZ = theta;
+      }
+    }
+  }
+
+  const c = Math.cos(rollZ);
+  const s = Math.sin(rollZ);
+  const availW = 1 / Math.hypot(c / extentX, s / extentY);
+  const availH = 1 / Math.hypot(s / extentX, c / extentY);
+
+  const aspect = Math.max(1.2, labelAspect || 4.8);
+  const maxW = Math.min(0.86, Math.max(0.08, availW * 0.86));
+  const maxH = Math.min(0.17, Math.max(0.03, availH * 0.68));
+  const width = Math.min(maxW, maxH * aspect);
+  const height = width / aspect;
+
+  return { position, rollZ, width, height };
 }
 
 function buildPlaneGeometry(plane: XRPlaneData): { geo: THREE.BufferGeometry; usedFallbackRect: boolean } {
@@ -114,36 +209,62 @@ function buildPlaneGeometry(plane: XRPlaneData): { geo: THREE.BufferGeometry; us
   return { geo, usedFallbackRect: true };
 }
 
-function drawSemanticBadgeCanvas(canvas: HTMLCanvasElement, text: string): boolean {
+const LABEL_CANVAS_HEIGHT = 112;
+const LABEL_FONT = "600 40px 'Segoe UI', 'Microsoft YaHei', sans-serif";
+
+function estimateFallbackLabelAspect(text: string): number {
+  return Math.min(6.5, Math.max(2.6, text.length * 0.28));
+}
+
+function drawSemanticBadgeCanvas(
+  canvas: HTMLCanvasElement,
+  text: string
+): { ok: boolean; aspect: number; resized: boolean } {
   const ctx = canvas.getContext("2d");
-  if (!ctx) return false;
+  if (!ctx) {
+    return { ok: false, aspect: estimateFallbackLabelAspect(text), resized: false };
+  }
+
+  const display = text.slice(0, 32);
+  ctx.font = LABEL_FONT;
+  const measuredWidth = ctx.measureText(display).width;
+  const nextWidth = Math.min(896, Math.max(280, Math.ceil(measuredWidth + 72)));
+  const resized = canvas.width !== nextWidth || canvas.height !== LABEL_CANVAS_HEIGHT;
+  if (canvas.width !== nextWidth) {
+    canvas.width = nextWidth;
+  }
+  if (canvas.height !== LABEL_CANVAS_HEIGHT) {
+    canvas.height = LABEL_CANVAS_HEIGHT;
+  }
+
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
+  ctx.fillStyle = "rgba(15, 23, 42, 0.80)";
   ctx.beginPath();
   if (typeof ctx.roundRect === "function") {
-    ctx.roundRect(6, 6, canvas.width - 12, canvas.height - 12, 14);
+    ctx.roundRect(4, 4, canvas.width - 8, canvas.height - 8, 18);
   } else {
-    ctx.rect(6, 6, canvas.width - 12, canvas.height - 12);
+    ctx.rect(4, 4, canvas.width - 8, canvas.height - 8);
   }
   ctx.fill();
 
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(226, 232, 240, 0.55)";
+  ctx.lineWidth = 2.5;
   ctx.stroke();
 
-  ctx.fillStyle = "#f1f5f9";
-  ctx.font = "bold 24px 'Segoe UI', 'Microsoft YaHei', sans-serif";
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = LABEL_FONT;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(text.slice(0, 28), canvas.width * 0.5, canvas.height * 0.5 + 1);
-  return true;
+  ctx.fillText(display, canvas.width * 0.5, canvas.height * 0.5 + 1);
+
+  return { ok: true, aspect: canvas.width / canvas.height, resized };
 }
 
 export class XRWorldRenderer {
   public readonly root = new THREE.Group();
 
-  // Single shared opaque light-gray material + outline material across all planes.
+  // Shared opaque material for structural/solid planes, plus translucent variants for windows/doors.
   public readonly planeMaterial = new THREE.MeshStandardMaterial({
     color: 0xcbd5e1,
     roughness: 0.85,
@@ -155,9 +276,37 @@ export class XRWorldRenderer {
     polygonOffsetUnits: 1,
   });
 
+  public readonly windowMaterial = new THREE.MeshStandardMaterial({
+    color: 0x93c5fd,
+    roughness: 0.25,
+    metalness: 0.1,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.32,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+
+  public readonly doorMaterial = new THREE.MeshStandardMaterial({
+    color: 0xfdba74,
+    roughness: 0.65,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+
   public readonly edgeMaterial = new THREE.LineBasicMaterial({
     color: 0x475569,
   });
+
+  public readonly unitLabelGeometry = new THREE.PlaneGeometry(1, 1);
 
   private planes = new Map<string, XRPlaneRenderEntry>();
   private labelsVisible = true;
@@ -180,7 +329,7 @@ export class XRWorldRenderer {
   public setLabelsVisible(visible: boolean): void {
     this.labelsVisible = visible;
     for (const entry of this.planes.values()) {
-      entry.labelSprite.visible = visible;
+      entry.labelGroup.visible = visible;
     }
   }
 
@@ -221,7 +370,10 @@ export class XRWorldRenderer {
   public dispose(): void {
     this.clear();
     this.planeMaterial.dispose();
+    this.windowMaterial.dispose();
+    this.doorMaterial.dispose();
     this.edgeMaterial.dispose();
+    this.unitLabelGeometry.dispose();
   }
 
   private removePlane(id: string): void {
@@ -232,24 +384,39 @@ export class XRWorldRenderer {
     this.planes.delete(id);
   }
 
+  private resolvePlaneMaterial(semantics: string): { material: THREE.MeshStandardMaterial; translucent: boolean } {
+    const code = (semantics || "").trim().toUpperCase();
+    if (code === "WINDOW") {
+      return { material: this.windowMaterial, translucent: true };
+    }
+    if (code === "DOOR") {
+      return { material: this.doorMaterial, translucent: true };
+    }
+    return { material: this.planeMaterial, translucent: false };
+  }
+
   private upsertPlane(plane: XRPlaneData): void {
     const existing = this.planes.get(plane.id);
     const { geo, usedFallbackRect } = buildPlaneGeometry(plane);
     const edgeGeo = new THREE.EdgesGeometry(geo, 15);
     const labelText = formatXRPlaneLabel(plane.semantics, plane.size);
-    const labelPos = computePlaneLabelLocalPos(plane);
+    const { material, translucent } = this.resolvePlaneMaterial(plane.semantics);
 
     if (existing) {
       existing.mesh.geometry.dispose();
       existing.mesh.geometry = geo;
+      existing.mesh.material = material;
+      existing.mesh.receiveShadow = !translucent;
+      existing.mesh.renderOrder = translucent ? 1 : 0;
       existing.edges.geometry.dispose();
       existing.edges.geometry = edgeGeo;
       existing.usedFallbackRect = usedFallbackRect;
 
       this.applyEntryTransform(existing.group, plane);
-      existing.labelSprite.position.copy(labelPos);
-      existing.labelSprite.visible = this.labelsVisible;
-      this.updateLabelSpriteText(existing, labelText);
+      this.updateLabelText(existing, labelText);
+      const layout = computeSurfaceLabelLayout(plane, existing.group.quaternion, existing.labelAspect);
+      this.applyLabelLayout(existing.labelGroup, existing.labelFrontMesh, existing.labelBackMesh, layout);
+      existing.labelGroup.visible = this.labelsVisible;
       return;
     }
 
@@ -257,18 +424,20 @@ export class XRWorldRenderer {
     group.name = `XRPlane_${plane.id}`;
     this.applyEntryTransform(group, plane);
 
-    const mesh = new THREE.Mesh(geo, this.planeMaterial);
-    mesh.receiveShadow = true;
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.receiveShadow = !translucent;
     mesh.castShadow = false;
+    mesh.renderOrder = translucent ? 1 : 0;
 
     const edges = new THREE.LineSegments(edgeGeo, this.edgeMaterial);
-    edges.renderOrder = 1;
+    edges.renderOrder = 2;
 
-    const { sprite, canvas, texture } = this.createLabelSprite(labelText);
-    sprite.position.copy(labelPos);
-    sprite.visible = this.labelsVisible;
+    const decal = this.createLabelDecal(labelText);
+    const layout = computeSurfaceLabelLayout(plane, group.quaternion, decal.aspect);
+    this.applyLabelLayout(decal.group, decal.frontMesh, decal.backMesh, layout);
+    decal.group.visible = this.labelsVisible;
 
-    group.add(mesh, edges, sprite);
+    group.add(mesh, edges, decal.group);
     this.root.add(group);
 
     this.planes.set(plane.id, {
@@ -276,9 +445,13 @@ export class XRWorldRenderer {
       group,
       mesh,
       edges,
-      labelSprite: sprite,
-      labelCanvas: canvas,
-      labelTexture: texture,
+      labelGroup: decal.group,
+      labelFrontMesh: decal.frontMesh,
+      labelBackMesh: decal.backMesh,
+      labelMaterial: decal.material,
+      labelAspect: decal.aspect,
+      labelCanvas: decal.canvas,
+      labelTexture: decal.texture,
       lastLabelText: labelText,
       usedFallbackRect,
     });
@@ -291,53 +464,107 @@ export class XRWorldRenderer {
     group.quaternion.set(rot[0] || 0, rot[1] || 0, rot[2] || 0, rot[3] ?? 1).normalize();
   }
 
-  private createLabelSprite(text: string): {
-    sprite: THREE.Sprite;
+  private applyLabelLayout(
+    labelGroup: THREE.Group,
+    frontMesh: THREE.Mesh,
+    backMesh: THREE.Mesh,
+    layout: SurfaceLabelLayout
+  ): void {
+    labelGroup.position.copy(layout.position);
+    labelGroup.rotation.set(0, 0, layout.rollZ);
+    frontMesh.scale.set(layout.width, layout.height, 1);
+    backMesh.scale.set(layout.width, layout.height, 1);
+  }
+
+  private buildLabelTexture(canvas: HTMLCanvasElement): THREE.CanvasTexture {
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = 8;
+    return texture;
+  }
+
+  private createLabelDecal(text: string): {
+    group: THREE.Group;
+    frontMesh: THREE.Mesh;
+    backMesh: THREE.Mesh;
+    material: THREE.MeshBasicMaterial;
+    aspect: number;
     canvas: HTMLCanvasElement | null;
     texture: THREE.CanvasTexture | null;
   } {
     let canvas: HTMLCanvasElement | null = null;
     let texture: THREE.CanvasTexture | null = null;
+    let aspect = estimateFallbackLabelAspect(text);
     if (typeof document !== "undefined") {
       canvas = document.createElement("canvas");
       canvas.width = 512;
-      canvas.height = 84;
-      if (drawSemanticBadgeCanvas(canvas, text)) {
-        texture = new THREE.CanvasTexture(canvas);
-        texture.colorSpace = THREE.SRGBColorSpace;
+      canvas.height = LABEL_CANVAS_HEIGHT;
+      const drawn = drawSemanticBadgeCanvas(canvas, text);
+      aspect = drawn.aspect;
+      if (drawn.ok) {
+        texture = this.buildLabelTexture(canvas);
       }
     }
     this.labelRedrawCount += 1;
 
-    const mat = new THREE.SpriteMaterial({
+    const material = new THREE.MeshBasicMaterial({
       map: texture,
       transparent: true,
-      depthTest: false,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.FrontSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     });
-    const sprite = new THREE.Sprite(mat);
-    sprite.renderOrder = 2;
-    sprite.scale.set(1.15, 0.19, 1);
-    return { sprite, canvas, texture };
+
+    const frontMesh = new THREE.Mesh(this.unitLabelGeometry, material);
+    frontMesh.position.set(0, 0, SURFACE_LABEL_OFFSET);
+    frontMesh.rotation.set(0, 0, 0);
+    frontMesh.renderOrder = 3;
+
+    const backMesh = new THREE.Mesh(this.unitLabelGeometry, material);
+    backMesh.position.set(0, 0, -SURFACE_LABEL_OFFSET);
+    backMesh.rotation.set(0, Math.PI, 0);
+    backMesh.renderOrder = 3;
+
+    const group = new THREE.Group();
+    group.add(frontMesh, backMesh);
+
+    return { group, frontMesh, backMesh, material, aspect, canvas, texture };
   }
 
-  private updateLabelSpriteText(entry: XRPlaneRenderEntry, nextText: string): void {
+  private updateLabelText(entry: XRPlaneRenderEntry, nextText: string): void {
     if (entry.lastLabelText === nextText) {
       return;
     }
     entry.lastLabelText = nextText;
     this.labelRedrawCount += 1;
-    if (entry.labelCanvas && entry.labelTexture) {
-      if (drawSemanticBadgeCanvas(entry.labelCanvas, nextText)) {
-        entry.labelTexture.needsUpdate = true;
+
+    if (entry.labelCanvas) {
+      const drawn = drawSemanticBadgeCanvas(entry.labelCanvas, nextText);
+      entry.labelAspect = drawn.aspect;
+      if (drawn.ok) {
+        if (drawn.resized || !entry.labelTexture) {
+          entry.labelTexture?.dispose();
+          const nextTexture = this.buildLabelTexture(entry.labelCanvas);
+          entry.labelTexture = nextTexture;
+          entry.labelMaterial.map = nextTexture;
+          entry.labelMaterial.needsUpdate = true;
+        } else {
+          entry.labelTexture.needsUpdate = true;
+        }
       }
+      return;
     }
+
+    entry.labelAspect = estimateFallbackLabelAspect(nextText);
   }
 
   private disposeEntry(entry: XRPlaneRenderEntry): void {
     entry.mesh.geometry.dispose();
     entry.edges.geometry.dispose();
-    const spriteMat = entry.labelSprite.material as THREE.SpriteMaterial;
-    spriteMat.map?.dispose();
-    spriteMat.dispose();
+    entry.labelMaterial.map?.dispose();
+    entry.labelMaterial.dispose();
   }
 }
