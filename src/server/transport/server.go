@@ -12,6 +12,7 @@ import (
 	"github.com/coder/websocket"
 
 	"vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/netutil"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -40,7 +41,11 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	cfg := s.core.Config()
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	lc := net.ListenConfig{
+		KeepAlive: 15 * time.Second,
+		Control:   netutil.LowLatencyControl,
+	}
+	ln, err := lc.Listen(ctx, "tcp", cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
@@ -153,6 +158,7 @@ func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
 	})
 	if err != nil {
 		return

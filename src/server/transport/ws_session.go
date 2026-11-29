@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"vrmlanserver/src/shared/protocol"
 )
 
 const (
@@ -17,25 +19,39 @@ const (
 	wsHandshakeTimeout = 10 * time.Second
 )
 
+type rtFrameKey struct {
+	playerID uint32
+	msgType  uint8
+}
+
 // wsSession wraps a single WebSocket connection and implements core.Sender
-// with separate queues for reliable signaling text and droppable realtime binary frames.
+// with separate queues for reliable signaling text, FIFO voice/misc binary frames,
+// and latest-wins conflated realtime Transform/VMC frames per remote player.
 type wsSession struct {
 	conn *websocket.Conn
 
 	textCh chan []byte
 	binCh  chan []byte
 
+	latestMu sync.Mutex
+	latestRT map[rtFrameKey][]byte
+	rtNotify chan struct{}
+
 	closeOnce sync.Once
 	done      chan struct{}
 }
 
 func newWSSession(conn *websocket.Conn) *wsSession {
-	conn.SetReadLimit(wsReadLimitBytes)
+	if conn != nil {
+		conn.SetReadLimit(wsReadLimitBytes)
+	}
 	return &wsSession{
-		conn:   conn,
-		textCh: make(chan []byte, wsTextQueueSize),
-		binCh:  make(chan []byte, wsBinaryQueueSize),
-		done:   make(chan struct{}),
+		conn:     conn,
+		textCh:   make(chan []byte, wsTextQueueSize),
+		binCh:    make(chan []byte, wsBinaryQueueSize),
+		latestRT: make(map[rtFrameKey][]byte),
+		rtNotify: make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 }
 
@@ -57,27 +73,85 @@ func (s *wsSession) SendBinary(data []byte) bool {
 	select {
 	case <-s.done:
 		return false
+	default:
+	}
+
+	if hdr, _, err := protocol.DecodeBinaryFrame(data); err == nil &&
+		(hdr.MsgType == protocol.MsgTransform || hdr.MsgType == protocol.MsgVMCOSC) {
+		key := rtFrameKey{playerID: hdr.PlayerID, msgType: hdr.MsgType}
+		s.latestMu.Lock()
+		s.latestRT[key] = data
+		s.latestMu.Unlock()
+		select {
+		case s.rtNotify <- struct{}{}:
+		default:
+		}
+		return true
+	}
+
+	select {
+	case <-s.done:
+		return false
 	case s.binCh <- data:
 		return true
 	default:
-		// Slow client protection: drop realtime frame instead of stalling room broadcast.
+		// Slow client protection: drop realtime voice/misc frame instead of stalling room broadcast.
 		return false
 	}
+}
+
+func (s *wsSession) takeLatestRT() [][]byte {
+	s.latestMu.Lock()
+	if len(s.latestRT) == 0 {
+		s.latestMu.Unlock()
+		return nil
+	}
+	batch := make([][]byte, 0, len(s.latestRT))
+	for k, frame := range s.latestRT {
+		batch = append(batch, frame)
+		delete(s.latestRT, k)
+	}
+	s.latestMu.Unlock()
+	return batch
 }
 
 func (s *wsSession) Close(reason string) error {
 	var err error
 	s.closeOnce.Do(func() {
 		close(s.done)
-		err = s.conn.Close(websocket.StatusNormalClosure, reason)
+		if s.conn != nil {
+			err = s.conn.Close(websocket.StatusNormalClosure, reason)
+		}
 	})
 	return err
 }
 
 func (s *wsSession) writeLoop(ctx context.Context) {
 	defer s.Close("write_loop_exit")
+	flushLatestRT := func() bool {
+		for {
+			batch := s.takeLatestRT()
+			if len(batch) == 0 {
+				return true
+			}
+			for _, frame := range batch {
+				// Keep reliable text signaling prioritized between batch writes.
+				select {
+				case data := <-s.textCh:
+					if err := s.writeFrame(ctx, websocket.MessageText, data); err != nil {
+						return false
+					}
+				default:
+				}
+				if err := s.writeFrame(ctx, websocket.MessageBinary, frame); err != nil {
+					return false
+				}
+			}
+		}
+	}
+
 	for {
-		// Prioritize reliable text signaling frames over realtime binary frames.
+		// 1. Prioritize reliable text signaling frames.
 		select {
 		case <-ctx.Done():
 			return
@@ -91,6 +165,25 @@ func (s *wsSession) writeLoop(ctx context.Context) {
 		default:
 		}
 
+		// 2. Drain FIFO audio/custom binary frames.
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.done:
+			return
+		case data := <-s.binCh:
+			if err := s.writeFrame(ctx, websocket.MessageBinary, data); err != nil {
+				return
+			}
+			continue
+		default:
+		}
+
+		// 3. Flush latest conflated Transform/VMC frames per peer.
+		if !flushLatestRT() {
+			return
+		}
+
 		select {
 		case <-ctx.Done():
 			return
@@ -102,6 +195,10 @@ func (s *wsSession) writeLoop(ctx context.Context) {
 			}
 		case data := <-s.binCh:
 			if err := s.writeFrame(ctx, websocket.MessageBinary, data); err != nil {
+				return
+			}
+		case <-s.rtNotify:
+			if !flushLatestRT() {
 				return
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
+	"vrmlanserver/src/shared/netutil"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -336,7 +338,19 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer dialCancel()
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	wsHTTPClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 15 * time.Second,
+				Control:   netutil.LowLatencyControl,
+			}).DialContext,
+		},
+	}
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPClient:      wsHTTPClient,
+		CompressionMode: websocket.CompressionDisabled,
+	})
 	if err != nil {
 		return protocol.WelcomeData{}, fmt.Errorf("dial %s: %w", wsURL, err)
 	}
