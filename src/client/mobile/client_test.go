@@ -17,22 +17,28 @@ import (
 )
 
 type testListener struct {
-	connectedCh     chan protocol.WelcomeData
-	disconnectedCh  chan string
-	playerJoinCh    chan protocol.PlayerState
-	playerLeaveCh   chan int64
-	avatarUpdatedCh chan protocol.AvatarUpdatedData
-	serverErrCh     chan string
+	connectedCh         chan protocol.WelcomeData
+	disconnectedCh      chan string
+	playerJoinCh        chan protocol.PlayerState
+	playerLeaveCh       chan int64
+	avatarUpdatedCh     chan protocol.AvatarUpdatedData
+	seatUpdatedCh       chan protocol.SeatUpdatedData
+	roomSwitchedCh      chan protocol.RoomSwitchedData
+	roomLayoutUpdatedCh chan protocol.RoomLayoutUpdatedData
+	serverErrCh         chan string
 }
 
 func newTestListener() *testListener {
 	return &testListener{
-		connectedCh:     make(chan protocol.WelcomeData, 4),
-		disconnectedCh:  make(chan string, 4),
-		playerJoinCh:    make(chan protocol.PlayerState, 4),
-		playerLeaveCh:   make(chan int64, 4),
-		avatarUpdatedCh: make(chan protocol.AvatarUpdatedData, 4),
-		serverErrCh:     make(chan string, 4),
+		connectedCh:         make(chan protocol.WelcomeData, 4),
+		disconnectedCh:      make(chan string, 4),
+		playerJoinCh:        make(chan protocol.PlayerState, 4),
+		playerLeaveCh:       make(chan int64, 4),
+		avatarUpdatedCh:     make(chan protocol.AvatarUpdatedData, 4),
+		seatUpdatedCh:       make(chan protocol.SeatUpdatedData, 8),
+		roomSwitchedCh:      make(chan protocol.RoomSwitchedData, 4),
+		roomLayoutUpdatedCh: make(chan protocol.RoomLayoutUpdatedData, 4),
+		serverErrCh:         make(chan string, 4),
 	}
 }
 
@@ -62,6 +68,27 @@ func (l *testListener) OnAvatarUpdated(eventJSON string) {
 	var ev protocol.AvatarUpdatedData
 	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
 		l.avatarUpdatedCh <- ev
+	}
+}
+
+func (l *testListener) OnSeatUpdated(eventJSON string) {
+	var ev protocol.SeatUpdatedData
+	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
+		l.seatUpdatedCh <- ev
+	}
+}
+
+func (l *testListener) OnRoomSwitched(eventJSON string) {
+	var ev protocol.RoomSwitchedData
+	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
+		l.roomSwitchedCh <- ev
+	}
+}
+
+func (l *testListener) OnRoomLayoutUpdated(eventJSON string) {
+	var ev protocol.RoomLayoutUpdatedData
+	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
+		l.roomLayoutUpdatedCh <- ev
 	}
 }
 
@@ -248,6 +275,30 @@ func TestMobileClientEndToEnd(t *testing.T) {
 	gotBlob, err := os.ReadFile(localPlainPath)
 	if err != nil || !bytes.Equal(gotBlob, blobData) {
 		t.Fatalf("EnsurePlainAvatarFile content mismatch: err=%v len=%d", err, len(gotBlob))
+	}
+
+	// Seat selection round-trip
+	if err := m1.SelectSeat(3); err != nil {
+		t.Fatalf("m1 SelectSeat(3): %v", err)
+	}
+	for _, pair := range []struct {
+		name string
+		ch   <-chan protocol.SeatUpdatedData
+	}{
+		{"m1", l1.seatUpdatedCh},
+		{"m2", l2.seatUpdatedCh},
+	} {
+		select {
+		case seatEv := <-pair.ch:
+			if seatEv.SeatIndex != 3 {
+				t.Fatalf("%s expected SeatIndex=3, got %d", pair.name, seatEv.SeatIndex)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s OnSeatUpdated", pair.name)
+		}
+	}
+	if m1.SeatIndex() != 3 {
+		t.Fatalf("expected m1.SeatIndex()=3, got %d", m1.SeatIndex())
 	}
 
 	m2.Disconnect()

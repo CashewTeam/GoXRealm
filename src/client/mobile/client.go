@@ -27,6 +27,9 @@ type ClientListener interface {
 	OnPlayerJoin(playerJSON string)
 	OnPlayerLeave(playerID int64, reason string)
 	OnAvatarUpdated(eventJSON string)
+	OnSeatUpdated(eventJSON string)
+	OnRoomSwitched(eventJSON string)
+	OnRoomLayoutUpdated(eventJSON string)
 	OnServerError(code string, message string)
 }
 
@@ -85,6 +88,33 @@ func NewMobileClient() *MobileClient {
 			}
 			if b, err := json.Marshal(ev); err == nil {
 				l.OnAvatarUpdated(string(b))
+			}
+		},
+		OnSeatUpdated: func(ev protocol.SeatUpdatedData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnSeatUpdated(string(b))
+			}
+		},
+		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnRoomSwitched(string(b))
+			}
+		},
+		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnRoomLayoutUpdated(string(b))
 			}
 		},
 		OnServerError: func(ev protocol.ErrorData) {
@@ -191,6 +221,15 @@ func (m *MobileClient) PlayerUUID() string {
 
 func (m *MobileClient) RTTMs() int64 {
 	return m.core.RTTMs()
+}
+
+func (m *MobileClient) SeatIndex() int {
+	return m.core.SeatIndex()
+}
+
+// SelectSeat requests the server to move the local player to seatIndex (>= 1).
+func (m *MobileClient) SelectSeat(seatIndex int) error {
+	return m.core.SelectSeat(seatIndex)
 }
 
 // GetRoomInfoJSON returns the current room metadata serialized as JSON.
