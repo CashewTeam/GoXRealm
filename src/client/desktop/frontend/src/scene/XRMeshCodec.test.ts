@@ -89,4 +89,66 @@ describe("XRMeshCodec", () => {
     expect(clusters[0].area).toBeGreaterThan(1.2);
     expect(clusters[0].centroid.y).toBeCloseTo(0.75, 3);
   });
+
+  test("separates side-by-side monitors, gapped tables, and perpendicular walls", () => {
+    const screenId = xrSemanticId("SCREEN");
+    const tableId = xrSemanticId("TABLE");
+    const wallId = xrSemanticId("WALL");
+
+    // Two 0.60m x 0.35m (0.21m2) screens separated by a 0.15m horizontal gap
+    const screensPayload = encodeXRMeshPayload(
+      [
+        -750, 900, 0, -150, 900, 0, -150, 1250, 0, -750, 1250, 0, // left monitor (x in [-0.75, -0.15])
+        0, 900, 0, 600, 900, 0, 600, 1250, 0, 0, 1250, 0, // right monitor (x in [0.00, 0.60], gap = 0.15m)
+      ],
+      [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+      [screenId, screenId, screenId, screenId, screenId, screenId, screenId, screenId]
+    );
+
+    // Two 0.8m x 0.6m tables separated by a 0.3m aisle (gap = 0.3m > 0.12m)
+    const tablesPayload = encodeXRMeshPayload(
+      [
+        -1100, 750, -300, -300, 750, -300, -300, 750, 300, -1100, 750, 300,
+        0, 750, -300, 800, 750, -300, 800, 750, 300, 0, 750, 300,
+      ],
+      [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+      [tableId, tableId, tableId, tableId, tableId, tableId, tableId, tableId]
+    );
+
+    // Two 90-degree perpendicular walls meeting at corner (0, y, 0)
+    const wallsPayload = encodeXRMeshPayload(
+      [
+        0, 0, 0, 2000, 0, 0, 2000, 2000, 0, 0, 2000, 0, // normal +Z
+        0, 0, 0, 0, 0, 2000, 0, 2000, 2000, 0, 2000, 0, // normal -X/+X perpendicular
+      ],
+      [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+      [wallId, wallId, wallId, wallId, wallId, wallId, wallId, wallId]
+    );
+
+    const clusters = clusterMeshSemanticLabels(
+      [
+        {
+          chunk: { id: "s", transform: { pos: [0, 0, 0], rot: [0, 0, 0, 1] }, payloadB64: screensPayload },
+          decoded: decodeXRMeshPayload(screensPayload)!,
+        },
+        {
+          chunk: { id: "t", transform: { pos: [0, 0, 0], rot: [0, 0, 0, 1] }, payloadB64: tablesPayload },
+          decoded: decodeXRMeshPayload(tablesPayload)!,
+        },
+        {
+          chunk: { id: "w", transform: { pos: [0, 0, 0], rot: [0, 0, 0, 1] }, payloadB64: wallsPayload },
+          decoded: decodeXRMeshPayload(wallsPayload)!,
+        },
+      ],
+      0.25
+    );
+
+    const screenClusters = clusters.filter((c) => c.semantics === "SCREEN");
+    const tableClusters = clusters.filter((c) => c.semantics === "TABLE");
+    const wallClusters = clusters.filter((c) => c.semantics === "WALL");
+
+    expect(screenClusters.length).toBe(2);
+    expect(tableClusters.length).toBe(2);
+    expect(wallClusters.length).toBe(2);
+  });
 });

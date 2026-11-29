@@ -224,18 +224,14 @@ export function resolveTriangleSemanticId(s0: number, s1: number, s2: number): n
   return s2;
 }
 
-interface VoxelAccumulator {
-  semId: number;
-  ix: number;
-  iy: number;
-  iz: number;
+interface TriSample {
   area: number;
-  centroidSumX: number;
-  centroidSumY: number;
-  centroidSumZ: number;
-  normalSumX: number;
-  normalSumY: number;
-  normalSumZ: number;
+  cx: number;
+  cy: number;
+  cz: number;
+  nx: number;
+  ny: number;
+  nz: number;
   minX: number;
   maxX: number;
   minY: number;
@@ -244,13 +240,102 @@ interface VoxelAccumulator {
   maxZ: number;
 }
 
-const CLUSTER_VOXEL_SIZE = 0.8;
+interface SemanticClusterRule {
+  maxGap: number;
+  cellSize: number;
+  minNormalDot: number;
+  minAreaM2: number;
+}
+
+interface CellClusterEntry {
+  root: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+const MAX_CELL_SPAN_PER_AXIS = 24;
+
+function getSemanticClusterRule(semId: number, defaultMinAreaM2: number): SemanticClusterRule {
+  switch (semId) {
+    case 17: // SCREEN
+      return {
+        maxGap: 0.08,
+        cellSize: 0.16,
+        minNormalDot: -1,
+        minAreaM2: Math.min(defaultMinAreaM2, 0.08),
+      };
+    case 23: // WALL_ART
+      return {
+        maxGap: 0.08,
+        cellSize: 0.16,
+        minNormalDot: -1,
+        minAreaM2: Math.min(defaultMinAreaM2, 0.1),
+      };
+    case 9: // CHAIR
+      return {
+        maxGap: 0.1,
+        cellSize: 0.2,
+        minNormalDot: -1,
+        minAreaM2: Math.min(defaultMinAreaM2, 0.15),
+      };
+    case 1: // FLOOR
+    case 2: // CEILING
+      return {
+        maxGap: 0.25,
+        cellSize: 0.5,
+        minNormalDot: 0.5,
+        minAreaM2: defaultMinAreaM2,
+      };
+    case 3: // WALL
+    case 18: // VIRTUAL_WALL
+      return {
+        maxGap: 0.25,
+        cellSize: 0.5,
+        minNormalDot: 0.55,
+        minAreaM2: defaultMinAreaM2,
+      };
+    default:
+      return {
+        maxGap: 0.12,
+        cellSize: 0.24,
+        minNormalDot: -1,
+        minAreaM2: defaultMinAreaM2,
+      };
+  }
+}
+
+function aabbGapSq(
+  aMinX: number,
+  aMaxX: number,
+  aMinY: number,
+  aMaxY: number,
+  aMinZ: number,
+  aMaxZ: number,
+  bMinX: number,
+  bMaxX: number,
+  bMinY: number,
+  bMaxY: number,
+  bMinZ: number,
+  bMaxZ: number
+): number {
+  const gx = Math.max(0, aMinX - bMaxX, bMinX - aMaxX);
+  const gy = Math.max(0, aMinY - bMaxY, bMinY - aMaxY);
+  const gz = Math.max(0, aMinZ - bMaxZ, bMinZ - aMaxZ);
+  return gx * gx + gy * gy + gz * gz;
+}
 
 export function clusterMeshSemanticLabels(
   chunks: Iterable<{ chunk: XRMeshChunkData; decoded: DecodedXRMeshPayload }>,
   minAreaM2 = 0.25
 ): MeshSemanticCluster[] {
-  const voxels = new Map<string, VoxelAccumulator>();
+  const bySem = new Map<number, TriSample[]>();
   const pos = new THREE.Vector3();
   const quat = new THREE.Quaternion();
   const scale = new THREE.Vector3(1, 1, 1);
@@ -289,32 +374,205 @@ export function clusterMeshSemanticLabels(
       const area = crossLen * 0.5;
       if (area < 1e-6) continue;
 
-      const nx = cross.x / crossLen;
-      const ny = cross.y / crossLen;
-      const nz = cross.z / crossLen;
-      const cx = (va.x + vb.x + vc.x) / 3;
-      const cy = (va.y + vb.y + vc.y) / 3;
-      const cz = (va.z + vb.z + vc.z) / 3;
+      let group = bySem.get(semId);
+      if (!group) {
+        group = [];
+        bySem.set(semId, group);
+      }
+      group.push({
+        area,
+        cx: (va.x + vb.x + vc.x) / 3,
+        cy: (va.y + vb.y + vc.y) / 3,
+        cz: (va.z + vb.z + vc.z) / 3,
+        nx: cross.x / crossLen,
+        ny: cross.y / crossLen,
+        nz: cross.z / crossLen,
+        minX: Math.min(va.x, vb.x, vc.x),
+        maxX: Math.max(va.x, vb.x, vc.x),
+        minY: Math.min(va.y, vb.y, vc.y),
+        maxY: Math.max(va.y, vb.y, vc.y),
+        minZ: Math.min(va.z, vb.z, vc.z),
+        maxZ: Math.max(va.z, vb.z, vc.z),
+      });
+    }
+  }
 
-      const ix = Math.floor(cx / CLUSTER_VOXEL_SIZE);
-      const iy = Math.floor(cy / CLUSTER_VOXEL_SIZE);
-      const iz = Math.floor(cz / CLUSTER_VOXEL_SIZE);
-      const key = `${semId}:${ix}:${iy}:${iz}`;
+  const clusters: MeshSemanticCluster[] = [];
 
-      let acc = voxels.get(key);
-      if (!acc) {
-        acc = {
-          semId,
-          ix,
-          iy,
-          iz,
+  for (const [semId, tris] of bySem) {
+    const count = tris.length;
+    if (count === 0) continue;
+
+    const rule = getSemanticClusterRule(semId, minAreaM2);
+    const maxGapSq = rule.maxGap * rule.maxGap;
+    const halfGap = rule.maxGap * 0.5;
+
+    const parent = new Int32Array(count);
+    for (let i = 0; i < count; i++) parent[i] = i;
+
+    const find = (x: number): number => {
+      let cur = x;
+      while (parent[cur] !== cur) {
+        parent[cur] = parent[parent[cur]];
+        cur = parent[cur];
+      }
+      return cur;
+    };
+
+    const cells = new Map<string, CellClusterEntry[]>();
+
+    for (let idx = 0; idx < count; idx++) {
+      const tri = tris[idx];
+      let ix0 = Math.floor((tri.minX - halfGap) / rule.cellSize);
+      let ix1 = Math.floor((tri.maxX + halfGap) / rule.cellSize);
+      let iy0 = Math.floor((tri.minY - halfGap) / rule.cellSize);
+      let iy1 = Math.floor((tri.maxY + halfGap) / rule.cellSize);
+      let iz0 = Math.floor((tri.minZ - halfGap) / rule.cellSize);
+      let iz1 = Math.floor((tri.maxZ + halfGap) / rule.cellSize);
+      if (ix1 - ix0 >= MAX_CELL_SPAN_PER_AXIS) {
+        const mid = Math.floor(tri.cx / rule.cellSize);
+        ix0 = mid - 12;
+        ix1 = mid + 11;
+      }
+      if (iy1 - iy0 >= MAX_CELL_SPAN_PER_AXIS) {
+        const mid = Math.floor(tri.cy / rule.cellSize);
+        iy0 = mid - 12;
+        iy1 = mid + 11;
+      }
+      if (iz1 - iz0 >= MAX_CELL_SPAN_PER_AXIS) {
+        const mid = Math.floor(tri.cz / rule.cellSize);
+        iz0 = mid - 12;
+        iz1 = mid + 11;
+      }
+
+      for (let ix = ix0; ix <= ix1; ix++) {
+        for (let iy = iy0; iy <= iy1; iy++) {
+          for (let iz = iz0; iz <= iz1; iz++) {
+            const key = `${ix}:${iy}:${iz}`;
+            let bucket = cells.get(key);
+            if (!bucket) {
+              bucket = [
+                {
+                  root: find(idx),
+                  minX: tri.minX,
+                  maxX: tri.maxX,
+                  minY: tri.minY,
+                  maxY: tri.maxY,
+                  minZ: tri.minZ,
+                  maxZ: tri.maxZ,
+                  nx: tri.nx,
+                  ny: tri.ny,
+                  nz: tri.nz,
+                },
+              ];
+              cells.set(key, bucket);
+              continue;
+            }
+
+            let curRoot = find(idx);
+            let mergedEntry: CellClusterEntry | null = null;
+            for (let b = bucket.length - 1; b >= 0; b--) {
+              const entry = bucket[b];
+              const entryRoot = find(entry.root);
+              entry.root = entryRoot;
+
+              const gapSq = aabbGapSq(
+                tri.minX,
+                tri.maxX,
+                tri.minY,
+                tri.maxY,
+                tri.minZ,
+                tri.maxZ,
+                entry.minX,
+                entry.maxX,
+                entry.minY,
+                entry.maxY,
+                entry.minZ,
+                entry.maxZ
+              );
+              if (gapSq > maxGapSq) continue;
+              if (rule.minNormalDot > -1) {
+                const dot = tri.nx * entry.nx + tri.ny * entry.ny + tri.nz * entry.nz;
+                if (dot < rule.minNormalDot) continue;
+              }
+
+              if (entryRoot !== curRoot) {
+                const keep = Math.min(entryRoot, curRoot);
+                const drop = Math.max(entryRoot, curRoot);
+                parent[drop] = keep;
+                curRoot = keep;
+              }
+
+              if (!mergedEntry) {
+                entry.root = curRoot;
+                entry.minX = Math.min(entry.minX, tri.minX);
+                entry.maxX = Math.max(entry.maxX, tri.maxX);
+                entry.minY = Math.min(entry.minY, tri.minY);
+                entry.maxY = Math.max(entry.maxY, tri.maxY);
+                entry.minZ = Math.min(entry.minZ, tri.minZ);
+                entry.maxZ = Math.max(entry.maxZ, tri.maxZ);
+                mergedEntry = entry;
+              } else {
+                mergedEntry.root = curRoot;
+                mergedEntry.minX = Math.min(mergedEntry.minX, entry.minX);
+                mergedEntry.maxX = Math.max(mergedEntry.maxX, entry.maxX);
+                mergedEntry.minY = Math.min(mergedEntry.minY, entry.minY);
+                mergedEntry.maxY = Math.max(mergedEntry.maxY, entry.maxY);
+                mergedEntry.minZ = Math.min(mergedEntry.minZ, entry.minZ);
+                mergedEntry.maxZ = Math.max(mergedEntry.maxZ, entry.maxZ);
+                bucket.splice(b, 1);
+              }
+            }
+
+            if (!mergedEntry) {
+              bucket.push({
+                root: curRoot,
+                minX: tri.minX,
+                maxX: tri.maxX,
+                minY: tri.minY,
+                maxY: tri.maxY,
+                minZ: tri.minZ,
+                maxZ: tri.maxZ,
+                nx: tri.nx,
+                ny: tri.ny,
+                nz: tri.nz,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    interface ComponentAgg {
+      area: number;
+      cSumX: number;
+      cSumY: number;
+      cSumZ: number;
+      nSumX: number;
+      nSumY: number;
+      nSumZ: number;
+      minX: number;
+      maxX: number;
+      minY: number;
+      maxY: number;
+      minZ: number;
+      maxZ: number;
+    }
+
+    const comps = new Map<number, ComponentAgg>();
+    for (let i = 0; i < count; i++) {
+      const root = find(i);
+      const tri = tris[i];
+      let agg = comps.get(root);
+      if (!agg) {
+        agg = {
           area: 0,
-          centroidSumX: 0,
-          centroidSumY: 0,
-          centroidSumZ: 0,
-          normalSumX: 0,
-          normalSumY: 0,
-          normalSumZ: 0,
+          cSumX: 0,
+          cSumY: 0,
+          cSumZ: 0,
+          nSumX: 0,
+          nSumY: 0,
+          nSumZ: 0,
           minX: Infinity,
           maxX: -Infinity,
           minY: Infinity,
@@ -322,114 +580,62 @@ export function clusterMeshSemanticLabels(
           minZ: Infinity,
           maxZ: -Infinity,
         };
-        voxels.set(key, acc);
+        comps.set(root, agg);
       }
-      acc.area += area;
-      acc.centroidSumX += cx * area;
-      acc.centroidSumY += cy * area;
-      acc.centroidSumZ += cz * area;
-      acc.normalSumX += nx * area;
-      acc.normalSumY += ny * area;
-      acc.normalSumZ += nz * area;
-      acc.minX = Math.min(acc.minX, va.x, vb.x, vc.x);
-      acc.maxX = Math.max(acc.maxX, va.x, vb.x, vc.x);
-      acc.minY = Math.min(acc.minY, va.y, vb.y, vc.y);
-      acc.maxY = Math.max(acc.maxY, va.y, vb.y, vc.y);
-      acc.minZ = Math.min(acc.minZ, va.z, vb.z, vc.z);
-      acc.maxZ = Math.max(acc.maxZ, va.z, vb.z, vc.z);
+      agg.area += tri.area;
+      agg.cSumX += tri.cx * tri.area;
+      agg.cSumY += tri.cy * tri.area;
+      agg.cSumZ += tri.cz * tri.area;
+      agg.nSumX += tri.nx * tri.area;
+      agg.nSumY += tri.ny * tri.area;
+      agg.nSumZ += tri.nz * tri.area;
+      if (tri.minX < agg.minX) agg.minX = tri.minX;
+      if (tri.maxX > agg.maxX) agg.maxX = tri.maxX;
+      if (tri.minY < agg.minY) agg.minY = tri.minY;
+      if (tri.maxY > agg.maxY) agg.maxY = tri.maxY;
+      if (tri.minZ < agg.minZ) agg.minZ = tri.minZ;
+      if (tri.maxZ > agg.maxZ) agg.maxZ = tri.maxZ;
     }
-  }
 
-  const visited = new Set<string>();
-  const clusters: MeshSemanticCluster[] = [];
+    for (const agg of comps.values()) {
+      if (agg.area < rule.minAreaM2) continue;
 
-  for (const [startKey, startVoxel] of voxels) {
-    if (visited.has(startKey)) continue;
-    visited.add(startKey);
-    const queue: VoxelAccumulator[] = [startVoxel];
+      const cx = agg.cSumX / agg.area;
+      const cy = agg.cSumY / agg.area;
+      const cz = agg.cSumZ / agg.area;
 
-    let totalArea = 0;
-    let cSumX = 0;
-    let cSumY = 0;
-    let cSumZ = 0;
-    let nSumX = 0;
-    let nSumY = 0;
-    let nSumZ = 0;
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    let bestKey = startKey;
-
-    for (let head = 0; head < queue.length; head++) {
-      const cur = queue[head];
-      if (cur.ix + ":" + cur.iy + ":" + cur.iz < bestKey) {
-        bestKey = `${cur.semId}:${cur.ix}:${cur.iy}:${cur.iz}`;
+      const normal = new THREE.Vector3(agg.nSumX, agg.nSumY, agg.nSumZ);
+      if (normal.lengthSq() < 1e-6) {
+        normal.set(0, 1, 0);
+      } else {
+        normal.normalize();
       }
-      totalArea += cur.area;
-      cSumX += cur.centroidSumX;
-      cSumY += cur.centroidSumY;
-      cSumZ += cur.centroidSumZ;
-      nSumX += cur.normalSumX;
-      nSumY += cur.normalSumY;
-      nSumZ += cur.normalSumZ;
-      if (cur.minX < minX) minX = cur.minX;
-      if (cur.maxX > maxX) maxX = cur.maxX;
-      if (cur.minY < minY) minY = cur.minY;
-      if (cur.maxY > maxY) maxY = cur.maxY;
-      if (cur.minZ < minZ) minZ = cur.minZ;
-      if (cur.maxZ > maxZ) maxZ = cur.maxZ;
 
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dz = -1; dz <= 1; dz++) {
-            if (dx === 0 && dy === 0 && dz === 0) continue;
-            const nKey = `${cur.semId}:${cur.ix + dx}:${cur.iy + dy}:${cur.iz + dz}`;
-            if (visited.has(nKey)) continue;
-            const neighbor = voxels.get(nKey);
-            if (neighbor) {
-              visited.add(nKey);
-              queue.push(neighbor);
-            }
-          }
-        }
+      const spanX = Math.max(0.1, agg.maxX - agg.minX);
+      const spanY = Math.max(0.1, agg.maxY - agg.minY);
+      const spanZ = Math.max(0.1, agg.maxZ - agg.minZ);
+      let sizeW: number;
+      let sizeH: number;
+      if (Math.abs(normal.y) < 0.85) {
+        sizeW = Math.max(0.2, Math.hypot(spanX, spanZ));
+        sizeH = Math.max(0.2, spanY);
+      } else {
+        sizeW = Math.max(0.2, Math.max(spanX, spanZ));
+        sizeH = Math.max(0.2, Math.min(spanX, spanZ));
       }
+
+      const key = `${semId}:${Math.round(cx * 20)}:${Math.round(cy * 20)}:${Math.round(cz * 20)}`;
+      clusters.push({
+        key,
+        semanticId: semId,
+        semantics: xrSemanticCode(semId),
+        area: agg.area,
+        centroid: new THREE.Vector3(cx, cy, cz),
+        normal,
+        sizeW,
+        sizeH,
+      });
     }
-
-    if (totalArea < minAreaM2) continue;
-
-    const normal = new THREE.Vector3(nSumX, nSumY, nSumZ);
-    if (normal.lengthSq() < 1e-6) {
-      normal.set(0, 1, 0);
-    } else {
-      normal.normalize();
-    }
-
-    const spanX = Math.max(0.1, maxX - minX);
-    const spanY = Math.max(0.1, maxY - minY);
-    const spanZ = Math.max(0.1, maxZ - minZ);
-    let sizeW: number;
-    let sizeH: number;
-    if (Math.abs(normal.y) < 0.85) {
-      sizeW = Math.max(0.2, Math.hypot(spanX, spanZ));
-      sizeH = Math.max(0.2, spanY);
-    } else {
-      sizeW = Math.max(0.2, Math.max(spanX, spanZ));
-      sizeH = Math.max(0.2, Math.min(spanX, spanZ));
-    }
-
-    clusters.push({
-      key: bestKey,
-      semanticId: startVoxel.semId,
-      semantics: xrSemanticCode(startVoxel.semId),
-      area: totalArea,
-      centroid: new THREE.Vector3(cSumX / totalArea, cSumY / totalArea, cSumZ / totalArea),
-      normal,
-      sizeW,
-      sizeH,
-    });
   }
 
   clusters.sort((a, b) => b.area - a.area || a.key.localeCompare(b.key));
