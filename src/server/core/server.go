@@ -803,9 +803,15 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "INVALID_WORLD_SYNC", "invalid xr_world_sync payload")
 			return
 		}
-		normalized, accepted := room.ApplyXRWorldSync(player.ID, req)
+		room.worldSyncMu.Lock()
+		defer room.worldSyncMu.Unlock()
+		normalized, accepted, stats := room.ApplyXRWorldSyncWithStats(player.ID, req)
 		if !accepted {
 			return
+		}
+		if stats.DroppedInvalid > 0 || stats.DroppedCapacity > 0 {
+			s.events.Publish(LevelWarn, "world", fmt.Sprintf("room #%d xr_world_sync dropped chunks (invalid=%d, capacity=%d, cached=%d/%d)",
+				room.ID, stats.DroppedInvalid, stats.DroppedCapacity, stats.CachedCount, protocol.MaxXRMeshChunksPerRoom))
 		}
 		if len(normalized.MeshUpserts) == 0 && len(normalized.MeshRemoved) == 0 && !normalized.Reset {
 			return
@@ -824,15 +830,19 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "INVALID_WORLD_SUBSCRIBE", "invalid world_subscribe payload")
 			return
 		}
-		player.SetWorldSubscribed(req.Subscribed)
-		if req.Subscribed && room != nil {
-			wt, rev, meshes := room.SnapshotXRWorld()
-			if wt == protocol.WorldTypeXR && len(meshes) > 0 {
-				batches := protocol.BuildXRMeshSyncBatches(room.ID, rev, meshes, protocol.MaxXRWorldSyncBatchBytes)
-				for _, batch := range batches {
-					if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batch); err == nil {
-						s.sendText(player, out)
-					}
+		if !req.Subscribed || room == nil {
+			player.SetWorldSubscribed(req.Subscribed)
+			return
+		}
+		room.worldSyncMu.Lock()
+		defer room.worldSyncMu.Unlock()
+		player.SetWorldSubscribed(true)
+		wt, rev, meshes := room.SnapshotXRWorld()
+		if wt == protocol.WorldTypeXR && len(meshes) > 0 {
+			batches := protocol.BuildXRMeshSyncBatches(room.ID, rev, meshes, protocol.MaxXRWorldSyncBatchBytes)
+			for _, batch := range batches {
+				if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batch); err == nil {
+					s.sendText(player, out)
 				}
 			}
 		}

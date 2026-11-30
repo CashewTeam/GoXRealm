@@ -2,8 +2,8 @@ import * as THREE from "three";
 import { unzlibSync, zlibSync } from "three/examples/jsm/libs/fflate.module.js";
 import { XRMeshChunkData } from "../bridge/protocol";
 
-export const XR_MESH_MAX_VERTICES = 8192;
-export const XR_MESH_MAX_INDICES = 49152;
+export const XR_MESH_MAX_VERTICES = 16384;
+export const XR_MESH_MAX_INDICES = 98304;
 export const XR_MESH_BINARY_HEADER_BYTES = 7;
 export const XR_MESH_FLAG_HAS_SEMANTICS = 0x01;
 export const XR_MESH_FLAG_ZLIB = 0x02;

@@ -33,6 +33,7 @@ type Room struct {
 	worldAssetHash string
 	worldRevision  uint64
 	xrMeshes       map[string]protocol.XRMeshChunkData
+	worldSyncMu    sync.Mutex // serializes XR mesh mutations, snapshots, and outbound batch ordering
 	players        map[uint32]*Player
 	seats          map[int]uint32 // 1-based SeatIndex -> PlayerID
 }
@@ -291,14 +292,26 @@ func cleanTrimmedIDs[V any](ids []string, target map[string]V) []string {
 	return cleaned
 }
 
+type XRWorldSyncApplyStats struct {
+	DroppedInvalid  int
+	DroppedCapacity int
+	CachedCount     int
+}
+
 func (r *Room) ApplyXRWorldSync(ownerID uint32, sync protocol.XRWorldSyncData) (protocol.XRWorldSyncData, bool) {
+	out, accepted, _ := r.ApplyXRWorldSyncWithStats(ownerID, sync)
+	return out, accepted
+}
+
+func (r *Room) ApplyXRWorldSyncWithStats(ownerID uint32, sync protocol.XRWorldSyncData) (protocol.XRWorldSyncData, bool, XRWorldSyncApplyStats) {
+	var stats XRWorldSyncApplyStats
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.worldType != protocol.WorldTypeXR || r.worldOwnerID == 0 || r.worldOwnerID != ownerID {
-		return protocol.XRWorldSyncData{}, false
+		return protocol.XRWorldSyncData{}, false, stats
 	}
 	if sync.Revision > 0 && sync.Revision < r.worldRevision {
-		return protocol.XRWorldSyncData{}, false
+		return protocol.XRWorldSyncData{}, false, stats
 	}
 	if sync.Revision > 0 {
 		r.worldRevision = sync.Revision
@@ -317,22 +330,25 @@ func (r *Room) ApplyXRWorldSync(ownerID uint32, sync protocol.XRWorldSyncData) (
 		for _, raw := range sync.MeshUpserts {
 			chunk, ok := protocol.SanitizeXRMeshChunk(raw)
 			if !ok {
+				stats.DroppedInvalid++
 				continue
 			}
 			if _, exists := r.xrMeshes[chunk.ID]; !exists && len(r.xrMeshes) >= protocol.MaxXRMeshChunksPerRoom {
+				stats.DroppedCapacity++
 				continue
 			}
 			r.xrMeshes[chunk.ID] = chunk
 			cleanedUpserts = append(cleanedUpserts, chunk)
 		}
 	}
+	stats.CachedCount = len(r.xrMeshes)
 	return protocol.XRWorldSyncData{
 		RoomID:      r.ID,
 		Revision:    sync.Revision,
 		Reset:       sync.Reset,
 		MeshUpserts: cleanedUpserts,
 		MeshRemoved: cleanedRemoved,
-	}, true
+	}, true, stats
 }
 
 func (r *Room) SnapshotXRWorld() (protocol.RoomWorldType, uint64, []protocol.XRMeshChunkData) {

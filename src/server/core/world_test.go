@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
+	"sync"
 	"testing"
 
 	"vrmlanserver/src/shared/protocol"
@@ -527,5 +529,155 @@ func TestXRMeshModeSyncModeSwitchAndLateReplay(t *testing.T) {
 	wt, _, meshes := srv.rooms[0].SnapshotXRWorld()
 	if wt != protocol.WorldTypeDefault || len(meshes) != 0 {
 		t.Fatalf("expected default worldType and cleared meshes, got wt=%v meshes=%d", wt, len(meshes))
+	}
+}
+
+func TestXRWorldCachesOver256ChunksAndReplaysContiguouslyUnderConcurrency(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	ownerUUID := "00000000-0000-4000-8000-000000000201"
+	viewerUUID := "00000000-0000-4000-8000-000000000202"
+	cfg.AdminUUIDs = []string{ownerUUID}
+	srv := NewServer(cfg)
+
+	ownerSender := &mockSender{}
+	owner, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            ownerUUID,
+		Name:            "XROwner",
+		ClientType:      protocol.ClientTypeXR,
+	}, ownerSender)
+	if err != nil {
+		t.Fatalf("register owner: %v", err)
+	}
+
+	takeoverRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 1, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+	})
+	srv.HandleTextMessage(owner.ID, takeoverRaw)
+
+	// Build a chunk payload large enough (~3.5 KB each) so 300 chunks require multiple 256 KB replay batches.
+	const vertsPerChunk = 120
+	vertsMm := make([]int16, vertsPerChunk*3)
+	for i := 0; i < vertsPerChunk; i++ {
+		vertsMm[i*3] = int16((i * 37) % 900)
+		vertsMm[i*3+1] = int16((i * 53) % 900)
+		vertsMm[i*3+2] = int16((i * 71) % 900)
+	}
+	indices := make([]uint16, 0, (vertsPerChunk-2)*3)
+	semantics := make([]uint8, vertsPerChunk)
+	for i := 0; i+2 < vertsPerChunk; i++ {
+		indices = append(indices, uint16(i), uint16(i+1), uint16(i+2))
+		semantics[i] = uint8((i % 10) + 1)
+	}
+	chunkPayload, err := protocol.EncodeXRMeshPayload(vertsMm, indices, semantics)
+	if err != nil {
+		t.Fatalf("encode chunk: %v", err)
+	}
+
+	const totalInitialChunks = 300
+	chunks := make([]protocol.XRMeshChunkData, 0, totalInitialChunks)
+	for i := 0; i < totalInitialChunks; i++ {
+		chunks = append(chunks, protocol.XRMeshChunkData{
+			ID:         fmt.Sprintf("chunk-%04d", i),
+			Bounds:     [3]float32{1, 1, 0.2},
+			PayloadB64: chunkPayload,
+		})
+	}
+	batches := protocol.BuildXRMeshSyncBatches(1, 1, chunks, 64*1024)
+	if len(batches) < 2 {
+		t.Fatalf("expected multi-batch upload, got %d batches", len(batches))
+	}
+	for _, b := range batches {
+		raw, _ := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 2, b)
+		srv.HandleTextMessage(owner.ID, raw)
+	}
+
+	_, _, cached := srv.rooms[0].SnapshotXRWorld()
+	if len(cached) != totalInitialChunks {
+		t.Fatalf("expected %d cached chunks (>256), got %d", totalInitialChunks, len(cached))
+	}
+
+	viewerSender := &mockSender{}
+	viewer, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            viewerUUID,
+		Name:            "Viewer",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, viewerSender)
+	if err != nil {
+		t.Fatalf("register viewer: %v", err)
+	}
+	clearTexts(viewerSender)
+
+	subRaw, _ := protocol.MarshalEnvelope(protocol.TypeWorldSubscribe, 3, protocol.WorldSubscribeRequest{Subscribed: true})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			rev := uint64(100 + i)
+			raw, _ := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, uint32(10+i), protocol.XRWorldSyncData{
+				RoomID:   1,
+				Revision: rev,
+				MeshUpserts: []protocol.XRMeshChunkData{{
+					ID:         fmt.Sprintf("live-%02d", i),
+					Bounds:     [3]float32{1, 1, 0.2},
+					PayloadB64: chunkPayload,
+				}},
+			})
+			srv.HandleTextMessage(owner.ID, raw)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		srv.HandleTextMessage(viewer.ID, subRaw)
+	}()
+	wg.Wait()
+
+	viewerSender.mu.Lock()
+	texts := append([][]byte(nil), viewerSender.texts...)
+	viewerSender.mu.Unlock()
+
+	var syncMsgs []protocol.XRWorldSyncData
+	for _, raw := range texts {
+		var env protocol.Envelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal env: %v", err)
+		}
+		if env.Type != protocol.TypeXRWorldSync {
+			continue
+		}
+		var data protocol.XRWorldSyncData
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			t.Fatalf("unmarshal sync data: %v", err)
+		}
+		syncMsgs = append(syncMsgs, data)
+	}
+	if len(syncMsgs) == 0 || !syncMsgs[0].Reset {
+		t.Fatalf("expected first sync message to be reset=true snapshot, got %+v", syncMsgs)
+	}
+
+	seen := make(map[string]struct{})
+	lastRev := uint64(0)
+	for _, msg := range syncMsgs {
+		if msg.Reset {
+			clear(seen)
+			lastRev = msg.Revision
+		} else if msg.Revision > 0 && lastRev > 0 && msg.Revision < lastRev {
+			t.Fatalf("out-of-order revision regression: got %d after %d", msg.Revision, lastRev)
+		} else if msg.Revision > 0 {
+			lastRev = msg.Revision
+		}
+		for _, c := range msg.MeshUpserts {
+			seen[c.ID] = struct{}{}
+		}
+	}
+	for i := 0; i < totalInitialChunks; i++ {
+		id := fmt.Sprintf("chunk-%04d", i)
+		if _, ok := seen[id]; !ok {
+			t.Fatalf("missing inactive chunk %s in viewer state (total seen=%d)", id, len(seen))
+		}
 	}
 }

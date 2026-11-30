@@ -30,7 +30,7 @@ const (
 	defaultRealtimeSendInterval = 40 * time.Millisecond
 	defaultHeartbeatTimeout     = 15 * time.Second
 	defaultPingInterval         = 5 * time.Second
-	clientTextQueueSize         = 64
+	clientTextQueueSize         = 256
 	clientBinaryQueueSize       = 32
 	maxVoiceQueueFrames         = 192
 )
@@ -368,7 +368,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	if err != nil {
 		return protocol.WelcomeData{}, fmt.Errorf("dial %s: %w", wsURL, err)
 	}
-	conn.SetReadLimit(1 << 20)
+	conn.SetReadLimit(4 << 20)
 
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {

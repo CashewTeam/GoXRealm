@@ -110,7 +110,7 @@ func newBridgeWS(conn *websocket.Conn) *bridgeWS {
 	conn.SetReadLimit(4 << 20)
 	return &bridgeWS{
 		conn:   conn,
-		textCh: make(chan []byte, 256),
+		textCh: make(chan []byte, 512),
 		binCh:  make(chan []byte, 64),
 		done:   make(chan struct{}),
 	}
@@ -120,8 +120,18 @@ func (b *bridgeWS) sendText(data []byte) {
 	cp := append([]byte(nil), data...)
 	select {
 	case <-b.done:
+		return
 	case b.textCh <- cp:
+		return
 	default:
+	}
+	// Backpressure up to 2s so multi-batch XR mesh snapshots are never silently dropped on bursts.
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-b.done:
+	case b.textCh <- cp:
+	case <-timer.C:
 	}
 }
 

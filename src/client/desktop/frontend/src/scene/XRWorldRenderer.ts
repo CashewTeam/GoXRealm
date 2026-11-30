@@ -399,7 +399,10 @@ export class XRWorldRenderer {
 
   private upsertMeshChunk(chunk: XRMeshChunkData): boolean {
     const decoded = decodeXRMeshPayload(chunk.payloadB64);
-    if (!decoded) return false;
+    if (!decoded) {
+      console.warn("[XRWorldRenderer] failed to decode mesh chunk:", chunk.id);
+      return false;
+    }
 
     const existing = this.meshChunks.get(chunk.id);
     if (existing) {

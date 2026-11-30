@@ -29,9 +29,9 @@ const (
 )
 
 const (
-	MaxXRMeshChunksPerRoom    = 256
-	MaxXRMeshVerticesPerChunk = 8192
-	MaxXRMeshIndicesPerChunk  = 49152
+	MaxXRMeshChunksPerRoom    = 2048
+	MaxXRMeshVerticesPerChunk = 16384
+	MaxXRMeshIndicesPerChunk  = 98304
 	XRMeshBinaryHeaderBytes   = 7
 	XRMeshFlagHasSemantics    = uint8(0x01)
 	XRMeshFlagZlib            = uint8(0x02)

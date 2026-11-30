@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	wsReadLimitBytes   = 1 << 20 // 1 MiB (VRM models go over HTTP)
-	wsTextQueueSize    = 64
+	wsReadLimitBytes   = 4 << 20 // 4 MiB for burst XR mesh sync envelopes
+	wsTextQueueSize    = 256
 	wsBinaryQueueSize  = 64
 	wsWriteTimeout     = 5 * time.Second
 	wsHandshakeTimeout = 10 * time.Second
