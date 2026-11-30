@@ -48,13 +48,14 @@ type botEvent struct {
 }
 
 type botChatRecord struct {
-	PlayerID  uint32 `json:"playerId"`
-	Name      string `json:"name"`
-	Text      string `json:"text"`
-	Timestamp int64  `json:"timestamp"`
-	IsSelf    bool   `json:"isSelf"`
-	RoomID    uint32 `json:"roomId"`
-	SeatIndex int    `json:"seatIndex,omitempty"`
+	PlayerID    uint32                 `json:"playerId"`
+	Name        string                 `json:"name"`
+	Text        string                 `json:"text"`
+	Timestamp   int64                  `json:"timestamp"`
+	IsSelf      bool                   `json:"isSelf"`
+	RoomID      uint32                 `json:"roomId"`
+	SeatIndex   int                    `json:"seatIndex,omitempty"`
+	NearbyWorld *botNearbyWorldContext `json:"nearbyWorld,omitempty"`
 }
 
 type tempVRMAEntry struct {
@@ -95,6 +96,10 @@ func botEventIsSelf(ev botEvent) bool {
 	case botChatRecord:
 		return d.IsSelf
 	case *botChatRecord:
+		return d != nil && d.IsSelf
+	case botVoiceTranscript:
+		return d.IsSelf
+	case *botVoiceTranscript:
 		return d != nil && d.IsSelf
 	case map[string]any:
 		v, _ := d["isSelf"].(bool)
@@ -245,9 +250,10 @@ type botAPIGateway struct {
 	wsMu      sync.Mutex
 	wsClients map[*botWSClient]struct{}
 
-	vrmaMu    sync.Mutex
-	vrmaOrder []string
-	vrmaFiles map[string]tempVRMAEntry
+	vrmaMu         sync.Mutex
+	vrmaOrder      []string
+	vrmaFiles      map[string]tempVRMAEntry
+	worldSemantics *botWorldSemanticIndex
 }
 
 func generateBotGatewayID() string {
@@ -260,16 +266,18 @@ func generateBotGatewayID() string {
 
 func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 	g := &botAPIGateway{
-		bridge:        bridge,
-		gatewayID:     generateBotGatewayID(),
-		speakingUntil: make(map[uint32]time.Time),
-		wsClients:     make(map[*botWSClient]struct{}),
-		vrmaFiles:     make(map[string]tempVRMAEntry),
+		bridge:         bridge,
+		gatewayID:      generateBotGatewayID(),
+		speakingUntil:  make(map[uint32]time.Time),
+		wsClients:      make(map[*botWSClient]struct{}),
+		vrmaFiles:      make(map[string]tempVRMAEntry),
+		worldSemantics: newBotWorldSemanticIndex(),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/bot/state", g.handleStateGet)
 	mux.HandleFunc("GET /api/v1/bot/events", g.handleEventsGet)
+	mux.HandleFunc("GET /api/v1/bot/world/semantics", g.handleWorldSemanticsGet)
 	mux.HandleFunc("POST /api/v1/bot/session", g.handleSessionPost)
 	mux.HandleFunc("POST /api/v1/bot/seat", g.handleSeatPost)
 	mux.HandleFunc("POST /api/v1/bot/avatar", g.handleAvatarPost)
@@ -482,6 +490,86 @@ func (g *botAPIGateway) PublishEvent(topic, evType string, data any) uint64 {
 	return seq
 }
 
+func (g *botAPIGateway) SetRoomWorld(roomID uint32, worldType protocol.RoomWorldType, ownerPlayerID uint32, ownerName string) {
+	if g.worldSemantics == nil {
+		return
+	}
+	g.worldSemantics.SetRoomWorld(roomID, worldType, ownerPlayerID, ownerName)
+}
+
+func (g *botAPIGateway) ApplyXRWorldSync(ev protocol.XRWorldSyncData) {
+	if g.worldSemantics == nil {
+		return
+	}
+	g.worldSemantics.ApplySync(ev)
+}
+
+func (g *botAPIGateway) ClearWorldSemantics() {
+	if g.worldSemantics == nil {
+		return
+	}
+	g.worldSemantics.Clear()
+}
+
+func (g *botAPIGateway) lookupPlayerTransformAndName(playerID uint32, fallbackName string) (protocol.Transform, string, bool) {
+	if playerID == 0 || g.bridge == nil || g.bridge.client == nil {
+		return protocol.Transform{}, fallbackName, false
+	}
+	if selfID := g.bridge.client.PlayerID(); selfID != 0 && playerID == selfID {
+		tf, ok := g.bridge.localTransform()
+		name := fallbackName
+		for _, p := range g.bridge.client.Players() {
+			if p.PlayerID == playerID && p.Name != "" {
+				name = p.Name
+				break
+			}
+		}
+		return tf, name, ok
+	}
+
+	name := strings.TrimSpace(fallbackName)
+	var playerTf protocol.Transform
+	foundPlayer := false
+	for _, p := range g.bridge.client.Players() {
+		if p.PlayerID == playerID {
+			foundPlayer = true
+			playerTf = p.Transform
+			if p.Name != "" {
+				name = p.Name
+			}
+			break
+		}
+	}
+	if liveTf, ok := g.bridge.client.RemoteTransform(playerID); ok {
+		return liveTf, name, true
+	}
+	if foundPlayer {
+		return playerTf, name, true
+	}
+	return protocol.Transform{}, name, false
+}
+
+func (g *botAPIGateway) buildNearbyWorldContextForPlayer(playerID uint32, playerName string, isSelf bool) *botNearbyWorldContext {
+	if g.worldSemantics == nil {
+		return nil
+	}
+	selfTf, _ := g.bridge.localTransform()
+	yaw := yawFromQuat(selfTf.Rot)
+
+	var speakerPos *([3]float32)
+	resolvedName := strings.TrimSpace(playerName)
+	if !isSelf && playerID != 0 {
+		if tf, foundName, ok := g.lookupPlayerTransformAndName(playerID, resolvedName); ok {
+			p := tf.Pos
+			speakerPos = &p
+			if foundName != "" {
+				resolvedName = foundName
+			}
+		}
+	}
+	return g.worldSemantics.BuildNearbyContext(selfTf.Pos, yaw, speakerPos, resolvedName, defaultBotNearbyRadiusM)
+}
+
 func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
 	selfID := g.bridge.client.PlayerID()
 	isSelf := selfID != 0 && msg.PlayerID == selfID
@@ -499,13 +587,14 @@ func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
 	}
 
 	rec := botChatRecord{
-		PlayerID:  msg.PlayerID,
-		Name:      msg.Name,
-		Text:      msg.Text,
-		Timestamp: msg.Timestamp,
-		IsSelf:    isSelf,
-		RoomID:    roomID,
-		SeatIndex: seatIndex,
+		PlayerID:    msg.PlayerID,
+		Name:        msg.Name,
+		Text:        msg.Text,
+		Timestamp:   msg.Timestamp,
+		IsSelf:      isSelf,
+		RoomID:      roomID,
+		SeatIndex:   seatIndex,
+		NearbyWorld: g.buildNearbyWorldContextForPlayer(msg.PlayerID, msg.Name, isSelf),
 	}
 	g.stateMu.Lock()
 	g.chats = append(g.chats, rec)
@@ -519,6 +608,9 @@ func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
 }
 
 func (g *botAPIGateway) RecordTranscript(tr botVoiceTranscript) {
+	if tr.NearbyWorld == nil {
+		tr.NearbyWorld = g.buildNearbyWorldContextForPlayer(tr.PlayerID, tr.Name, tr.IsSelf)
+	}
 	g.stateMu.Lock()
 	g.transcripts = append(g.transcripts, tr)
 	if len(g.transcripts) > maxBotTranscriptHistory {
@@ -528,6 +620,13 @@ func (g *botAPIGateway) RecordTranscript(tr botVoiceTranscript) {
 	g.stateMu.Unlock()
 
 	g.PublishEvent("voice_asr", "voice_transcript", tr)
+}
+
+func (g *botAPIGateway) RecordUtterance(meta botUtteranceMeta) {
+	if meta.NearbyWorld == nil {
+		meta.NearbyWorld = g.buildNearbyWorldContextForPlayer(meta.PlayerID, meta.Name, false)
+	}
+	g.PublishEvent("voice_utterance", "voice_utterance", meta)
 }
 
 func (g *botAPIGateway) PublishVoicePartial(p botVoicePartial) {
@@ -667,7 +766,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 		}
 	}
 
-	selfTf := spawnTf
+	selfTf, _ := g.bridge.localTransform()
 	yaw := 0.0
 	pitch := 0.0
 	posture := "stand"
@@ -683,8 +782,8 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			animState = fe.AnimState
 		}
 	} else {
-		q := selfTf.Rot
-		yaw = math.Atan2(2*float64(q[3]*q[1]+q[0]*q[2]), 1-2*float64(q[1]*q[1]+q[2]*q[2]))
+		_ = spawnTf
+		yaw = yawFromQuat(selfTf.Rot)
 	}
 
 	feRemoteMap := make(map[uint32]feRemotePlayerSnap, len(fe.RemotePlayers))
@@ -747,6 +846,10 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 		}
 		pos := p.Transform.Pos
 		rot := p.Transform.Rot
+		if liveTf, ok := g.bridge.client.RemoteTransform(p.PlayerID); ok {
+			pos = liveTf.Pos
+			rot = liveTf.Rot
+		}
 		speaking := speakingMap[p.PlayerID]
 		if feR, ok := feRemoteMap[p.PlayerID]; ok {
 			pos = feR.Pos
@@ -822,12 +925,17 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			"activeExpressions": fe.ActiveExpressions,
 		},
 		"room": map[string]any{
-			"roomId":     room.RoomID,
-			"name":       room.Name,
-			"layoutType": room.LayoutType,
-			"maxPlayers": maxPlayers,
-			"freeSeats":  freeSeats,
+			"roomId":             room.RoomID,
+			"name":               room.Name,
+			"layoutType":         room.LayoutType,
+			"maxPlayers":         maxPlayers,
+			"freeSeats":          freeSeats,
+			"worldType":          room.WorldType,
+			"worldTypeName":      room.WorldType.String(),
+			"worldOwnerPlayerId": room.WorldOwnerPlayerID,
+			"worldOwnerName":     room.WorldOwnerName,
 		},
+		"world":             g.worldSemantics.Summary(selfTf.Pos, yaw),
 		"players":           playersOut,
 		"recentChat":        recentChat,
 		"recentTranscripts": recentTranscripts,
@@ -876,6 +984,147 @@ func (g *botAPIGateway) handleStateGet(w http.ResponseWriter, r *http.Request) {
 	}
 	includeAssets := r.URL.Query().Get("includeAssets") == "true" || r.URL.Query().Get("includeAssets") == "1"
 	writeBridgeJSON(w, http.StatusOK, g.buildStatePayload(r.Context(), chatLimit, includeAssets))
+}
+
+type botWorldSemanticsRequest struct {
+	Origin            string     `json:"origin"`
+	PlayerID          uint32     `json:"playerId"`
+	Point             [3]float32 `json:"point"`
+	HasPoint          bool       `json:"hasPoint"`
+	Radius            float64    `json:"radius"`
+	Semantics         []string   `json:"semantics"`
+	IncludeStructural bool       `json:"includeStructural"`
+	MaxObjects        int        `json:"maxObjects"`
+}
+
+func (g *botAPIGateway) resolveBotPoseForQuery(ctx context.Context) (protocol.Transform, float64) {
+	status := g.bridge.botStatusSnapshot()
+	if status.RPCConnected {
+		rpcCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.get_state", nil)
+		cancel()
+		if err == nil && len(raw) > 0 {
+			var fe feBotSnapshot
+			if json.Unmarshal(raw, &fe) == nil {
+				return fe.LocalTransform, fe.Yaw
+			}
+		}
+	}
+	selfTf, _ := g.bridge.localTransform()
+	return selfTf, yawFromQuat(selfTf.Rot)
+}
+
+func (g *botAPIGateway) queryWorldSemantics(ctx context.Context, req botWorldSemanticsRequest) (botWorldSemanticsResult, error) {
+	if g.worldSemantics == nil {
+		return botWorldSemanticsResult{}, errors.New("world semantic index unavailable")
+	}
+
+	origin := strings.ToLower(strings.TrimSpace(req.Origin))
+	if origin == "" {
+		origin = "self"
+	}
+
+	q := botWorldSemanticsQuery{
+		Origin:            origin,
+		Radius:            req.Radius,
+		Semantics:         req.Semantics,
+		IncludeStructural: req.IncludeStructural,
+		MaxObjects:        req.MaxObjects,
+	}
+
+	switch origin {
+	case "self":
+		selfTf, yaw := g.resolveBotPoseForQuery(ctx)
+		q.RefPos = selfTf.Pos
+		q.RefYaw = yaw
+		q.HasYaw = true
+		q.RefPlayerID = g.bridge.client.PlayerID()
+	case "player":
+		if req.PlayerID == 0 {
+			return botWorldSemanticsResult{}, errors.New("origin='player' requires playerId >= 1")
+		}
+		tf, name, ok := g.lookupPlayerTransformAndName(req.PlayerID, "")
+		if !ok {
+			return botWorldSemanticsResult{}, fmt.Errorf("player %d not found in current room", req.PlayerID)
+		}
+		q.RefPos = tf.Pos
+		q.RefYaw = yawFromQuat(tf.Rot)
+		q.HasYaw = true
+		q.RefPlayerID = req.PlayerID
+		q.RefPlayerName = name
+	case "point":
+		if !req.HasPoint {
+			return botWorldSemanticsResult{}, errors.New("origin='point' requires point=[x, y, z]")
+		}
+		q.RefPos = req.Point
+	case "room":
+		// Room-wide sorted by area descending; radius filter disabled unless explicit.
+	default:
+		return botWorldSemanticsResult{}, fmt.Errorf("invalid origin %q: use 'self', 'player', 'room', or 'point'", req.Origin)
+	}
+
+	return g.worldSemantics.Query(q), nil
+}
+
+func (g *botAPIGateway) handleWorldSemanticsGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	req := botWorldSemanticsRequest{
+		Origin:            q.Get("origin"),
+		IncludeStructural: true,
+	}
+	if rawPID := strings.TrimSpace(q.Get("playerId")); rawPID != "" {
+		pid, err := strconv.ParseUint(rawPID, 10, 32)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid playerId"})
+			return
+		}
+		req.PlayerID = uint32(pid)
+	}
+	if rawPt := strings.TrimSpace(q.Get("point")); rawPt != "" {
+		parts := strings.Split(rawPt, ",")
+		if len(parts) != 3 {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid point: expected x,y,z"})
+			return
+		}
+		for i, part := range parts {
+			v, err := strconv.ParseFloat(strings.TrimSpace(part), 32)
+			if err != nil {
+				writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid point coordinate"})
+				return
+			}
+			req.Point[i] = float32(v)
+		}
+		req.HasPoint = true
+	}
+	if rawRad := strings.TrimSpace(q.Get("radius")); rawRad != "" {
+		rad, err := strconv.ParseFloat(rawRad, 64)
+		if err != nil || rad < 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid radius"})
+			return
+		}
+		req.Radius = rad
+	}
+	if rawSem := strings.TrimSpace(q.Get("semantics")); rawSem != "" {
+		req.Semantics = strings.Split(rawSem, ",")
+	}
+	if rawStruct := strings.TrimSpace(q.Get("includeStructural")); rawStruct != "" {
+		req.IncludeStructural = parseQueryBool(rawStruct)
+	}
+	if rawMax := strings.TrimSpace(q.Get("maxObjects")); rawMax != "" {
+		n, err := strconv.Atoi(rawMax)
+		if err != nil || n <= 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid maxObjects"})
+			return
+		}
+		req.MaxObjects = n
+	}
+
+	res, err := g.queryWorldSemantics(r.Context(), req)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, res)
 }
 
 func (g *botAPIGateway) pollEventsFiltered(sinceSeq uint64, limit int, topics map[string]bool, allTopics bool, excludeSelf bool) ([]botEvent, uint64, bool, bool) {

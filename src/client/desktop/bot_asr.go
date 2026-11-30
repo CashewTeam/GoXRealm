@@ -46,16 +46,17 @@ type botASRStatus struct {
 }
 
 type botVoiceTranscript struct {
-	UtteranceID string `json:"utteranceId"`
-	PlayerID    uint32 `json:"playerId"`
-	Name        string `json:"name"`
-	Text        string `json:"text"`
-	DurationMs  int    `json:"durationMs"`
-	RoomID      uint32 `json:"roomId"`
-	SeatIndex   int    `json:"seatIndex,omitempty"`
-	IsSelf      bool   `json:"isSelf"`
-	StartedAt   int64  `json:"startedAt"`
-	EndedAt     int64  `json:"endedAt"`
+	UtteranceID string                 `json:"utteranceId"`
+	PlayerID    uint32                 `json:"playerId"`
+	Name        string                 `json:"name"`
+	Text        string                 `json:"text"`
+	DurationMs  int                    `json:"durationMs"`
+	RoomID      uint32                 `json:"roomId"`
+	SeatIndex   int                    `json:"seatIndex,omitempty"`
+	IsSelf      bool                   `json:"isSelf"`
+	StartedAt   int64                  `json:"startedAt"`
+	EndedAt     int64                  `json:"endedAt"`
+	NearbyWorld *botNearbyWorldContext `json:"nearbyWorld,omitempty"`
 }
 
 type botVoicePartial struct {

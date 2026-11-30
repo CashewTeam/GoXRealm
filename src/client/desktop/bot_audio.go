@@ -28,17 +28,18 @@ const (
 )
 
 type botUtteranceMeta struct {
-	ID          string `json:"id"`
-	PlayerID    uint32 `json:"playerId"`
-	Name        string `json:"name"`
-	Reason      string `json:"reason"`
-	DurationMs  int    `json:"durationMs"`
-	Bytes       int    `json:"bytes"`
-	SampleRate  int    `json:"sampleRate"`
-	Channels    int    `json:"channels"`
-	DownloadURL string `json:"downloadUrl"`
-	StartedAt   int64  `json:"startedAt"`
-	EndedAt     int64  `json:"endedAt"`
+	ID          string                 `json:"id"`
+	PlayerID    uint32                 `json:"playerId"`
+	Name        string                 `json:"name"`
+	Reason      string                 `json:"reason"`
+	DurationMs  int                    `json:"durationMs"`
+	Bytes       int                    `json:"bytes"`
+	SampleRate  int                    `json:"sampleRate"`
+	Channels    int                    `json:"channels"`
+	DownloadURL string                 `json:"downloadUrl"`
+	StartedAt   int64                  `json:"startedAt"`
+	EndedAt     int64                  `json:"endedAt"`
+	NearbyWorld *botNearbyWorldContext `json:"nearbyWorld,omitempty"`
 }
 
 type storedBotUtterance struct {

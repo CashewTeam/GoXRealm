@@ -89,6 +89,10 @@ type localBridge struct {
 	rpcSeq         atomic.Uint64
 	lastAsrRmsEmit atomic.Int64
 
+	localTfMu  sync.RWMutex
+	localTf    protocol.Transform
+	hasLocalTf bool
+
 	mu       sync.Mutex
 	listener net.Listener
 	httpSrv  *http.Server
@@ -272,12 +276,19 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			}
 		},
 		OnUtteranceFn: func(meta botUtteranceMeta) {
-			b.botGateway.PublishEvent("voice_utterance", "voice_utterance", meta)
+			b.botGateway.RecordUtterance(meta)
 		},
 	})
 	b.botVMC = newBotVMCReceiver(b.forwardExternalVMC)
 	b.client = clientcore.NewClient(clientcore.Callbacks{
 		OnConnected: func(welcome protocol.WelcomeData) {
+			b.setLocalTransform(welcome.SpawnTransform)
+			b.botGateway.SetRoomWorld(welcome.Room.RoomID, welcome.Room.WorldType, welcome.Room.WorldOwnerPlayerID, welcome.Room.WorldOwnerName)
+			if b.isBotActive() {
+				go func() {
+					_ = b.client.SetWorldSubscribed(true)
+				}()
+			}
 			b.botGateway.PublishEvent("lifecycle", "connected", map[string]any{
 				"playerId":  welcome.PlayerID,
 				"room":      welcome.Room,
@@ -297,22 +308,57 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.botGateway.PublishEvent("players", "avatar_updated", ev)
 		},
 		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
+			b.setLocalTransform(ev.SpawnTransform)
+			b.botGateway.SetRoomWorld(ev.Room.RoomID, ev.Room.WorldType, ev.Room.WorldOwnerPlayerID, ev.Room.WorldOwnerName)
+			if b.isBotActive() {
+				go func() {
+					_ = b.client.SetWorldSubscribed(true)
+				}()
+			}
 			b.emitEvent("room_switched", ev)
 			b.botGateway.PublishEvent("lifecycle", "room_switched", ev)
 		},
 		OnSeatUpdated: func(ev protocol.SeatUpdatedData) {
+			if ev.PlayerID != 0 && ev.PlayerID == b.client.PlayerID() {
+				b.setLocalTransform(ev.Transform)
+			}
 			b.emitEvent("seat_updated", ev)
 			b.botGateway.PublishEvent("players", "seat_updated", ev)
 		},
 		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) {
+			selfID := b.client.PlayerID()
+			if selfID != 0 {
+				for _, s := range ev.Seats {
+					if s.PlayerID == selfID {
+						b.setLocalTransform(s.Transform)
+						break
+					}
+				}
+			}
 			b.emitEvent("room_layout_updated", ev)
 			b.botGateway.PublishEvent("lifecycle", "room_layout_updated", ev)
 		},
 		OnRoomWorldUpdated: func(ev protocol.RoomWorldUpdatedData) {
+			b.botGateway.SetRoomWorld(ev.RoomID, ev.WorldType, ev.WorldOwnerPlayerID, ev.WorldOwnerName)
+			selfID := b.client.PlayerID()
+			if selfID != 0 {
+				for _, s := range ev.Seats {
+					if s.PlayerID == selfID {
+						b.setLocalTransform(s.Transform)
+						break
+					}
+				}
+			}
+			if b.isBotActive() && ev.WorldType == protocol.WorldTypeXR {
+				go func() {
+					_ = b.client.SetWorldSubscribed(true)
+				}()
+			}
 			b.emitEvent("room_world_updated", ev)
 			b.botGateway.PublishEvent("lifecycle", "room_world_updated", ev)
 		},
 		OnXRWorldSync: func(ev protocol.XRWorldSyncData) {
+			b.botGateway.ApplyXRWorldSync(ev)
 			b.emitEvent("xr_world_sync", ev)
 		},
 		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
@@ -331,6 +377,8 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		},
 		OnDisconnected: func(err error) {
 			b.botAudio.StopSpeaking()
+			b.clearLocalTransform()
+			b.botGateway.ClearWorldSemantics()
 			msg := ""
 			if err != nil {
 				msg = err.Error()
@@ -388,6 +436,34 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		}
 	}
 	return b
+}
+
+func (b *localBridge) setLocalTransform(tf protocol.Transform) {
+	b.localTfMu.Lock()
+	b.localTf = tf
+	b.hasLocalTf = true
+	b.localTfMu.Unlock()
+}
+
+func (b *localBridge) clearLocalTransform() {
+	b.localTfMu.Lock()
+	b.localTf = protocol.Transform{}
+	b.hasLocalTf = false
+	b.localTfMu.Unlock()
+}
+
+func (b *localBridge) localTransform() (protocol.Transform, bool) {
+	b.localTfMu.RLock()
+	tf := b.localTf
+	has := b.hasLocalTf
+	b.localTfMu.RUnlock()
+	if has {
+		return tf, true
+	}
+	if b.client != nil && b.client.IsConnected() {
+		return b.client.SpawnTransform(), true
+	}
+	return protocol.DefaultTransform(), false
 }
 
 func (b *localBridge) SetWindow(w *mygo.Window) {
@@ -2195,6 +2271,11 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if mt == websocket.MessageBinary && b.client.IsConnected() {
+			if hdr, payload, decErr := protocol.DecodeBinaryFrame(data); decErr == nil && hdr.MsgType == protocol.MsgTransform {
+				if tf, tfErr := protocol.DecodeTransformPayload(payload); tfErr == nil {
+					b.setLocalTransform(tf)
+				}
+			}
 			_ = b.client.SendRawBinary(data)
 			continue
 		}

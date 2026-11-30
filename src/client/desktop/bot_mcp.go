@@ -159,7 +159,7 @@ func (g *botAPIGateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 					"name":    "vrm-bot-mcp",
 					"version": "3.0.0",
 				},
-				"instructions": "Control a VRM multiplayer AI Bot avatar inside VRMLanServer. Always check connection state via vrm_bot_get_state before acting, or join a server first using vrm_bot_session(action='connect').",
+				"instructions": "Control a VRM multiplayer AI Bot avatar inside VRMLanServer. Always check connection state via vrm_bot_get_state before acting, or join a server first using vrm_bot_session(action='connect'). When the room is an XR scanned space, use vrm_bot_get_world_semantics to inspect structured furniture/doors/walls/floor bounds and distances; incoming chat/voice events also auto-attach a nearbyWorld summary.",
 			},
 		})
 
@@ -213,7 +213,7 @@ func mcpToolDefinitions() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "vrm_bot_get_state",
-			Description: "Query the Bot's full live state: connection status, self position/yaw/posture/animation, current room and free seats, nearby players (with distance, bearingDeg, and speaking flag), recent chat, and optionally saved VRM models & available VRM expressions.",
+			Description: "Query the Bot's full live state: connection status, self position/yaw/posture/animation, current room (with worldType) and free seats, XR spatial world summary (chunk count, semantic counts, nearby objects), nearby players (with distance, bearingDeg, and speaking flag), recent chat, and optionally saved VRM models & available VRM expressions.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -230,6 +230,53 @@ func mcpToolDefinitions() []mcpTool {
 				},
 			},
 			Annotations: &mcpToolAnnotations{Title: "Get Bot World State", ReadOnlyHint: boolPtr(true)},
+		},
+		{
+			Name:        "vrm_bot_get_world_semantics",
+			Description: "Query structured XR spatial mesh semantics in the current room (clustered objects with semantic label, Chinese name, surfaceType, center/boundsMin/boundsMax/size/normal/areaM2, distance, bearingDeg, and Chinese direction, plus roomBounds, floorY, ceilingY, and semanticCounts). Useful for understanding room geometry and navigating around furniture, doors, or players.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"origin": map[string]any{
+						"type":        "string",
+						"enum":        []string{"self", "player", "room", "point"},
+						"description": "Reference origin for distance/bearing calculation (default 'self'). Use 'room' to list whole-room semantics sorted by area.",
+					},
+					"playerId": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Target player ID (required when origin='player').",
+					},
+					"point": map[string]any{
+						"type":        "array",
+						"minItems":    3,
+						"maxItems":    3,
+						"items":       map[string]any{"type": "number"},
+						"description": "3D world point [x, y, z] in meters (required when origin='point').",
+					},
+					"radius": map[string]any{
+						"type":        "number",
+						"minimum":     0,
+						"description": "Optional search radius in meters from origin (0 or omitted returns whole room).",
+					},
+					"semantics": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional semantic filter list in English or Chinese (e.g. ['TABLE', 'CHAIR', 'DOOR'] or ['桌子', '椅子', '门']).",
+					},
+					"includeStructural": map[string]any{
+						"type":        "boolean",
+						"description": "Include structural surfaces FLOOR/CEILING/WALL/VIRTUAL_WALL (default true; set false to focus on furniture, doors, windows, and appliances).",
+					},
+					"maxObjects": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"description": "Maximum number of semantic objects to return (default 40, max 200).",
+					},
+				},
+			},
+			Annotations: &mcpToolAnnotations{Title: "Get XR World Mesh Semantics", ReadOnlyHint: boolPtr(true)},
 		},
 		{
 			Name:        "vrm_bot_get_vision",
@@ -265,7 +312,7 @@ func mcpToolDefinitions() []mcpTool {
 		},
 		{
 			Name:        "vrm_bot_poll_events",
-			Description: "Poll incremental room events after sinceSeq (chat messages, player joins/leaves/seats, lifecycle changes, and finalized VAD speech utterances with download URLs and optional inline WAV base64).",
+			Description: "Poll incremental room events after sinceSeq (chat messages, player joins/leaves/seats, lifecycle changes, ASR transcripts, and finalized VAD speech utterances with download URLs and optional inline WAV base64). Chat and voice events in XR rooms automatically carry nearbyWorld spatial mesh semantics around Bot and speaker.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -509,6 +556,50 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		}
 		includeAssets := argBool(args, "includeAssets", false)
 		return mcpTextResult(g.buildStatePayload(ctx, chatLimit, includeAssets))
+
+	case "vrm_bot_get_world_semantics":
+		req := botWorldSemanticsRequest{
+			Origin:            argString(args, "origin"),
+			PlayerID:          uint32(max(0, argInt(args, "playerId", 0))),
+			Radius:            max(0.0, argFloat(args, "radius", 0)),
+			IncludeStructural: argBool(args, "includeStructural", true),
+			MaxObjects:        argInt(args, "maxObjects", 0),
+		}
+		switch rawSem := args["semantics"].(type) {
+		case []any:
+			for _, item := range rawSem {
+				if s, ok := item.(string); ok {
+					req.Semantics = append(req.Semantics, s)
+				}
+			}
+		case []string:
+			req.Semantics = append(req.Semantics, rawSem...)
+		case string:
+			req.Semantics = strings.Split(rawSem, ",")
+		}
+		if rawPt, ok := args["point"]; ok && rawPt != nil {
+			arr, okArr := rawPt.([]any)
+			if !okArr || len(arr) != 3 {
+				return mcpToolError("Invalid 'point' parameter: expected [x, y, z] array of 3 numbers.")
+			}
+			for i := 0; i < 3; i++ {
+				f, okNum := arr[i].(float64)
+				if !okNum {
+					return mcpToolError("Invalid 'point' parameter: expected numeric [x, y, z] coordinates.")
+				}
+				req.Point[i] = float32(f)
+			}
+			req.HasPoint = true
+		}
+		res, err := g.queryWorldSemantics(ctx, req)
+		if err != nil {
+			hint := ""
+			if !g.bridge.client.IsConnected() {
+				hint = " Bot is not connected yet; call vrm_bot_session(action='connect', serverAddr=...) first."
+			}
+			return mcpToolError(err.Error() + hint)
+		}
+		return mcpTextResult(res)
 
 	case "vrm_bot_get_vision":
 		mode := argString(args, "mode")
@@ -915,6 +1006,6 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		})
 
 	default:
-		return mcpToolError(fmt.Sprintf("Unknown tool '%s'. Call tools/list to inspect the 12 supported vrm_bot_* tools.", name))
+		return mcpToolError(fmt.Sprintf("Unknown tool '%s'. Call tools/list to inspect the 13 supported vrm_bot_* tools.", name))
 	}
 }

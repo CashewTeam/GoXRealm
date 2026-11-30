@@ -1716,6 +1716,22 @@ func (c *Client) PollRemoteSnapshots(lastVersion uint64) (uint64, []protocol.Rem
 	return latest, out
 }
 
+// RemoteTransform returns the latest cached Transform for a connected remote player.
+func (c *Client) RemoteTransform(playerID uint32) (protocol.Transform, bool) {
+	if playerID == 0 {
+		return protocol.Transform{}, false
+	}
+	c.remoteMu.RLock()
+	st, ok := c.remoteStates[playerID]
+	var tf protocol.Transform
+	has := ok && st != nil && st.hasTransform
+	if has {
+		tf = st.transform
+	}
+	c.remoteMu.RUnlock()
+	return tf, has
+}
+
 // PollRemoteStatesCompact encodes all updated remote states since lastVersion into the
 // Little-Endian JNI compact byte slice. Returns (latestVersion, nil) when nothing changed.
 func (c *Client) PollRemoteStatesCompact(lastVersion uint64) (uint64, []byte) {

@@ -250,6 +250,38 @@ export function apply(ctx, config) {
     }, Math.max(0, delayMs))
   }
 
+  function formatNearbyWorldContext(nearbyWorld) {
+    if (!nearbyWorld || typeof nearbyWorld !== 'object') return ''
+    const summary = String(nearbyWorld.summaryText ?? '').trim()
+    if (summary) return `[附近空间语义] ${summary}`
+
+    const parts = []
+    if (Array.isArray(nearbyWorld.aroundSelf) && nearbyWorld.aroundSelf.length > 0) {
+      const selfText = nearbyWorld.aroundSelf
+        .map(it => {
+          const label = it.semanticZh || it.semantic || it.id || '物体'
+          const dir = it.direction ? `${it.direction}` : ''
+          const dist = Number.isFinite(it.distance) ? `${it.distance.toFixed(1)}m` : ''
+          return `${label}(${dir}${dist})`
+        })
+        .join('、')
+      parts.push(`Bot附近: ${selfText}`)
+    }
+    if (Array.isArray(nearbyWorld.aroundSpeaker) && nearbyWorld.aroundSpeaker.length > 0) {
+      const who = String(nearbyWorld.speakerName || '说话人').trim()
+      const spText = nearbyWorld.aroundSpeaker
+        .map(it => {
+          const label = it.semanticZh || it.semantic || it.id || '物体'
+          const dist = Number.isFinite(it.distance) ? `${it.distance.toFixed(1)}m` : ''
+          return `${label}(${dist})`
+        })
+        .join('、')
+      parts.push(`${who}附近: ${spText}`)
+    }
+    if (parts.length === 0) return ''
+    return `[附近空间语义] ${parts.join(' | ')}`
+  }
+
   function enqueueMessage(data, kind = 'chat', sourceTag = '') {
     const id = data?.roomId ?? roomId ?? 0
     const who = String(data?.name ?? `player ${data?.playerId ?? '?'}`)
@@ -266,7 +298,7 @@ export function apply(ctx, config) {
       busyRetryTimer: undefined,
       lastVoiceActivityAt: 0,
     }
-    buffer.items.push({ line, kind, ts: now })
+    buffer.items.push({ line, kind, ts: now, nearbyWorld: data?.nearbyWorld ?? null })
     const maxLines = Math.max(1, Number(cfg.maxPendingLines) || DEFAULTS.maxPendingLines)
     if (buffer.items.length > maxLines) {
       buffer.items.splice(0, buffer.items.length - maxLines)
@@ -333,6 +365,17 @@ export function apply(ctx, config) {
     if (sessionId) deferredSessions.delete(sessionId)
 
     let text = buffer.items.map(item => item.line).join('\n')
+    let latestNearbyWorld = null
+    for (let i = buffer.items.length - 1; i >= 0; i -= 1) {
+      if (buffer.items[i].nearbyWorld) {
+        latestNearbyWorld = buffer.items[i].nearbyWorld
+        break
+      }
+    }
+    const spatialLine = formatNearbyWorldContext(latestNearbyWorld)
+    if (spatialLine) {
+      text += `\n${spatialLine}`
+    }
     if (buffer.items.length > 1 && hasVoice) {
       text += '\n（以上为近期累积的房间对话记录，请结合前文上下文，优先针对最新一条发言回应。）'
     }
@@ -683,11 +726,15 @@ export function apply(ctx, config) {
     const guidance = cfg.autoReplyViaRest
       ? [
         `以 \`${cfg.marker}\` 开头的消息来自 VRM 房间里的真人玩家，不是 DSH 聊天框。`,
+        '若当前处于 XR 扫描空间，收到的消息会自动附带 `[附近空间语义]` 上下文（列出 Bot 与说话人附近的物体、方位与距离）；',
+        '需要完整空间布局、家具/门窗精确坐标或尺寸时，可调用 mcp__vrm-bot__vrm_bot_get_world_semantics。',
         '本插件会自动把你这轮的最终文本回复发回房间（最长 500 字符），所以普通对话不要再调 mcp__vrm-bot__vrm_bot_send_chat，避免重复发言；',
         '需要动作、表情、移动等非文本反馈时，照常调用对应的 mcp__vrm-bot__ 工具。',
       ]
       : [
         `以 \`${cfg.marker}\` 开头的消息来自 VRM 房间里的真人玩家，不是 DSH 聊天框。`,
+        '若当前处于 XR 扫描空间，收到的消息会自动附带 `[附近空间语义]` 上下文；',
+        '需要完整空间家具/门窗/房间边界坐标时，可调用 mcp__vrm-bot__vrm_bot_get_world_semantics。',
         '请在房间里用 mcp__vrm-bot__vrm_bot_send_chat 回复（最长 500 字符），使用玩家所用的语言，',
         '并把 DSH 侧的回复压缩成一行说明你发了什么。需要房间/位置/玩家信息时先调 mcp__vrm-bot__vrm_bot_get_state。',
       ]
