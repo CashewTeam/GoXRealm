@@ -41,7 +41,7 @@
 | **Phase 16** | Miraru 风格腕上 UI 框架与权限体系 | 多权限运行时请求；移植 `WatchPoseSolver`（含手柄/头显降级）；实现腕上胶囊、玻璃面板、`BOTTOM`/`LEADING` 双布局与 `TabBar` | `[x]` |
 | **Phase 17** | PICO 联机大厅 UI 与本地开服闭环（对齐桌面端） | 实现 `LanProfileStore` 持久化、内嵌服务端管理器，及腕上大厅 3 Tab：服务器（收藏+LAN+直连）、本地开服（配置+日志+加入本机）、档案与设置 | `[x]` |
 | **Phase 18** | 房间内腕上控台（世界 / 语音 / 座位布局 / 房间） | 房内常驻快捷栏（快捷闭麦、左下角消息 HUD 开关与红点）；4 大房内 Tab 覆盖 XR 世界接管与转盘、语音调参、座位布局与角色授权、切房/创房 | `[x]` |
-| **Phase 19** | 视野左下角 30s 消息 HUD 与玩家头顶气泡/语音态 | 实现 `ChatHudStateMachine`（30s 自动隐藏 + 手动常开 + 发送面板）与 `HudFollowSolver`；升级 `DebugStickmanVisualizer` 头顶气泡与语音状态动画 | `[ ]` |
+| **Phase 19** | 视野左下角 30s 消息 HUD 与玩家头顶气泡/语音态 | 实现 `ChatHudStateMachine`（30s 自动隐藏 + 手动常开 + 发送面板）与 `HudFollowSolver`；升级 `DebugStickmanVisualizer` 头顶气泡与语音状态动画 | `[x]` |
 | **Phase 20** | PICO 原生空间音频与实时语音收发管线 | 实现 16kHz PCM16 采集（`AudioRecord` + AEC/VAD/PTT）与 PICO 原生 `SpatialAudioTrackExtension`（`OBJECT` 模式绑定头部 `Entity` + RMS 回传），全端联调 | `[ ]` |
 
 ---
@@ -224,10 +224,10 @@ flowchart LR
      - **下层（常驻胶囊）**：`[#座号] 昵称` + 管理员徽标 + **语音状态指示**（远端实时 RMS > 阈值时显示绿色动态声波脉冲点与高亮边框；被本地单人静音时显示红色静音标识）。
 
 - **任务项**
-  - [ ] 新增 `lan/core/ChatHudStateMachine.kt`、`HudFollowSolver.kt`、`ChatBubbleLayout.kt` 并补齐 L1 JVM 单元测试（严格测试 30_000 ms 自动隐藏边界、新消息刷新、手动 `pinnedOpen` 切换与气泡时长计算）。
-  - [ ] 在 `LanSessionAdapter.kt` 接入 `OnChat` 监听与 `sendChat`、维护消息流与每位玩家的活跃头顶气泡状态。
-  - [ ] 实现 `lan/ui/hud/ChatHudView.kt` 并在 `GameScene.kt` 挂载左下角 `AttachmentPanel` 与 `HudFollowSolver` 驱动。
-  - [ ] 升级 `DebugStickmanVisualizer.kt` 头顶牌，实现气泡消息展示与实时语音声波/静音状态联动。
+  - [x] 新增 `lan/core/ChatHudStateMachine.kt`、`HudFollowSolver.kt`、`ChatBubbleLayout.kt` 并补齐 L1 JVM 单元测试（严格测试 30_000 ms 自动隐藏边界、新消息刷新、手动 `pinnedOpen` 切换与气泡时长计算）。
+  - [x] 在 `LanSessionAdapter.kt` 接入 `OnChat` 监听与 `sendChat`、维护消息流与每位玩家的活跃头顶气泡状态。
+  - [x] 实现 `lan/ui/hud/ChatHudView.kt` 并在 `GameScene.kt` 挂载左下角 `AttachmentPanel` 与 `HudFollowSolver` 驱动。
+  - [x] 升级 `DebugStickmanVisualizer.kt` 头顶牌，实现气泡消息展示与实时语音声波/静音状态联动。
 
 ---
 
