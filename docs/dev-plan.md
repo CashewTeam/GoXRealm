@@ -42,7 +42,7 @@
 | **Phase 17** | PICO 联机大厅 UI 与本地开服闭环（对齐桌面端） | 实现 `LanProfileStore` 持久化、内嵌服务端管理器，及腕上大厅 3 Tab：服务器（收藏+LAN+直连）、本地开服（配置+日志+加入本机）、档案与设置 | `[x]` |
 | **Phase 18** | 房间内腕上控台（世界 / 语音 / 座位布局 / 房间） | 房内常驻快捷栏（快捷闭麦、左下角消息 HUD 开关与红点）；4 大房内 Tab 覆盖 XR 世界接管与转盘、语音调参、座位布局与角色授权、切房/创房 | `[x]` |
 | **Phase 19** | 视野左下角 30s 消息 HUD 与玩家头顶气泡/语音态 | 实现 `ChatHudStateMachine`（30s 自动隐藏 + 手动常开 + 发送面板）与 `HudFollowSolver`；升级 `DebugStickmanVisualizer` 头顶气泡与语音状态动画 | `[x]` |
-| **Phase 20** | PICO 原生空间音频与实时语音收发管线 | 实现 16kHz PCM16 采集（`AudioRecord` + AEC/VAD/PTT）与 PICO 原生 `SpatialAudioTrackExtension`（`OBJECT` 模式绑定头部 `Entity` + RMS 回传），全端联调 | `[ ]` |
+| **Phase 20** | PICO 原生空间音频与实时语音收发管线 | 实现 16kHz PCM16 采集（`AudioRecord` + AEC/VAD/PTT）与 PICO 原生 `SpatialAudioTrackExtension`（`OBJECT` 模式绑定头部 `Entity` + RMS 回传），全端联调 | `[x]` |
 
 ---
 
@@ -261,19 +261,19 @@ flowchart LR
      - 超过 `30s` 无语音流、玩家离开房间（`player_leave`）、切换房间、断开连接或 `Stage onStop` 时，立即排入主线程清理空闲通道并调用 `ext.release()` + `audioTrack.release()`，确保活跃空间音频实例数恒远低于 PICO 系统 40 上限。
 
 - **任务项**
-  - [ ] 新增 `lan/core/VoiceVadEngine.kt` 及其 L1 JVM 单元测试。
-  - [ ] 实现 `lan/audio/VoiceCaptureEngine.kt`（16kHz Mono PCM16、AEC/NS、VAD/PTT/闭麦/耳返）。
-  - [ ] 实现 `lan/audio/SpatialVoicePlaybackEngine.kt`（`@MainThread` 绑定 `SpatialAudioTrackExtension(OBJECT)` 到玩家头部 `Entity`、抖动缓冲、RMS 统计与安全回收）。
-  - [ ] 在 `DebugStickmanVisualizer.kt` 暴露稳定 `headAudioEntity` 子节点并接入 `GameScene.kt` 主循环与生命周期释放。
+  - [x] 新增 `lan/core/VoiceVadEngine.kt` 及其 L1 JVM 单元测试。
+  - [x] 实现 `lan/audio/VoiceCaptureEngine.kt`（16kHz Mono PCM16、AEC/NS、VAD/PTT/闭麦/耳返）。
+  - [x] 实现 `lan/audio/SpatialVoicePlaybackEngine.kt`（`@MainThread` 绑定 `SpatialAudioTrackExtension(OBJECT)` 到玩家头部 `Entity`、抖动缓冲、RMS 统计与安全回收）。
+  - [x] 在 `DebugStickmanVisualizer.kt` 暴露稳定 `headAudioEntity` 子节点并接入 `GameScene.kt` 主循环与生命周期释放。
 
 ---
 
 ## 4. 总体回归与真机验收清单
 
 ### 自动化验证
-- [ ] `VRMLanServer` 仓库：`CGO_ENABLED=0 go test -count=1 ./src/shared/... ./src/server/... ./src/client/...` 全量通过（含 `EmbeddedServer` 并发开服/鉴权、`PollVoiceFramesCompact`、`OnChat` 单测）。
-- [ ] `VRMLanServer` 仓库：`.\scripts\build-android.ps1` 成功构建单份 `vrmclient.aar`（~3 MB 级，无双 AAR `libgojni.so` 冲突）。
-- [ ] `SpatialPlaneDemo` 仓库：`.\gradlew.bat spotlessApply testDebugUnitTest assembleDebug --no-daemon` 通过（覆盖 `WatchPoseSolverTest`、`ChatHudStateMachineTest`、`HudFollowSolverTest`、`ChatBubbleLayoutTest`、`VoiceVadEngineTest` 及全部既有测试）。
+- [x] `VRMLanServer` 仓库：`CGO_ENABLED=0 go test -count=1 ./src/shared/... ./src/server/... ./src/client/...` 全量通过（含 `EmbeddedServer` 并发开服/鉴权、`PollVoiceFramesCompact`、`OnChat` 单测）。
+- [x] `VRMLanServer` 仓库：`.\scripts\build-android.ps1` 成功构建单份 `vrmclient.aar`（~3 MB 级，无双 AAR `libgojni.so` 冲突）。
+- [x] `SpatialPlaneDemo` 仓库：`.\gradlew.bat spotlessApply testDebugUnitTest assembleDebug --no-daemon` 通过（覆盖 `WatchPoseSolverTest`、`ChatHudStateMachineTest`、`HudFollowSolverTest`、`ChatBubbleLayoutTest`、`VoiceVadEngineTest` 及全部既有测试）。
 
 ### PICO 真机 + 桌面端双端实测验收
 - [ ] **本地开服与大厅闭环**：PICO 断网/内网环境下在腕上 UI 启动「本地开服」，一键「加入本机」成功并以管理员身份进入大厅；桌面端 `vrm-client-desktop.exe` 局域网扫描发现该 PICO 服务端并顺利连入同房。
