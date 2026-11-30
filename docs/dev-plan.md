@@ -40,7 +40,7 @@
 | **Phase 15** | Go 移动端统一 AAR 能力补齐（开服 / 房间 / 聊天 / 语音） | 在 `src/client/mobile` 合并导出 `EmbeddedServer`，补全房间 CRUD、角色授权、聊天收发与下行语音环形缓冲轮询，同步新 `vrmclient.aar` | `[x]` |
 | **Phase 16** | Miraru 风格腕上 UI 框架与权限体系 | 多权限运行时请求；移植 `WatchPoseSolver`（含手柄/头显降级）；实现腕上胶囊、玻璃面板、`BOTTOM`/`LEADING` 双布局与 `TabBar` | `[x]` |
 | **Phase 17** | PICO 联机大厅 UI 与本地开服闭环（对齐桌面端） | 实现 `LanProfileStore` 持久化、内嵌服务端管理器，及腕上大厅 3 Tab：服务器（收藏+LAN+直连）、本地开服（配置+日志+加入本机）、档案与设置 | `[x]` |
-| **Phase 18** | 房间内腕上控台（世界 / 语音 / 座位布局 / 房间） | 房内常驻快捷栏（快捷闭麦、左下角消息 HUD 开关与红点）；4 大房内 Tab 覆盖 XR 世界接管与转盘、语音调参、座位布局与角色授权、切房/创房 | `[ ]` |
+| **Phase 18** | 房间内腕上控台（世界 / 语音 / 座位布局 / 房间） | 房内常驻快捷栏（快捷闭麦、左下角消息 HUD 开关与红点）；4 大房内 Tab 覆盖 XR 世界接管与转盘、语音调参、座位布局与角色授权、切房/创房 | `[x]` |
 | **Phase 19** | 视野左下角 30s 消息 HUD 与玩家头顶气泡/语音态 | 实现 `ChatHudStateMachine`（30s 自动隐藏 + 手动常开 + 发送面板）与 `HudFollowSolver`；升级 `DebugStickmanVisualizer` 头顶气泡与语音状态动画 | `[ ]` |
 | **Phase 20** | PICO 原生空间音频与实时语音收发管线 | 实现 16kHz PCM16 采集（`AudioRecord` + AEC/VAD/PTT）与 PICO 原生 `SpatialAudioTrackExtension`（`OBJECT` 模式绑定头部 `Entity` + RMS 回传），全端联调 | `[ ]` |
 
@@ -198,9 +198,9 @@ flowchart LR
    - **Tab 4「房间」**：查询房间列表（`FetchRoomsJSON`），显示各房人数与世界类型并一键切房；内置 **「新建房间」** 折叠表单（房间名、人数上限、初始布局、初始世界类型），支持非管理员直接建房并切入。
 
 - **任务项**
-  - [ ] 扩展 `LanSessionAdapter.kt`：新增 `fetchRooms()`、`createRoom(...)`、`switchRoom(...)`、`updateRoomLayout(...)`、`updatePlayerRole(...)` 及其 UI 状态字段。
-  - [ ] 实现 `lan/ui/watch/InRoomWatchContent.kt` 顶部快捷栏及 **世界 / 语音 / 座位 / 房间** 4 个 Tab 面板。
-  - [ ] 核对腕上 UI 各按钮触发与 `XRWorldSyncManager` / `WorldStagingTurntableVisualizer` / `RoomWorldAnchorManager` 交互无冲突。
+  - [x] 扩展 `LanSessionAdapter.kt`：新增 `fetchRooms()`、`createRoom(...)`、`switchRoom(...)`、`updateRoomLayout(...)`、`updatePlayerRole(...)` 及其 UI 状态字段。
+  - [x] 实现 `lan/ui/watch/InRoomWatchContent.kt` 顶部快捷栏及 **世界 / 语音 / 座位 / 房间** 4 个 Tab 面板。
+  - [x] 核对腕上 UI 各按钮触发与 `XRWorldSyncManager` / `WorldStagingTurntableVisualizer` / `RoomWorldAnchorManager` 交互无冲突。
 
 ---
 
