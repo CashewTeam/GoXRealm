@@ -68,8 +68,9 @@ type localBridge struct {
 	embedded   *embeddedServerHost
 	edition    string
 
-	winMu sync.Mutex
-	win   *mygo.Window
+	winMu       sync.Mutex
+	win         *mygo.Window
+	pointerLock *nativePointerLockManager
 
 	cfgMu      sync.Mutex
 	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
@@ -218,6 +219,19 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		wsConns:            make(map[*bridgeWS]struct{}),
 	}
 	b.botGateway = newBotAPIGateway(b)
+	b.pointerLock = newNativePointerLockManager(
+		func(dx, dy float64) {
+			b.emitEvent("native_pointer_delta", map[string]float64{
+				"dx": dx,
+				"dy": dy,
+			})
+		},
+		func(locked bool) {
+			b.emitEvent("native_pointer_lock", map[string]bool{
+				"locked": locked,
+			})
+		},
+	)
 	b.botASR = newBotASRManager(
 		func(tr botVoiceTranscript) {
 			b.botGateway.RecordTranscript(tr)
@@ -475,6 +489,30 @@ func (b *localBridge) SetWindow(w *mygo.Window) {
 	b.winMu.Lock()
 	b.win = w
 	b.winMu.Unlock()
+
+	if w != nil && b.pointerLock != nil && b.pointerLock.Supported() {
+		w.OnBlur(func() {
+			b.releaseNativePointerLock(true)
+		})
+		w.OnHide(func() {
+			b.releaseNativePointerLock(true)
+		})
+		w.OnMinimize(func() {
+			b.releaseNativePointerLock(true)
+		})
+		w.OnClose(func(_ *mygo.CloseEvent) {
+			b.releaseNativePointerLock(false)
+		})
+		w.OnClosed(func() {
+			b.releaseNativePointerLock(false)
+		})
+	}
+}
+
+func (b *localBridge) releaseNativePointerLock(notify bool) {
+	if b.pointerLock != nil {
+		b.pointerLock.Unlock(notify)
+	}
 }
 
 func (b *localBridge) getWindow() *mygo.Window {
@@ -541,6 +579,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
 	mux.HandleFunc("GET /bridge/avatar/local/{hash}", b.handleAvatarLocalGet)
 	mux.HandleFunc("GET /bridge/avatar/{hash}", b.handleAvatarGet)
+	mux.HandleFunc("GET /bridge/pointer-lock", b.handlePointerLockGet)
+	mux.HandleFunc("POST /bridge/pointer-lock", b.handlePointerLockSet)
 	mux.HandleFunc("/bridge/ws", b.handleWS)
 
 	srv := &http.Server{
@@ -587,6 +627,9 @@ func (b *localBridge) Start() (string, error) {
 }
 
 func (b *localBridge) Stop() {
+	if b.pointerLock != nil {
+		b.pointerLock.Close()
+	}
 	if b.botVMC != nil {
 		_ = b.botVMC.Stop()
 	}
@@ -2268,7 +2311,11 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		b.wsMu.Lock()
 		delete(b.wsConns, ws)
+		remaining := len(b.wsConns)
 		b.wsMu.Unlock()
+		if remaining == 0 {
+			b.releaseNativePointerLock(false)
+		}
 		ws.close()
 	}()
 
@@ -2315,6 +2362,63 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func (b *localBridge) handlePointerLockGet(w http.ResponseWriter, r *http.Request) {
+	supported := b.pointerLock != nil && b.pointerLock.Supported()
+	locked := b.pointerLock != nil && b.pointerLock.IsLocked()
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{
+		"supported": supported,
+		"locked":    locked,
+	})
+}
+
+func (b *localBridge) handlePointerLockSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Locked bool `json:"locked"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	supported := b.pointerLock != nil && b.pointerLock.Supported()
+	if !supported {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"supported": false,
+			"locked":    false,
+		})
+		return
+	}
+	if req.Locked {
+		win := b.getWindow()
+		if win == nil {
+			writeBridgeJSON(w, http.StatusConflict, map[string]any{
+				"supported": true,
+				"locked":    false,
+				"error":     "window not ready",
+			})
+			return
+		}
+		locked, err := b.pointerLock.Lock(win)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{
+				"supported": true,
+				"locked":    false,
+				"error":     err.Error(),
+			})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]bool{
+			"supported": true,
+			"locked":    locked,
+		})
+		return
+	}
+	b.pointerLock.Unlock(false)
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{
+		"supported": true,
+		"locked":    false,
+	})
 }
 
 func withLoopbackCORS(next http.Handler) http.Handler {

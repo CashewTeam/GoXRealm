@@ -92,6 +92,12 @@ func Run(opts LaunchOptions) error {
 	}
 
 	mygo.App.SetName(winTitle)
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		bridge.releaseNativePointerLock(false)
+	})
+	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		bridge.releaseNativePointerLock(false)
+	})
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{

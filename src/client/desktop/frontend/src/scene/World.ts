@@ -21,6 +21,12 @@ import {
   ROOM_LAYOUT_ROUND,
   ROOM_LAYOUT_SIDE_BY_SIDE,
 } from "./seating";
+import {
+  detectPointerLockSupport,
+  isCameraToggleKey,
+  normalizeWheelZoomDelta,
+  shouldDisablePointerLockOnFailure,
+} from "./cameraInput";
 import { XRWorldRenderer } from "./XRWorldRenderer";
 import {
   JUMP_VELOCITY,
@@ -200,6 +206,10 @@ export class World {
   private camPitch = 0.25;
   private camDist = 4.2;
   private isPointerLocked = false;
+  private isNativePointerLocked = false;
+  private webPointerLockSupported = true;
+  private nativePointerLockSupported = false;
+  private pointerLockFailureCount = 0;
   private operationActive = false;
   private lastPointerLockExitAt = 0;
   private lastPointerLockEnterAt = 0;
@@ -208,6 +218,7 @@ export class World {
   private lockAttemptInFlight = false;
   private waitingForEscapeLock = false;
   private escapeLockTimer: number | null = null;
+  private isLeftDragging = false;
   private isRightDragging = false;
   private lastMouseX = 0;
   private lastMouseY = 0;
@@ -237,6 +248,11 @@ export class World {
   private onCoordsUpdate?: (pos: THREE.Vector3) => void;
   private onCameraModeChange?: (mode: CameraMode) => void;
   private onPointerLockChange?: (locked: boolean) => void;
+  private onPointerLockSupportChange?: (supported: boolean) => void;
+  private nativePointerLock?: {
+    lock: () => Promise<boolean>;
+    unlock: () => Promise<void>;
+  };
   private onCanvasInteract?: () => void;
 
   constructor(
@@ -248,6 +264,11 @@ export class World {
       onCoordsUpdate?: (pos: THREE.Vector3) => void;
       onCameraModeChange?: (mode: CameraMode) => void;
       onPointerLockChange?: (locked: boolean) => void;
+      onPointerLockSupportChange?: (supported: boolean) => void;
+      nativePointerLock?: {
+        lock: () => Promise<boolean>;
+        unlock: () => Promise<void>;
+      };
       onCanvasInteract?: () => void;
     }
   ) {
@@ -258,6 +279,8 @@ export class World {
     this.onCoordsUpdate = opts.onCoordsUpdate;
     this.onCameraModeChange = opts.onCameraModeChange;
     this.onPointerLockChange = opts.onPointerLockChange;
+    this.onPointerLockSupportChange = opts.onPointerLockSupportChange;
+    this.nativePointerLock = opts.nativePointerLock;
     this.onCanvasInteract = opts.onCanvasInteract;
 
     this.scene = new THREE.Scene();
@@ -647,11 +670,114 @@ export class World {
   }
 
   public get pointerLocked(): boolean {
-    return this.isPointerLocked;
+    return this.isPointerLocked || this.isNativePointerLocked;
+  }
+
+  public get isPointerLockSupported(): boolean {
+    return this.webPointerLockSupported || this.nativePointerLockSupported;
   }
 
   public get isOperationActive(): boolean {
-    return this.operationActive || this.isPointerLocked;
+    return this.operationActive || this.isPointerLocked || this.isNativePointerLocked;
+  }
+
+  public setNativePointerLockSupported(supported: boolean): void {
+    if (this.nativePointerLockSupported === supported) return;
+    this.nativePointerLockSupported = supported;
+    if (!supported && this.isNativePointerLocked) {
+      this.isNativePointerLocked = false;
+    }
+    this.onPointerLockSupportChange?.(this.isPointerLockSupported);
+    if (
+      supported &&
+      this.operationActive &&
+      this.inputEnabled &&
+      !this.webPointerLockSupported &&
+      !this.isNativePointerLocked
+    ) {
+      void this.acquireNativePointerLock();
+    }
+  }
+
+  public handleNativePointerDelta(dx: number, dy: number): void {
+    if (!this.inputEnabled || !this.operationActive || !this.isNativePointerLocked) return;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return;
+    this.applyLookDelta(dx, dy);
+  }
+
+  public handleNativePointerLockChange(locked: boolean): void {
+    if (!locked && this.isNativePointerLocked) {
+      this.isNativePointerLocked = false;
+      this.lastPointerLockExitAt = performance.now();
+      this.exitOperationMode();
+    }
+  }
+
+  private setDragLooking(dragging: boolean): void {
+    document.body.classList.toggle("drag-looking", dragging);
+  }
+
+  private markWebPointerLockUnsupported(): void {
+    if (!this.webPointerLockSupported) return;
+    this.webPointerLockSupported = false;
+    this.cancelPendingPointerLock();
+    this.onPointerLockSupportChange?.(this.isPointerLockSupported);
+    if (this.operationActive && this.inputEnabled && this.nativePointerLockSupported && !this.isNativePointerLocked) {
+      void this.acquireNativePointerLock();
+    }
+  }
+
+  private async acquireNativePointerLock(): Promise<boolean> {
+    if (
+      !this.inputEnabled ||
+      !this.operationActive ||
+      !this.nativePointerLockSupported ||
+      !this.nativePointerLock
+    ) {
+      return false;
+    }
+    if (this.isNativePointerLocked) {
+      return true;
+    }
+    if (this.lockAttemptInFlight) {
+      return false;
+    }
+    this.lockAttemptInFlight = true;
+    try {
+      const ok = await this.nativePointerLock.lock();
+      if (ok) {
+        if (!this.operationActive || !this.inputEnabled) {
+          void this.nativePointerLock.unlock();
+          return false;
+        }
+        this.isNativePointerLocked = true;
+        this.isLeftDragging = false;
+        this.isRightDragging = false;
+        this.setDragLooking(false);
+        return true;
+      }
+      this.nativePointerLockSupported = false;
+      this.onPointerLockSupportChange?.(this.isPointerLockSupported);
+      return false;
+    } catch {
+      this.nativePointerLockSupported = false;
+      this.onPointerLockSupportChange?.(this.isPointerLockSupported);
+      return false;
+    } finally {
+      this.lockAttemptInFlight = false;
+    }
+  }
+
+  /**
+   * Shared look delta entry point for Pointer Lock, drag-look fallback, and optional native bridges.
+   */
+  public applyLookDelta(dx: number, dy: number): void {
+    const sensitivity = 0.0026;
+    this.camYaw -= dx * sensitivity;
+    const pitchMin = this.cameraMode === "first" ? -1.35 : -0.25;
+    const pitchMax = this.cameraMode === "first" ? 1.35 : 1.25;
+    this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * sensitivity, pitchMin, pitchMax);
   }
 
   public get lastUnlockTimestamp(): number {
@@ -939,6 +1065,12 @@ export class World {
     if (!wasActive) {
       this.onPointerLockChange?.(true);
     }
+    if (!this.webPointerLockSupported) {
+      if (this.nativePointerLockSupported && this.nativePointerLock) {
+        return this.acquireNativePointerLock();
+      }
+      return Promise.resolve(false);
+    }
     if (waitForEscapeRelease) {
       this.waitingForEscapeLock = true;
       this.pendingAutoLock = true;
@@ -949,7 +1081,7 @@ export class World {
       this.escapeLockTimer = window.setTimeout(() => {
         this.escapeLockTimer = null;
         this.waitingForEscapeLock = false;
-        if (this.inputEnabled && this.operationActive && !this.isPointerLocked) {
+        if (this.inputEnabled && this.operationActive && this.webPointerLockSupported && !this.isPointerLocked) {
           void this.requestPointerLock({ deferOnFailure: true });
         }
       }, 260);
@@ -959,11 +1091,19 @@ export class World {
   }
 
   public exitOperationMode(): void {
-    const wasActive = this.operationActive || this.isPointerLocked;
+    const wasActive = this.operationActive || this.isPointerLocked || this.isNativePointerLocked;
+    const hadNativeLock = this.isNativePointerLocked || (this.nativePointerLockSupported && this.lockAttemptInFlight);
     this.operationActive = false;
+    this.isNativePointerLocked = false;
+    this.isLeftDragging = false;
+    this.isRightDragging = false;
+    this.setDragLooking(false);
     this.hasLastMouse = false;
     this.keys.clear();
     this.cancelPendingPointerLock();
+    if (hadNativeLock) {
+      void this.nativePointerLock?.unlock();
+    }
     if (document.pointerLockElement === this.renderer.domElement) {
       document.exitPointerLock();
       return;
@@ -977,10 +1117,17 @@ export class World {
     if (!this.inputEnabled) {
       return Promise.resolve(false);
     }
+    if (!this.webPointerLockSupported) {
+      if (this.nativePointerLockSupported && this.operationActive && this.nativePointerLock) {
+        return this.acquireNativePointerLock();
+      }
+      return Promise.resolve(false);
+    }
     const dom = this.renderer.domElement;
     if (document.pointerLockElement === dom) {
       this.cancelPendingPointerLock();
       this.isPointerLocked = true;
+      this.pointerLockFailureCount = 0;
       this.lockAttemptInFlight = false;
       return Promise.resolve(true);
     }
@@ -997,9 +1144,19 @@ export class World {
     }
 
     const reqFn = dom.requestPointerLock as (() => Promise<void> | void) | undefined;
-    if (!reqFn) {
+    if (typeof reqFn !== "function") {
+      this.markWebPointerLockUnsupported();
       return Promise.resolve(false);
     }
+
+    const handleLockFailure = () => {
+      this.pointerLockFailureCount += 1;
+      if (shouldDisablePointerLockOnFailure(performance.now(), this.lastPointerLockExitAt, this.pointerLockFailureCount)) {
+        this.markWebPointerLockUnsupported();
+      } else {
+        this.scheduleCooldownRetry(deferOnFailure);
+      }
+    };
 
     this.lockAttemptInFlight = true;
     try {
@@ -1010,19 +1167,20 @@ export class World {
             this.lockAttemptInFlight = false;
             const locked = document.pointerLockElement === dom;
             if (locked) {
+              this.pointerLockFailureCount = 0;
               if (!this.operationActive) {
                 document.exitPointerLock?.();
               } else {
                 this.cancelPendingPointerLock();
               }
             } else {
-              this.scheduleCooldownRetry(deferOnFailure);
+              handleLockFailure();
             }
             return locked;
           },
           () => {
             this.lockAttemptInFlight = false;
-            this.scheduleCooldownRetry(deferOnFailure);
+            handleLockFailure();
             return false;
           }
         );
@@ -1033,16 +1191,17 @@ export class World {
           this.lockAttemptInFlight = false;
           const locked = document.pointerLockElement === dom;
           if (locked) {
+            this.pointerLockFailureCount = 0;
             this.cancelPendingPointerLock();
           } else {
-            this.scheduleCooldownRetry(deferOnFailure);
+            handleLockFailure();
           }
           resolve(locked);
         }, 0);
       });
     } catch {
       this.lockAttemptInFlight = false;
-      this.scheduleCooldownRetry(deferOnFailure);
+      handleLockFailure();
       return Promise.resolve(false);
     }
   }
@@ -1550,6 +1709,12 @@ export class World {
   }
 
   private bindEvents(): void {
+    const dom = this.renderer.domElement;
+    this.webPointerLockSupported = detectPointerLockSupport(dom);
+    if (!this.webPointerLockSupported) {
+      this.onPointerLockSupportChange?.(this.isPointerLockSupported);
+    }
+
     window.addEventListener("resize", () => {
       const w = this.container.clientWidth;
       const h = Math.max(1, this.container.clientHeight);
@@ -1560,9 +1725,11 @@ export class World {
 
     window.addEventListener("keydown", (e) => {
       if (e.code === "F5") {
-        // Prevent WebView2 default page reload and switch camera mode when in-world.
+        // Prevent WebView2 default page reload even when typing.
         e.preventDefault();
-        if (this.inputEnabled && !e.repeat) {
+      }
+      if (isCameraToggleKey(e, this.isTypingInInput())) {
+        if (this.inputEnabled && !this.userInputSuppressed) {
           this.toggleCameraMode();
         }
         return;
@@ -1581,6 +1748,7 @@ export class World {
       if (
         this.inputEnabled &&
         this.operationActive &&
+        this.webPointerLockSupported &&
         this.pendingAutoLock &&
         !this.isPointerLocked &&
         !this.lockAttemptInFlight &&
@@ -1603,7 +1771,7 @@ export class World {
         // Wait 1 frame after Escape keyup so Chromium never treats the same Escape press as a lock-exit gesture.
         this.escapeLockTimer = window.setTimeout(() => {
           this.escapeLockTimer = null;
-          if (this.inputEnabled && this.operationActive && !this.isPointerLocked) {
+          if (this.inputEnabled && this.operationActive && this.webPointerLockSupported && !this.isPointerLocked) {
             void this.requestPointerLock({ deferOnFailure: true });
           }
         }, 20);
@@ -1611,31 +1779,45 @@ export class World {
     });
     window.addEventListener("blur", () => {
       this.keys.clear();
+      this.isLeftDragging = false;
       this.isRightDragging = false;
+      this.setDragLooking(false);
       this.exitOperationMode();
     });
 
-    const dom = this.renderer.domElement;
     dom.tabIndex = -1;
     dom.addEventListener("contextmenu", (e) => e.preventDefault());
 
-    // Game-style mouse look: clicking the 3D viewport immediately enters operation mode (0ms) and locks cursor; ESC releases it.
+    // Game-style mouse look: Web Pointer Lock, macOS Native Pointer Lock, or drag-look fallback.
     dom.addEventListener("mousedown", (e) => {
       if (!this.inputEnabled || this.userInputSuppressed) return;
       void this.voiceManager?.resumeAudioContext();
-      if (e.button === 0 && document.pointerLockElement !== dom) {
+      if (e.button === 0 && document.pointerLockElement !== dom && !this.isNativePointerLocked) {
         this.onCanvasInteract?.();
-        void this.enterOperationMode({ x: e.clientX, y: e.clientY });
-      } else if (e.button === 2) {
+        if (!this.isPointerLockSupported) {
+          this.isLeftDragging = true;
+          this.lastMouseX = e.clientX;
+          this.lastMouseY = e.clientY;
+          this.hasLastMouse = true;
+          this.setDragLooking(true);
+          if (!this.operationActive) {
+            void this.enterOperationMode({ x: e.clientX, y: e.clientY });
+          }
+        } else {
+          void this.enterOperationMode({ x: e.clientX, y: e.clientY });
+        }
+      } else if (e.button === 2 && !this.isNativePointerLocked) {
         this.isRightDragging = true;
         this.lastMouseX = e.clientX;
         this.lastMouseY = e.clientY;
         this.hasLastMouse = true;
+        this.setDragLooking(true);
       }
     });
 
     dom.addEventListener("click", (e) => {
       if (!this.inputEnabled || this.userInputSuppressed || e.button !== 0 || document.pointerLockElement === dom) return;
+      if (!this.webPointerLockSupported) return;
       this.onCanvasInteract?.();
       if (!this.lockAttemptInFlight) {
         void this.enterOperationMode({ x: e.clientX, y: e.clientY });
@@ -1648,6 +1830,7 @@ export class World {
       this.isPointerLocked = document.pointerLockElement === dom;
       this.lockAttemptInFlight = false;
       if (this.isPointerLocked) {
+        this.pointerLockFailureCount = 0;
         this.lastPointerLockEnterAt = performance.now();
         this.cancelPendingPointerLock();
         this.operationActive = true;
@@ -1659,6 +1842,9 @@ export class World {
         if (wasLocked) {
           this.lastPointerLockExitAt = performance.now();
           this.operationActive = false;
+          this.isLeftDragging = false;
+          this.isRightDragging = false;
+          this.setDragLooking(false);
           this.hasLastMouse = false;
           this.cancelPendingPointerLock();
           this.onPointerLockChange?.(false);
@@ -1668,13 +1854,22 @@ export class World {
 
     document.addEventListener("pointerlockerror", () => {
       this.lockAttemptInFlight = false;
+      this.pointerLockFailureCount += 1;
+      if (shouldDisablePointerLockOnFailure(performance.now(), this.lastPointerLockExitAt, this.pointerLockFailureCount)) {
+        this.markWebPointerLockUnsupported();
+      }
     });
 
     window.addEventListener("mouseup", () => {
+      this.isLeftDragging = false;
       this.isRightDragging = false;
+      this.setDragLooking(false);
     });
 
     window.addEventListener("mousemove", (e) => {
+      if (this.isNativePointerLocked) {
+        return;
+      }
       this.trackedMouseX = e.clientX;
       this.trackedMouseY = e.clientY;
       this.hasTrackedMouse = true;
@@ -1688,7 +1883,16 @@ export class World {
         // Filter occasional Chromium/WebView2 pointer-lock jump spikes (tighter right on lock upgrade)
         const maxDelta = performance.now() - this.lastPointerLockEnterAt < 80 ? 150 : 300;
         if (Math.abs(dx) > maxDelta || Math.abs(dy) > maxDelta) return;
-      } else if (this.operationActive) {
+      } else if (this.isLeftDragging || this.isRightDragging) {
+        if (this.hasLastMouse) {
+          dx = e.clientX - this.lastMouseX;
+          dy = e.clientY - this.lastMouseY;
+        }
+        this.lastMouseX = e.clientX;
+        this.lastMouseY = e.clientY;
+        this.hasLastMouse = true;
+        if (Math.abs(dx) > 250 || Math.abs(dy) > 250) return;
+      } else if (this.operationActive && this.webPointerLockSupported) {
         // Instant 0ms camera look while Chromium's post-Escape pointer-lock cooldown completes in background
         if (this.hasLastMouse) {
           dx = e.clientX - this.lastMouseX;
@@ -1698,29 +1902,24 @@ export class World {
         this.lastMouseY = e.clientY;
         this.hasLastMouse = true;
         if (Math.abs(dx) > 250 || Math.abs(dy) > 250) return;
-      } else if (this.isRightDragging) {
-        dx = e.clientX - this.lastMouseX;
-        dy = e.clientY - this.lastMouseY;
-        this.lastMouseX = e.clientX;
-        this.lastMouseY = e.clientY;
       } else {
         return;
       }
 
-      const sensitivity = 0.0026;
-      this.camYaw -= dx * sensitivity;
-      const pitchMin = this.cameraMode === "first" ? -1.35 : -0.25;
-      const pitchMax = this.cameraMode === "first" ? 1.35 : 1.25;
-      this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * sensitivity, pitchMin, pitchMax);
+      this.applyLookDelta(dx, dy);
     });
 
     dom.addEventListener(
       "wheel",
       (e) => {
+        if (e.ctrlKey) {
+          // Prevent trackpad pinch gestures on the 3D canvas from zooming the entire WebView UI.
+          e.preventDefault();
+        }
         if (!this.inputEnabled || this.cameraMode === "first") return;
-        this.camDist = THREE.MathUtils.clamp(this.camDist + e.deltaY * 0.004, 1.6, 12.0);
+        this.camDist = THREE.MathUtils.clamp(this.camDist + normalizeWheelZoomDelta(e), 1.6, 12.0);
       },
-      { passive: true }
+      { passive: false }
     );
   }
 

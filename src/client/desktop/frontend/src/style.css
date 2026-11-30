@@ -2039,9 +2039,18 @@ body {
   pointer-events: none !important;
 }
 
-body.operation-mode,
-body.operation-mode * {
+body.operation-mode:not(.drag-look-mode),
+body.operation-mode:not(.drag-look-mode) * {
   cursor: none !important;
+}
+
+body.operation-mode.drag-look-mode canvas {
+  cursor: grab;
+}
+
+body.operation-mode.drag-look-mode.drag-looking,
+body.operation-mode.drag-look-mode.drag-looking * {
+  cursor: grabbing !important;
 }
 
 body.operation-mode .hud-stats-card,

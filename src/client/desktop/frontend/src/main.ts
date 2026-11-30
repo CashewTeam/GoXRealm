@@ -341,12 +341,13 @@ let hudMenuOpen = false;
 let chatInputOpen = false;
 let chatReturnToOperation = false;
 let tabListOpen = false;
+let pointerLockSupported = true;
 let savedCameraMode: CameraMode = readStoredCameraMode();
 const playerSeatMap = new Map<number, RoomPlayerEntry>();
 
 function syncCameraModeUi(mode: CameraMode): void {
   hudCameraMode.textContent =
-    mode === "first" ? "视角：第一人称 (按 F5 切换)" : "视角：第三人称 (按 F5 切换)";
+    mode === "first" ? "视角：第一人称 (按 F / F5 切换)" : "视角：第三人称 (按 F / F5 切换)";
 }
 
 function normalizePort(raw: string | number): number {
@@ -1416,9 +1417,11 @@ function isNoInWorldModalOpen(): boolean {
 }
 
 function defaultPointerHintText(menuOpen: boolean): string {
-  return menuOpen
-    ? "菜单已展开 · 按 T 聊天 · 按 ESC 或点击画面进入操作 · 按 Tab 查看玩家列表"
-    : "按 T 聊天 · 按 ESC 打开菜单 · 按 Tab 查看玩家列表 · 点击画面锁定视角 · 按 F5 切换视角";
+  if (menuOpen) {
+    return "菜单已展开 · 按 T 聊天 · 按 ESC 或点击画面进入操作 · 按 Tab 查看玩家列表";
+  }
+  const lookHint = pointerLockSupported ? "点击画面锁定视角" : "按住鼠标拖拽旋转视角";
+  return `按 T 聊天 · 按 ESC 打开菜单 · 按 Tab 查看玩家列表 · ${lookHint} · 按 F / F5 切换视角`;
 }
 
 function openQuickChat(): void {
@@ -2504,6 +2507,12 @@ const bridge = new BridgeClient({
   onBotAsrRms(ev) {
     updateAsrRmsMeter(ev);
   },
+  onNativePointerDelta(dx, dy) {
+    world.handleNativePointerDelta(dx, dy);
+  },
+  onNativePointerLock(locked) {
+    world.handleNativePointerLockChange(locked);
+  },
 });
 
 bridge.setRpcHandler(async (method, params) => {
@@ -2733,7 +2742,7 @@ const world = new World(canvasRoot, {
   },
   onPointerLockChange(operating) {
     document.body.classList.toggle("operation-mode", operating);
-    crosshair.classList.toggle("hidden", !operating);
+    crosshair.classList.toggle("hidden", !operating || !pointerLockSupported);
     pointerHint.classList.toggle("hint-hidden", operating);
     if (homeOverlay.classList.contains("hidden")) {
       if (operating) {
@@ -2746,7 +2755,33 @@ const world = new World(canvasRoot, {
       }
     }
   },
+  onPointerLockSupportChange(supported) {
+    pointerLockSupported = supported;
+    document.body.classList.toggle("drag-look-mode", !supported);
+    if (!supported) {
+      crosshair.classList.add("hidden");
+    } else if (world.isOperationActive) {
+      crosshair.classList.remove("hidden");
+    }
+    if (!chatInputOpen) {
+      pointerHint.textContent = defaultPointerHintText(hudMenuOpen);
+    }
+  },
+  nativePointerLock: {
+    lock: async () => (await bridge.setNativePointerLock(true)).locked,
+    unlock: async () => {
+      await bridge.setNativePointerLock(false);
+    },
+  },
 });
+
+pointerLockSupported = world.isPointerLockSupported;
+document.body.classList.toggle("drag-look-mode", !pointerLockSupported);
+if (bridge.isLoopbackMode) {
+  void bridge.getNativePointerLockStatus().then((st) => {
+    world.setNativePointerLockSupported(st.supported);
+  });
+}
 
 // Push-to-Talk (V), Quick Chat (T), R seat reset, Tab player list & global Escape HUD menu/modals
 window.addEventListener("keydown", (e) => {
