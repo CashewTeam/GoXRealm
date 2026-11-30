@@ -20,8 +20,10 @@ export const inject = ['agents', 'systemPrompt']
 const DEFAULTS = {
   /** Bot 网关根地址；listenAddr 可在 bot_config.json 中改。 */
   baseUrl: 'http://127.0.0.1:25600',
-  /** 鉴权 token；留空则尝试 botConfigPath 或环境变量 VRM_BOT_AUTH_TOKEN。 */
+  /** 鉴权 token；留空则尝试 DSH 凭据 (tokenRef)、botConfigPath 或环境变量 VRM_BOT_AUTH_TOKEN。 */
   authToken: '',
+  /** 与 vrm-bot-mcp 共用的 DSH 凭据引用名；authToken 留空时从 DSH 凭据存储读取。 */
+  tokenRef: 'VRM_BOT_MCP_TOKEN',
   /** 直接指向 bot_config.json，自动读取 authToken 与 listenAddr。 */
   botConfigPath: '',
   /** 'fixed' 绑固定 Session；'per_room' 按 roomId 走 roomSessions 映射。 */
@@ -70,8 +72,12 @@ const DEFAULTS = {
 const RECONNECT_DELAYS = [1000, 2000, 5000, 15000]
 
 export const Config = Schema.object({
-  baseUrl: Schema.string().default(DEFAULTS.baseUrl),
-  authToken: Schema.string().default(DEFAULTS.authToken).role('secret'),
+  baseUrl: Schema.string().default(DEFAULTS.baseUrl).volatile(),
+  authToken: Schema.string().default(DEFAULTS.authToken).role('secret').volatile(),
+  tokenRef: Schema.union([
+    Schema.const('VRM_BOT_MCP_TOKEN'),
+    Schema.const('VRM_BOT_MCP_ALT_TOKEN'),
+  ]).default(DEFAULTS.tokenRef).volatile(),
   botConfigPath: Schema.string().default(DEFAULTS.botConfigPath),
   sessionRouting: Schema.union([Schema.const('fixed'), Schema.const('per_room')]).default(DEFAULTS.sessionRouting),
   sessionId: Schema.string().default(DEFAULTS.sessionId)
@@ -83,7 +89,7 @@ export const Config = Schema.object({
   maxVoiceAgeMs: Schema.number().default(DEFAULTS.maxVoiceAgeMs),
   autoReplyViaRest: Schema.boolean().default(DEFAULTS.autoReplyViaRest),
   stateFile: Schema.string().default(DEFAULTS.stateFile),
-  enableVoiceAsr: Schema.boolean().default(DEFAULTS.enableVoiceAsr),
+  enableVoiceAsr: Schema.boolean().default(DEFAULTS.enableVoiceAsr).volatile(),
   enablePhotos: Schema.boolean().default(DEFAULTS.enablePhotos),
   maxPhotosPerTurn: Schema.number().default(DEFAULTS.maxPhotosPerTurn),
   inlinePhotoBlocks: Schema.boolean().default(DEFAULTS.inlinePhotoBlocks),
@@ -129,8 +135,25 @@ export function apply(ctx, config) {
   }
 
   // ---- 鉴权与地址 -----------------------------------------------------------
-  let baseUrl = String(cfg.baseUrl).replace(/\/+$/, '')
-  let token = String(cfg.authToken || process.env.VRM_BOT_AUTH_TOKEN || '')
+  const readVolatile = (value, fallback) => {
+    const raw = typeof value === 'object' && value !== null && typeof value.get === 'function'
+      ? value.get()
+      : value
+    return raw === undefined ? fallback : raw
+  }
+  const readConfiguredBaseUrl = () =>
+    String(readVolatile(cfg.baseUrl, DEFAULTS.baseUrl) || DEFAULTS.baseUrl).replace(/\/+$/, '')
+  const readConfiguredAuthToken = () =>
+    String(readVolatile(cfg.authToken, DEFAULTS.authToken) || '').trim()
+  const readConfiguredTokenRef = () =>
+    String(readVolatile(cfg.tokenRef, DEFAULTS.tokenRef) || DEFAULTS.tokenRef).trim()
+  const isVoiceAsrEnabled = () =>
+    Boolean(readVolatile(cfg.enableVoiceAsr, DEFAULTS.enableVoiceAsr))
+
+  let baseUrl = readConfiguredBaseUrl()
+  let token = readConfiguredAuthToken() || String(process.env.VRM_BOT_AUTH_TOKEN || '').trim()
+  let voiceAsrEnabled = isVoiceAsrEnabled()
+
   function reloadBotConfigFromDisk(forceOverride = false) {
     const cfgPath = String(cfg.botConfigPath || '').trim()
     if (!cfgPath) return false
@@ -145,7 +168,7 @@ export function apply(ctx, config) {
       }
       if (fileAddr) {
         const nextBaseUrl = `http://${fileAddr}`
-        if ((forceOverride || !cfg.baseUrl) && nextBaseUrl !== baseUrl) {
+        if ((forceOverride || !readConfiguredBaseUrl()) && nextBaseUrl !== baseUrl) {
           baseUrl = nextBaseUrl
           updated = true
         }
@@ -160,7 +183,19 @@ export function apply(ctx, config) {
   if (!token && cfg.botConfigPath) {
     reloadBotConfigFromDisk(false)
   }
-  if (!token) warn('未配置 authToken，请求可能被 401 拒绝')
+
+  async function resolveCredentialToken(ref) {
+    if (!ref) return ''
+    try {
+      const creds = typeof ctx.get === 'function' ? ctx.get('credentials') : ctx.credentials
+      if (!creds || typeof creds.resolve !== 'function') return ''
+      const resolved = await creds.resolve(ref)
+      return String(resolved?.value ?? '').trim()
+    } catch (error) {
+      warn('读取 DSH 凭据失败:', error?.message ?? error)
+      return ''
+    }
+  }
 
   const httpUrl = path => `${baseUrl}${path}`
   const authHeaders = () => (token ? { authorization: `Bearer ${token}` } : {})
@@ -272,7 +307,7 @@ export function apply(ctx, config) {
         warnOnce(`room-${forRoom}`, `房间 ${forRoom} 未配置 roomSessions 映射，回退到默认 Session`)
       }
     }
-    const sessionId = typeof cfg.sessionId === 'string' ? cfg.sessionId : cfg.sessionId?.get()
+    const sessionId = String(readVolatile(cfg.sessionId, '') || '')
     if (sessionId) {
       const chosen = agents.get(sessionId)
       if (chosen) return chosen
@@ -627,7 +662,7 @@ export function apply(ctx, config) {
   }
 
   function handleVoiceTranscriptFrame(frame) {
-    if (!cfg.enableVoiceAsr || frame.topic !== 'voice_asr') return
+    if (!isVoiceAsrEnabled() || frame.topic !== 'voice_asr') return
     const data = frame.data ?? {}
     if (data.isSelf ?? (selfPlayerId > 0 && data.playerId === selfPlayerId)) return
     if (Number.isSafeInteger(frame.seq) && frame.seq > 0) {
@@ -640,7 +675,7 @@ export function apply(ctx, config) {
   }
 
   function handleVoicePartialFrame(frame) {
-    if (!cfg.enableVoiceAsr || frame.topic !== 'voice_asr') return
+    if (!isVoiceAsrEnabled() || frame.topic !== 'voice_asr') return
     const data = frame.data ?? {}
     if (data.isSelf ?? (selfPlayerId > 0 && data.playerId === selfPlayerId)) return
     const id = data?.roomId ?? roomId ?? 0
@@ -797,6 +832,55 @@ export function apply(ctx, config) {
     }
   }
 
+  let configSyncChain = Promise.resolve()
+  function syncRuntimeConfig({ reconnect = false, logMissingToken = false } = {}) {
+    configSyncChain = configSyncChain.then(async () => {
+      if (stopped) return false
+      const prevBaseUrl = baseUrl
+      const prevToken = token
+      const prevVoiceAsr = voiceAsrEnabled
+
+      const nextBaseUrl = readConfiguredBaseUrl()
+      const nextVoiceAsr = isVoiceAsrEnabled()
+      let nextToken = readConfiguredAuthToken()
+      if (!nextToken) {
+        nextToken = await resolveCredentialToken(readConfiguredTokenRef())
+      }
+      if (!nextToken) {
+        nextToken = String(process.env.VRM_BOT_AUTH_TOKEN || '').trim()
+      }
+      if (stopped) return false
+
+      baseUrl = nextBaseUrl
+      token = nextToken
+      voiceAsrEnabled = nextVoiceAsr
+      if (!token && cfg.botConfigPath) {
+        reloadBotConfigFromDisk(false)
+      }
+
+      const changed = baseUrl !== prevBaseUrl || token !== prevToken || voiceAsrEnabled !== prevVoiceAsr
+      if (logMissingToken && !token) {
+        warn('未配置 authToken 或 DSH 凭据，请求可能被 401 拒绝')
+      }
+      if (reconnect && changed) {
+        log('检测到配置更新，重连 Bot 网关:', baseUrl, `voiceAsr=${voiceAsrEnabled}`)
+        reconnectAttempt = 0
+        authProbeNotified = false
+        if (reconnectTimer !== undefined) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = undefined
+        }
+        teardownSocket()
+        connect()
+      }
+      return changed
+    }).catch(error => {
+      warn('同步运行时配置失败:', error?.message ?? error)
+      return false
+    })
+    return configSyncChain
+  }
+
   async function probeAuthError() {
     const now = Date.now()
     if (now - lastAuthProbeAt < 30000) return
@@ -812,17 +896,23 @@ export function apply(ctx, config) {
           warn('Bot 网关鉴权失败 (HTTP 401)：当前 authToken 与 bot_config.json 不一致，请在 设置 → VRM Bridge 更新 Token 或配置 botConfigPath')
         }
         reloadBotConfigFromDisk(true)
+        void syncRuntimeConfig({ reconnect: true })
       }
     } catch { /* 网关尚未监听，忽略 */ }
   }
 
   function connect() {
     if (stopped) return
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
+    }
+    if (socket) teardownSocket()
     const url = new URL('/api/v1/bot/ws', baseUrl)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     const topics = [
       'chat',
-      cfg.enableVoiceAsr ? 'voice_asr' : '',
+      voiceAsrEnabled ? 'voice_asr' : '',
       cfg.enablePhotos ? 'photo' : '',
     ].filter(Boolean).join(',')
     url.searchParams.set('topics', topics)
@@ -940,7 +1030,18 @@ export function apply(ctx, config) {
     persistSeq(true)
   })
 
-  connect()
+  ctx.on('loader/volatile-update', () => {
+    void syncRuntimeConfig({ reconnect: true })
+  })
+  ctx.on('credentials/reference-updated', ref => {
+    if (ref === readConfiguredTokenRef()) {
+      void syncRuntimeConfig({ reconnect: true })
+    }
+  })
+
+  void syncRuntimeConfig({ reconnect: false, logMissingToken: true }).then(() => {
+    if (!stopped) connect()
+  })
 
   // ---- 系统提示词 -----------------------------------------------------------
   if (cfg.promptSection && ctx.systemPrompt) {

@@ -180,11 +180,12 @@ window.__ModuleLoader__.load({
 
         setStatus('saving')
         let mcpSaved = false
+        let nextRef = tokenRef
         try {
           const started = await runSave(async () => {
             if (urlChanged || tokenChanged) {
               // Stage a new token before switching endpoints. Neither endpoint receives the other's token.
-              const nextRef = urlChanged && tokenChanged
+              nextRef = urlChanged && tokenChanged
                 ? tokenRef === MCP_TOKEN_REF ? MCP_ALT_TOKEN_REF : MCP_TOKEN_REF
                 : tokenRef
               if (tokenChanged) {
@@ -204,12 +205,17 @@ window.__ModuleLoader__.load({
               }
             }
             if (bridgeWritable) {
+              const latestBridge = bridgeForm.getSnapshot()
               const bridgeOps = []
               if (urlChanged && bridgeBaseUrl) {
                 bridgeOps.push({ op: 'set', path: ['baseUrl'], value: bridgeBaseUrl })
               }
               if (tokenChanged) {
-                bridgeOps.push({ op: 'set', path: ['authToken'], value: token })
+                const currentBridgeTokenRef = latestBridge?.value?.tokenRef ?? bridge.value?.tokenRef ?? MCP_TOKEN_REF
+                if (nextRef !== currentBridgeTokenRef) {
+                  bridgeOps.push({ op: 'set', path: ['tokenRef'], value: nextRef })
+                }
+                bridgeOps.push({ op: 'set', path: ['authToken'], value: '' })
               }
               if (sessionChanged) {
                 bridgeOps.push(
@@ -222,14 +228,16 @@ window.__ModuleLoader__.load({
                 bridgeOps.push({ op: 'set', path: ['enableVoiceAsr'], value: nextVoiceAsr })
               }
               if (bridgeOps.length > 0) {
-                if (!await bridgeForm.mutate(bridgeOps, bridge.revision)) throw new Error('Session binding write refused')
+                const rev = latestBridge?.revision ?? bridge.revision
+                if (!await bridgeForm.mutate(bridgeOps, rev)) throw new Error('Session binding write refused')
                 if (sessionChanged) setSessionDraft(undefined)
                 if (voiceAsrChanged) setVoiceAsrDraft(undefined)
               }
             }
           })
           setStatus(started ? 'saved' : 'saveBusy')
-        } catch {
+        } catch (error) {
+          console.error('[vrm-bot-bridge] save failed:', error)
           setStatus(mcpSaved ? 'sessionFailed' : 'failed')
         }
       }
