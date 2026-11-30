@@ -9,6 +9,7 @@ import (
 
 	"vrmlanserver/src/server/core"
 	"vrmlanserver/src/server/transport"
+	"vrmlanserver/src/shared/apppath"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -68,10 +69,12 @@ type ServerController struct {
 }
 
 func NewServerController(configPath string) (*ServerController, error) {
+	configPath = apppath.ConfigPath(configPath, "config.json")
 	cfg, err := core.LoadOrCreateConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
+	cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
 	ctrl := &ServerController{
 		configPath:   configPath,
 		cfg:          cfg,
@@ -279,6 +282,7 @@ func (c *ServerController) SaveConfig(cfg core.Config) error {
 		c.notify()
 		return err
 	}
+	cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
 	lanAddrs := detectLANAddresses("", cfg.ListenAddr)
 	c.mu.Lock()
 	c.cfg = cfg

@@ -339,10 +339,10 @@ func TestBotASRManagerOnlineMockRealDoneProtocolAndReconnect(t *testing.T) {
 }
 
 func TestBotASRRealOnlineSidecarLiveInference(t *testing.T) {
-	binPath := filepath.Join("..", "..", "..", "assets", "asr", "sherpa-onnx-online-websocket-server.exe")
+	binPath := filepath.Join("..", "..", "..", filepath.FromSlash(clientcore.DefaultAsrBinPath()))
 	modelDir := filepath.Join("..", "..", "..", "assets", "asr", "streaming-zipformer-zh-en")
 	if _, err := os.Stat(binPath); err != nil {
-		t.Skip("local sherpa-onnx-online-websocket-server.exe not present; skipping live smoke test")
+		t.Skipf("local %s not present; skipping live smoke test", filepath.Base(binPath))
 	}
 	if _, _, _, _, err := resolveStreamingZipformerModelFiles(modelDir); err != nil {
 		t.Skip("local Zipformer model not present; skipping live smoke test")

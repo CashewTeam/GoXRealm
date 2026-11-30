@@ -8,6 +8,8 @@ import (
 	"net/url"
 
 	"github.com/egoist/mygo"
+
+	"vrmlanserver/src/shared/apppath"
 )
 
 //go:embed all:frontend/dist
@@ -46,18 +48,12 @@ func Run(opts LaunchOptions) error {
 		winTitle = "VRMLanBot (AI Agent)"
 	}
 
-	cfgPath := opts.ConfigPath
-	if cfgPath == "" {
-		if opts.BotEdition {
-			cfgPath = "bot_client_config.json"
-		} else {
-			cfgPath = "client_config.json"
-		}
+	defaultCfgName := "client_config.json"
+	if opts.BotEdition {
+		defaultCfgName = "bot_client_config.json"
 	}
-	botCfgPath := opts.BotConfigPath
-	if botCfgPath == "" {
-		botCfgPath = "bot_config.json"
-	}
+	cfgPath := apppath.ConfigPath(opts.ConfigPath, defaultCfgName)
+	botCfgPath := apppath.ConfigPath(opts.BotConfigPath, "bot_config.json")
 
 	var autoConn *botAutoConnect
 	if opts.AutoConnect != nil && opts.AutoConnect.ServerAddr != "" {
@@ -94,6 +90,8 @@ func Run(opts LaunchOptions) error {
 		}
 		mygo.SetFrontend(sub)
 	}
+
+	mygo.App.SetName(winTitle)
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{

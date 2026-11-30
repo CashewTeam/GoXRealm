@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 
 	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/shared/apppath"
 )
 
 const (
@@ -76,7 +77,7 @@ func resolveStreamingZipformerModelFiles(modelDir string) (encoderPath, decoderP
 	if trimmed == "" {
 		return "", "", "", "", errors.New("ASR 模型目录不能为空")
 	}
-	absDir, err := filepath.Abs(filepath.Clean(trimmed))
+	absDir, err := apppath.ResolveAssetPath(trimmed)
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("无效 ASR 模型目录 %q: %w", modelDir, err)
 	}
@@ -385,7 +386,7 @@ func (m *botASRManager) startLocked(cfg clientcore.BotConfig) error {
 		return nil
 	}
 
-	binAbs, err := filepath.Abs(filepath.Clean(cfg.AsrBinPath))
+	binAbs, err := apppath.ResolveAssetPath(cfg.AsrBinPath)
 	if err != nil {
 		errMsg := fmt.Sprintf("无效 sherpa-onnx 流式服务端路径 %q: %v", cfg.AsrBinPath, err)
 		m.setErrorState(true, errMsg)

@@ -1331,7 +1331,7 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     botMuteOutput.checked = st.config.muteOutputAudio;
     botLowPower.checked = st.config.lowPowerRender;
     botAsrEnabled.checked = Boolean(st.config.asrEnabled);
-    botAsrBinPath.value = st.config.asrBinPath ?? "assets/asr/sherpa-onnx-online-websocket-server.exe";
+    botAsrBinPath.value = st.config.asrBinPath ?? "";
     botAsrModelDir.value = st.config.asrModelDir ?? "assets/asr/streaming-zipformer-zh-en";
     botAsrVadThreshold.value = String(st.config.asrVadThreshold ?? 0.020);
     botAsrMinSpeechMs.value = String(st.config.asrMinSpeechMs ?? 200);
@@ -1389,7 +1389,7 @@ function readBotConfigFromInputs(): Partial<BotConfig> {
     muteOutputAudio: botMuteOutput.checked,
     lowPowerRender: botLowPower.checked,
     asrEnabled: botAsrEnabled.checked,
-    asrBinPath: botAsrBinPath.value.trim() || "assets/asr/sherpa-onnx-online-websocket-server.exe",
+    asrBinPath: botAsrBinPath.value.trim(),
     asrModelDir: botAsrModelDir.value.trim() || "assets/asr/streaming-zipformer-zh-en",
     asrVadThreshold: Number.isFinite(vadThreshold) ? vadThreshold : 0.020,
     asrMinSpeechMs: Number.isFinite(minSpeechMs) ? minSpeechMs : 200,

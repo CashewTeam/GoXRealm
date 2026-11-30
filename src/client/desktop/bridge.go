@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/egoist/mygo"
 
 	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/shared/apppath"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -182,14 +184,8 @@ func (b *bridgeWS) writeLoop(ctx context.Context) {
 }
 
 func newLocalBridge(opts bridgeOptions) *localBridge {
-	configPath := strings.TrimSpace(opts.ConfigPath)
-	if configPath == "" {
-		configPath = "client_config.json"
-	}
-	botConfigPath := strings.TrimSpace(opts.BotConfigPath)
-	if botConfigPath == "" {
-		botConfigPath = "bot_config.json"
-	}
+	configPath := apppath.ConfigPath(opts.ConfigPath, "client_config.json")
+	botConfigPath := apppath.ConfigPath(opts.BotConfigPath, "bot_config.json")
 	store, err := clientcore.LoadOrCreateProfileStore(configPath)
 	if err != nil {
 		store = clientcore.ClientProfileStore{}
@@ -280,7 +276,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		},
 	})
 	b.botVMC = newBotVMCReceiver(b.forwardExternalVMC)
-	b.client = clientcore.NewClient(clientcore.Callbacks{
+	b.client = clientcore.NewClientLazyCache(clientcore.Callbacks{
 		OnConnected: func(welcome protocol.WelcomeData) {
 			b.setLocalTransform(welcome.SpawnTransform)
 			b.botGateway.SetRoomWorld(welcome.Room.RoomID, welcome.Room.WorldType, welcome.Room.WorldOwnerPlayerID, welcome.Room.WorldOwnerName)
@@ -404,6 +400,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.broadcastBinary(rawFrame)
 		},
 	})
+	_ = b.client.SetAvatarCacheDir(apppath.CacheDir("client_avatars"))
 	b.botAudio.sendVoiceFn = b.client.SendVoice
 	b.botAudio.lookupPlayerNameFn = func(playerID uint32) string {
 		for _, p := range b.client.Players() {
@@ -421,7 +418,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 	}
 	b.embedded = newEmbeddedServerHost(
 		b.client.AvatarCache(),
-		filepath.Join(".", "cache", "embedded_server_avatars"),
+		apppath.CacheDir("embedded_server_avatars"),
 		embCfg,
 		func() []string {
 			b.cfgMu.Lock()
@@ -1774,7 +1771,13 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if b.edition == "desktop" && req.Active {
-		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "当前为普通桌面端，请运行独立 Bot 客户端 vrm-bot.exe"})
+		botBinName := "vrm-bot"
+		if runtime.GOOS == "windows" {
+			botBinName = "vrm-bot.exe"
+		} else if runtime.GOOS == "darwin" {
+			botBinName = "VRMLanBot.app / vrm-bot"
+		}
+		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "当前为普通桌面端，请运行独立 Bot 客户端 " + botBinName})
 		return
 	}
 	if b.edition == "bot" && !req.Active {

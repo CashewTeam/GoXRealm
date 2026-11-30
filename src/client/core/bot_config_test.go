@@ -2,6 +2,7 @@ package core
 
 import (
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -24,7 +25,7 @@ func TestBotConfigDefaultsAndNormalize(t *testing.T) {
 	}
 	if def.AsrEnabled || def.AsrNumThreads != 2 || def.AsrVadSilenceMs != 1000 ||
 		def.AsrVadThreshold != 0.020 || def.AsrMinSpeechMs != 200 ||
-		def.AsrBinPath != defaultAsrBinPath || def.AsrModelDir != defaultAsrModelDir {
+		def.AsrBinPath != DefaultAsrBinPath() || def.AsrModelDir != defaultAsrModelDir {
 		t.Fatalf("unexpected ASR defaults: %+v", def)
 	}
 
@@ -33,7 +34,7 @@ func TestBotConfigDefaultsAndNormalize(t *testing.T) {
 		AuthToken:       "",
 		VmcBlendMode:    "INVALID",
 		AsrBinPath:      `assets\asr\sherpa-onnx-offline-websocket-server.exe`,
-		AsrModelDir:     "assets/asr/sense-voice",
+		AsrModelDir:     `assets\asr\sense-voice`,
 		AsrNumThreads:   99,
 		AsrVadSilenceMs: 50,
 		AsrVadThreshold: 0.9,
@@ -45,8 +46,19 @@ func TestBotConfigDefaultsAndNormalize(t *testing.T) {
 	}
 	if custom.AsrNumThreads != 16 ||
 		custom.AsrVadSilenceMs != 250 || custom.AsrVadThreshold != 0.5 || custom.AsrMinSpeechMs != 100 ||
-		custom.AsrBinPath != defaultAsrBinPath || custom.AsrModelDir != defaultAsrModelDir {
+		custom.AsrBinPath != DefaultAsrBinPath() || custom.AsrModelDir != defaultAsrModelDir {
 		t.Fatalf("unexpected normalized ASR fields: %+v", custom)
+	}
+
+	// Verify opposite-OS default ASR binary path migrates cleanly to the current OS default.
+	if runtime.GOOS == "windows" {
+		custom.AsrBinPath = defaultAsrBinPathUnix
+	} else {
+		custom.AsrBinPath = defaultAsrBinPathWindows
+	}
+	custom.Normalize()
+	if custom.AsrBinPath != DefaultAsrBinPath() {
+		t.Fatalf("opposite-OS AsrBinPath = %q, want %q", custom.AsrBinPath, DefaultAsrBinPath())
 	}
 
 	custom.AsrVadThreshold = 0.001
