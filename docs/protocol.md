@@ -233,7 +233,7 @@
 }
 ```
 * 客户端在 `welcome` / `room_switched` 完成场景初始化后发送 `subscribed: true`。
-* 若房间处于 `worldType = 1` 且已有缓存 XR 网格，服务端立即按 **`<= 256 KB`（`MaxXRWorldSyncBatchBytes`）** 分批单播当前完整快照（第 0 批 `reset: true`，后续批次 `reset: false`）。
+* 若房间处于 `worldType = 1` 且已有缓存 XR 网格，服务端在房间级 **`worldSyncMu`** 串行保护下按 **`<= 256 KB`（`MaxXRWorldSyncBatchBytes`）** 分批单播当前完整快照（第 0 批 `reset: true`，后续批次 `reset: false`），保证同 `revision` 的多批次快照完整连续到达后再放行后续增量广播，杜绝乱序丢批。
 * **上传者本人与未订阅客户端** 不会收到实时转发的 `xr_world_sync`。
 
 #### 4) XR 接管者 -> 服务端 -> 已订阅客户端：`xr_world_sync`
@@ -256,7 +256,7 @@
   }
 }
 ```
-* **服务端校验与限额**：仅当前房间 `isAdmin && worldOwnerPlayerId == playerId` 的上传被接受；单房最多缓存 **`256`** 个 Mesh 分块（`MaxXRMeshChunksPerRoom`），单块上限 **`8192`** 顶点（`MaxXRMeshVerticesPerChunk`）与 **`49152`** 索引（`MaxXRMeshIndicesPerChunk`），单条信令包建议不超过 **`256 KB`**。
+* **服务端校验、并发序与限额**：仅当前房间 `isAdmin && worldOwnerPlayerId == playerId` 的上传被接受；单房最多缓存 **`2048`** 个 Mesh 分块（`MaxXRMeshChunksPerRoom`），单块上限 **`16384`** 顶点（`MaxXRMeshVerticesPerChunk`）与 **`98304`** 索引（`MaxXRMeshIndicesPerChunk`），单条信令包建议不超过 **`256 KB`**（WebSocket 单帧读上限 `4 MiB`，发送队列 `256` 条）。服务端校验失败或超容量丢块时记录告警日志；上传写库与广播通过 `worldSyncMu` 与 `world_subscribe` 快照互斥，确保多批次全量快照不被实时增量插队。
 * **`payloadB64` 二进制布局（Little-Endian）**：
 
 ```text
@@ -391,8 +391,9 @@ Payload 为 **标准 OSC 1.0 `#bundle`** 二进制包（桌面端 25 Hz 打包�
 * `/VMC/Ext/Blend/Apply`：无参数，提交当前帧表情权重。
 
 ### 4.3 `0x03 VOICE`（语音帧）
-* 桌面端通过 `AudioWorklet` 将麦克风音频重采样为 **16kHz 单声道 20ms PCM16**（`Flags = FLAG_VOICE_PCM16 | FLAG_ENCRYPTED`）。
-* 启用 VAD（自由麦）或 PTT（按住 `V` 键）时仅在说话期间发送，服务端零解码转发（可选按 `VoiceMaxDistance` 做距离裁剪）。
+* **桌面端**：通过 `AudioWorklet` 将麦克风音频重采样为 **16kHz 单声道 20ms PCM16**（`Flags = FLAG_VOICE_PCM16 | FLAG_ENCRYPTED`），经 Three.js HRTF `PositionalAudio` 渲染 3D 空间语音。
+* **PICO XR 端**：通过 Android `AudioRecord` 采集并重采样为同规格 **16kHz 单声道 20ms PCM16**，经 Go 核心加密收发后由 PICO 原生空间音频（`AudioComponent` + `AudioSource.fromStream` + 抖动缓冲）绑定至远端玩家头部 3D 实体播放。
+* 全平台启用 VAD（自由麦）或 PTT（按住发言）时仅在说话期间发送，服务端零解码转发（可选按 `VoiceMaxDistance` 做距离裁剪）。
 
 ---
 

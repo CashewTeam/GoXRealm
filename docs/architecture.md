@@ -10,7 +10,7 @@
 
 1. **轻量、纯 Go、零 CGO（服务端与客户端核心）**
    * 服务端核心（`src/server/core`）与客户端核心（`src/client/core`）均不依赖 UI 框架与 C 库（`CGO_ENABLED=0`）。
-   * 服务端与客户端均通过 `gomobile bind` 提供嵌入式/移动端外观包：`src/server/mobile`（Android / PICO 端内开房）与 `src/client/mobile`（经 `scripts/build-android.ps1` 构建为 `bin/android/vrmclient.aar` 供 Android / PICO 复用）。
+   * 服务端与客户端均通过 `gomobile bind` 提供嵌入式/移动端外观包：`src/server/mobile`（独立服务端外观包）与 `src/client/mobile`（同时导出 `MobileClient` 与嵌入式服务端 `EmbeddedServer`，经 `scripts/build-android.ps1` 编译为唯一 `bin/android/vrmclient.aar` 供 Android / PICO 复用，避免同进程双 `libgojni.so` 冲突）。
    * 客户端核心（`src/client/core`）被 **Desktop 客户端（MyGo WebUI）**、**Headless AI Bot** 与 **Android / PICO 客户端 SDK（`client/mobile`）** 直接复用，只维护一套网络、加密、缓存、配置与局域网发现代码。
 2. **多形态服务端宿主与目录隔离**
    * 输出严格拆分为 **`bin/server/`** 与 **`bin/client/`**，防止独立服务端与客户端在同一目录下混用配置和缓存目录。
@@ -69,8 +69,8 @@ flowchart TD
     subgraph ClientApps["客户端应用层"]
         DESKTOP["Desktop 客户端 (Type 2)\nsrc/client/cmd/desktop (vrm-client-desktop.exe)\n(MC大厅 · 数据驱动动画 · 60Hz 动态骨 · 3D语音 · XR Mesh 渲染与物理碰撞)"]
         HEADLESS["独立 AI Bot 客户端 (Type 0)\nsrc/client/cmd/bot (vrm-bot.exe)\n(独立配置文件 · 离屏视觉 · 无声卡语音/ASR · HTTP/WS · MCP)"]
-        MOBILE_SDK["移动端 JNI 外观包\nsrc/client/mobile (bin/android/vrmclient.aar)"]
-        XR["XR 客户端 (Type 1 — PICO SpatialPlaneDemo)\n纯 Mesh 扫描 · 三态预览 · 临时转盘 · P0/P1 带宽控制"]
+        MOBILE_SDK["移动端统一 JNI AAR\nsrc/client/mobile (bin/android/vrmclient.aar · MobileClient + EmbeddedServer)"]
+        XR["XR 客户端 (Type 1 — PICO SpatialPlaneDemo)\n内置开服 · Miraru 腕上大厅/房内 UI · 10s 消息 HUD · 原生空间音频 · XR Mesh 可靠增量同步"]
     end
 
     SUI --> ServerCore
@@ -94,7 +94,7 @@ flowchart TD
 ### 3.1 生命周期、房间、世界状态与管理员控制（`src/server/core`）
 * `NewServer(cfg Config) *Server` / `StartWithHost(ctx, hostUUID)` / `Stop() error`。
 * **默认公共大厅与自定义房间**：不可销毁的 `RoomID = 0`（默认 `MaxPlayers = 7`、`LayoutType = Round`、`WorldType = Default`），每房持有独立 32 字节 AES-256 `roomKey` 与座位占用表；支持普通成员创房（可选初始 `worldType`）、`SelectSeat` 调整空座与 `UpdateRoomLayout` 切换布局。
-* **XR 空间网格世界状态（`room.go`）**：维护 `WorldType`（`0=Default` / `1=XR` / `2=USD`）、`worldOwnerPlayerID` 与最多 `256` 块 XR Mesh 快照缓存；XR 管理员通过 `takeover` 接管上传，`reset_origin` 重算全员座位并广播新基准；接管者断线、切房或被撤管理员时自动释放 `worldOwnerPlayerID` 并在存活房间保留最后一份网格快照；仅向发送 `world_subscribe(true)` 的成员按 `<= 256 KB` 分批单播快照，跳过上传者本人。
+* **XR 空间网格世界状态（`room.go` + `server.go`）**：维护 `WorldType`（`0=Default` / `1=XR` / `2=USD`）、`worldOwnerPlayerID` 与最多 **`2048`** 块 XR Mesh 快照缓存（单块上限 `16384` 顶点 / `98304` 索引）；XR 管理员通过 `takeover` 接管上传，`reset_origin` 重算全员座位并广播新基准；接管者断线、切房或被撤管理员时自动释放 `worldOwnerPlayerID` 并在存活房间保留最后一份网格快照。房间级 **`worldSyncMu`** 将 `ApplyXRWorldSyncWithStats` 增量写库/广播与 `world_subscribe(true)` 的 `<= 256 KB` 多批次快照回放严格串行化（WebSocket 读上限 `4 MiB`、发送队列 `256` 条），并对无效/超容量丢块打告警日志，避免高密扫描下后加入端乱序丢批。
 * **管理员权限与持久化**：配置字段 `adminUuids` 与运行时 `SetPlayerAdmin(uuid, isAdmin)` 统一控制权限；支持管理员互授 `player_role_update` 与房间布局/世界切换校验（非管理员返回 `FORBIDDEN`），权限变更通过 `player_role_updated` 实时广播到房间。
 
 ### 3.2 实时转发与慢客户端保护
@@ -125,7 +125,7 @@ flowchart TD
 
 ### 4.2 Desktop 客户端（`src/client/desktop` — MyGo WebUI + Three.js）
 * **本机回环 Bridge（`bridge.go`）**：
-  * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）、窗口级 Bot 模式切换与 Go<->WebView 双向 RPC（`/bridge/bot/*`）、XR 世界控制与订阅路由（`POST /bridge/rooms/world`、`POST /bridge/world/subscribe`），以及连接/房间/座位/聊天/VRM 透传。
+  * 承载档案 CRUD（`/bridge/profiles*`）、视角偏好（`PUT /bridge/preferences`）、模型库管理与原生多选弹窗（`/bridge/models*`）、服务器收藏与并发测速（`/bridge/servers*`）、内置服务端控制（`/bridge/embedded-server*`）、窗口级 Bot 模式切换与 Go<->WebView 双向 RPC（`/bridge/bot/*`）、XR 世界控制与订阅路由（`POST /bridge/rooms/world`、`POST /bridge/world/subscribe`），以及连接/房间/座位/聊天/VRM 透传；回环 `bridgeWS.textCh` 扩容至 `512` 并在 `sendText` 启用最长 2 秒背压等待，防止多批次 XR 网格快照在突发下发时被静默丢弃。
 * **独立 AI Bot 客户端层（`src/client/cmd/bot` + `bot_api.go` + `bot_audio.go` + `bot_asr.go` + `bot_vmc.go` + `client/core/bot_config.go`）**：
   * **独立入口与配置隔离**：`bin/client/vrm-bot.exe` 独立编译自 `src/client/cmd/bot`，默认隔离读写 `bot_client_config.json` 与 `bot_config.json`，始终以 `Headless (0)` 进房并启动仅回环 `Bearer` 鉴权网关（默认 `127.0.0.1:25600`）；`bin/client/vrm-client-desktop.exe`（`src/client/cmd/desktop`）保持纯粹 `Desktop (2)` 人类客户端。
   * **HTTP REST + 流式 WebSocket + 内置 MCP（`/api/v1/bot/*`, `/mcp`）**：提供会话/座位/换装/寻路/动作/定时表情/VRMA/聊天/离屏视觉控制、订阅实时事件的 `/api/v1/bot/ws`，以及 `bot_mcp.go` 无状态 Streamable HTTP JSON-RPC 2.0 MCP Server（12 个高内聚 `vrm_bot_*` 工具，带 Annotations 与多模态视觉返回）。
@@ -145,11 +145,13 @@ flowchart TD
   * **语音与调试系统（`audio/VoiceManager.ts`）**：内联 `AudioWorklet`（16kHz 20ms PCM16）、VAD/PTT（`V`）/静音/耳返、3D HRTF `PositionalAudio`、声控 `aa` 口型与调试面板；支持 Bot 模式下 `setOutputMuted(true)` 静音扬声器但保留远端嘴型动画。
 
 ### 4.3 移动端 SDK 与 PICO XR 客户端协作架构（`src/client/mobile` + `SpatialPlaneDemo`）
-* **Go -> Android AAR 边界（`src/client/mobile/client.go`, `scripts/build-android.ps1`）**：通过 `gomobile bind` 编译产出 `bin/android/vrmclient.aar`，向 Kotlin/Android 暴露 `MobileClient`（连接认证、`UpdateRoomWorld`、`SendXRWorldSyncJSON`、`SendPoseCompact`、`PollRemoteStates`、`EnsurePlainAvatarFile` 等）。
-* **PICO 端纯 Mesh 管线（`E:\github\PICOArchive\SpatialPlaneDemo`，详细接入与分层设计见该目录 `README.md`）**：
-  * **扫描与三态本地预览**：`MeshScanManager` 持续开启 PICO Spatial Mesh 锚点订阅，`UnifiedDebugWindow` 提供 **无（`NONE`）/ 透明（`TRANSLUCENT`）/ 线框（`WIREFRAME`）** 三态本地预览切换；切为 **无** 时仅隐藏局部渲染实体，后台网格扫描与局域网同步保持激活。
-  * **临时转盘精确校准**：通过独立 Stage 空间 `WorldStagingTurntableVisualizer` 完成接管前预定位与接管后 `reset_origin` 坐标重设，确认前不扰动常规 `LanPlacementRoot` 与远端玩家；接管期间锁定常规拖拽与按座校准。
-  * **P0 / P1 上行带宽优化（`XRWorldSyncManager` + `XRWorldModels`）**：结合 zlib 压缩（`flags |= 0x02`）、`5 mm` 顶点栅格量化降噪、`20 mm` 形变变化阈值、源版本房间坐标快照缓存、`800 ms` 同步节拍、`3.5 s` 单块更新冷却、`24 KB` 单 tick 增量预算（新扫描块优先）、用户锁定暂停与 `220 ms` WorldAnchor 批量重定位去抖，将单人稳定态同步带宽压缩至低开销水平。
+* **Go -> Android 单 AAR 边界（`src/client/mobile/client.go` + `embedded_server.go`, `scripts/build-android.ps1`）**：通过 `gomobile bind` 编译产出唯一 `bin/android/vrmclient.aar`（避免双 `libgojni.so` 冲突），统一暴露客户端 `MobileClient`（房间/座位/布局/权限/聊天/语音 PCM16、`UpdateRoomWorld`、`SendXRWorldSyncJSON`、`SendPoseCompact`、`PollRemoteStates`、`EnsurePlainAvatarFile`）与嵌入式服务端 `EmbeddedServer`（`StartWithHost` 自动授房主管理员、`SetPlayerAdmin`、`LocalIPv4`）。
+* **PICO 端交互、音频与纯 Mesh 管线（`E:\github\PICOArchive\SpatialPlaneDemo`，详细接入与分层设计见该目录 `README.md`）**：
+  * **Miraru 腕上 UI 与嵌入式开服**：`WatchUISystem` / `WatchUIView` 提供手腕跟随（55° / 9cm 防误触）与 `底部/左侧` 标签栏切换；未连房展示大厅页（服务器探测/收藏、嵌入式一键开服与局域网 IP、档案/语音/手部设置），入房切换为 `440×440.dp` 方形三页控制台（**世界**集成 XR 接管/微调/校准/房间列表/直接建房卡片，**语音**提供自由麦/按键说话与 3D 音频模式，**座位**提供换座/布局/管理员管理），顶部集成即时聊天输入栏与快捷闭麦/消息 HUD/断开控制。
+  * **透明气泡消息 HUD 与头顶状态**：`ChatHudSystem` / `ChatHudView` 在视野左下方提供纯透明背景、桌面端对齐格式（`[系统]` 与 `HH:mm:ss 发送者: 正文`）且 10 秒自动隐藏的消息气泡 HUD（腕上消息按钮支持手动常驻/未读红点）；`PeerSyncSystem` + `PeerChatBubbleView` + `DebugStickmanVisualizer` 提供玩家头顶多行聊天气泡（`ChatBubbleLayout`）与语音声纹圈/状态指示。
+  * **PICO 原生空间音频（`lan/audio/*`）**：`VoiceCaptureEngine`（Android `AudioRecord` + 回声消除 + 重采样 16kHz 单声道 20ms + 独立 VAD `VoiceVadEngine`）配合 `SpatialVoicePlaybackEngine`（每玩家独立 `PeerVoiceJitterBuffer` + `AudioComponent` + `AudioSource.fromStream` 实时 SpatialAudio PCM 推流，绑定远端头像/头部实体 3D 坐标，支持闲置回收）。
+  * **扫描预览与精简高级调试窗**：`MeshScanManager` 默认以 **`SpatialPreviewStyle.NONE`**（关闭本地预览）启动并等待 `MeshTrackingManager.RUNNING` 拉取全部初始锚点、兜底补齐 `rawMeshes`；`UnifiedDebugWindow` + `LanDebugPanelView` 精简保留 **空间网格预览切换/图例**、**联机与世界只读遥测**、**显示地面座位开关** 与 **发送测试骨骼动画开关**。
+  * **可靠增量同步与带宽控制（`XRWorldSyncManager` + `XRWorldModels`）**：采用 zlib 压缩、`5 mm` 量化、`20 mm` 形变阈值、`16384 / 98304` 单块上下限与 `256 KB` 分批编码；通过 `500 ms` 节拍、`3.5 s` 单块冷却、`128 KB` 单 tick 增量预算（新块按 ID 排序、更新块按最久未发公平调度）以及 **逐批发送确认提交（仅 `sendXRWorldSyncJSON` 成功后才写入 `lastSentMeshes`，失败批次在下轮自动重试，即便锁定扫描亦完成待重试队列）**，保证大型场景非活跃更新区零缺块。
 
 ---
 
@@ -168,7 +170,7 @@ VRMLanServer/
 ├── vrm-bot-bridge/                     # DSH (DeepSeek Harness) 定制桥接插件 (@local/vrm-bot-bridge：WS 聊天转发 + MCP 注册)
 ├── docs/
 │   ├── architecture.md                 # 系统架构设计（本文档，v4.0）
-│   ├── dev-plan.md                     # 第四阶段开发计划（v4.0 — PICO 端本地开服 / 腕上大厅与房内 UI / 30s 消息 HUD / 原生空间音频）
+│   ├── dev-plan.md                     # 第四阶段开发计划（v4.0 — 已完成 PICO 本地开服 / 腕上 UI / 10s 消息 HUD / 原生空间音频）
 │   ├── protocol.md                     # 通信协议规范（v3.0 — 含 XR 纯 Mesh 同步与二进制块）
 │   └── archive/
 │       ├── dev-plan.md                 # 第一阶段开发计划归档（v1.0）
@@ -189,7 +191,7 @@ VRMLanServer/
     │       └── headless/               # 命令行无头服务端（vrm-server.exe）
     └── client/
         ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛缓存、多档案/模型/服务器、bot_config.go、LAN 发现）
-        ├── mobile/                     # Android / PICO gomobile 客户端 SDK（MobileClient -> vrmclient.aar）
+        ├── mobile/                     # Android / PICO gomobile 统一客户端与内嵌服 SDK（MobileClient + EmbeddedServer -> vrmclient.aar）
         ├── cmd/
         │   ├── desktop/                # 普通桌面端独立编译入口（vrm-client-desktop.exe）
         │   └── bot/                    # 独立 AI Bot 编译入口（vrm-bot.exe）
