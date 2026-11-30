@@ -18,11 +18,12 @@ const (
 
 // Config holds persistent server configuration (saved as config.json).
 type Config struct {
-	ServerName          string                  `json:"serverName"`
-	ListenAddr          string                  `json:"listenAddr"`
-	MaxPlayers          int                     `json:"maxPlayers"`
-	DefaultRoomLayout   protocol.RoomLayoutType `json:"defaultRoomLayout"`
-	RoomPassword        string                  `json:"roomPassword"`
+	ServerName           string                  `json:"serverName"`
+	ListenAddr           string                  `json:"listenAddr"`
+	MaxPlayers           int                     `json:"maxPlayers"`
+	DefaultRoomLayout    protocol.RoomLayoutType `json:"defaultRoomLayout"`
+	DefaultRoomWorldType protocol.RoomWorldType  `json:"defaultRoomWorldType,omitempty"`
+	RoomPassword         string                  `json:"roomPassword"`
 	AvatarCacheDir      string  `json:"avatarCacheDir"`
 	MaxAvatarBytes      int64   `json:"maxAvatarBytes"`
 	MaxCacheBytes       int64   `json:"maxCacheBytes"`
@@ -64,6 +65,7 @@ func (c *Config) Normalize() {
 		c.MaxPlayers = def.MaxPlayers
 	}
 	c.DefaultRoomLayout = protocol.NormalizeRoomLayout(c.DefaultRoomLayout)
+	c.DefaultRoomWorldType = protocol.NormalizeRoomWorldType(c.DefaultRoomWorldType)
 	if c.AvatarCacheDir == "" {
 		c.AvatarCacheDir = def.AvatarCacheDir
 	}

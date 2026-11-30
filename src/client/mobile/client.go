@@ -32,6 +32,7 @@ type ClientListener interface {
 	OnRoomLayoutUpdated(eventJSON string)
 	OnRoomWorldUpdated(eventJSON string)
 	OnPlayerRoleUpdated(eventJSON string)
+	OnChat(chatJSON string)
 	OnServerError(code string, message string)
 }
 
@@ -135,6 +136,15 @@ func NewMobileClient() *MobileClient {
 			}
 			if b, err := json.Marshal(ev); err == nil {
 				l.OnPlayerRoleUpdated(string(b))
+			}
+		},
+		OnChat: func(ev protocol.ChatBroadcastData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnChat(string(b))
 			}
 		},
 		OnServerError: func(ev protocol.ErrorData) {
@@ -254,6 +264,84 @@ func (m *MobileClient) SeatIndex() int {
 // SelectSeat requests the server to move the local player to seatIndex (>= 1).
 func (m *MobileClient) SelectSeat(seatIndex int) error {
 	return m.core.SelectSeat(seatIndex)
+}
+
+// FetchRoomsJSON queries GET /api/v1/rooms and returns the active room list serialized as JSON.
+func (m *MobileClient) FetchRoomsJSON(timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	rooms, err := m.core.FetchRooms(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(rooms) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(rooms)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CreateRoom creates a custom room with optional layoutType/worldType (< 0 leaves default) and joins it.
+func (m *MobileClient) CreateRoom(name string, maxPlayers int, layoutType int, worldType int) error {
+	var layoutPtr *protocol.RoomLayoutType
+	if layoutType >= 0 {
+		lt := protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType))
+		layoutPtr = &lt
+	}
+	var worldPtr *protocol.RoomWorldType
+	if worldType >= 0 {
+		wt := protocol.NormalizeRoomWorldType(protocol.RoomWorldType(worldType))
+		worldPtr = &wt
+	}
+	return m.core.CreateRoomWithOptions(name, maxPlayers, layoutPtr, worldPtr)
+}
+
+// SwitchRoom requests the server to switch the local player into roomID.
+func (m *MobileClient) SwitchRoom(roomID int) error {
+	if roomID < 0 {
+		return errors.New("roomId must be >= 0")
+	}
+	return m.core.SwitchRoom(uint32(roomID))
+}
+
+// UpdateRoomLayout switches the current room seating layout (0=Round, 1=Side by side; admin only).
+func (m *MobileClient) UpdateRoomLayout(layoutType int) error {
+	return m.core.UpdateRoomLayout(protocol.RoomLayoutType(layoutType))
+}
+
+// UpdatePlayerRole grants or revokes admin role for a room member (admin only).
+func (m *MobileClient) UpdatePlayerRole(playerID int64, uuid string, isAdmin bool) error {
+	var pid uint32
+	if playerID > 0 {
+		pid = uint32(playerID)
+	}
+	return m.core.UpdatePlayerRole(pid, uuid, isAdmin)
+}
+
+// SendChat encrypts (when room encryption is active) and sends a chat message to the current room.
+func (m *MobileClient) SendChat(text string) error {
+	return m.core.SendChat(text)
+}
+
+// SendVoicePCM16 sends a 16 kHz Mono PCM16 voice slice (encrypted by roomKey in client/core).
+func (m *MobileClient) SendVoicePCM16(pcm16 []byte) error {
+	if len(pcm16) == 0 {
+		return errors.New("voice payload is empty")
+	}
+	return m.core.SendVoice(protocol.FlagVoicePCM16, pcm16)
+}
+
+// PollVoiceFrames pops up to maxFrames decoded remote voice packets in Little-Endian format
+// (returns nil when no remote voice frames are buffered).
+func (m *MobileClient) PollVoiceFrames(maxFrames int) ([]byte, error) {
+	return m.core.PollVoiceFramesCompact(maxFrames), nil
 }
 
 // UpdateRoomWorld requests updating the room world mode, XR takeover/release, or resetting world origin.

@@ -3,6 +3,7 @@ package mobile_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"math"
 	"os"
@@ -27,6 +28,7 @@ type testListener struct {
 	roomLayoutUpdatedCh chan protocol.RoomLayoutUpdatedData
 	roomWorldUpdatedCh  chan protocol.RoomWorldUpdatedData
 	playerRoleUpdatedCh chan protocol.PlayerRoleUpdatedData
+	chatCh              chan protocol.ChatBroadcastData
 	serverErrCh         chan string
 }
 
@@ -42,6 +44,7 @@ func newTestListener() *testListener {
 		roomLayoutUpdatedCh: make(chan protocol.RoomLayoutUpdatedData, 4),
 		roomWorldUpdatedCh:  make(chan protocol.RoomWorldUpdatedData, 8),
 		playerRoleUpdatedCh: make(chan protocol.PlayerRoleUpdatedData, 4),
+		chatCh:              make(chan protocol.ChatBroadcastData, 8),
 		serverErrCh:         make(chan string, 4),
 	}
 }
@@ -107,6 +110,13 @@ func (l *testListener) OnPlayerRoleUpdated(eventJSON string) {
 	var ev protocol.PlayerRoleUpdatedData
 	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
 		l.playerRoleUpdatedCh <- ev
+	}
+}
+
+func (l *testListener) OnChat(chatJSON string) {
+	var ev protocol.ChatBroadcastData
+	if json.Unmarshal([]byte(chatJSON), &ev) == nil {
+		l.chatCh <- ev
 	}
 }
 
@@ -405,5 +415,203 @@ func TestMobileClientEndToEnd(t *testing.T) {
 	case <-l1.disconnectedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for m1 OnDisconnected on server shutdown")
+	}
+}
+
+func TestMobileEmbeddedServerChatVoiceAndRooms(t *testing.T) {
+	hostUUID := "11111111-2222-4333-8444-555555555555"
+	emb := mobile.NewEmbeddedServer()
+	logCh := make(chan string, 16)
+	emb.SetEventListener(&testEmbeddedServerListener{logCh: logCh})
+
+	if err := emb.StartWithHost(
+		"PICO-Host",
+		"127.0.0.1:0",
+		t.TempDir(),
+		"pw",
+		hostUUID,
+		7,
+		int(protocol.RoomLayoutRound),
+		int(protocol.WorldTypeXR),
+	); err != nil {
+		t.Fatalf("EmbeddedServer StartWithHost: %v", err)
+	}
+	defer func() { _ = emb.Stop() }()
+
+	if !emb.IsRunning() || emb.BoundAddr() == "" || emb.LocalIPv4() == "" {
+		t.Fatalf("unexpected embedded server state: running=%v bound=%q local=%q", emb.IsRunning(), emb.BoundAddr(), emb.LocalIPv4())
+	}
+
+	l1 := newTestListener()
+	m1 := mobile.NewMobileClient()
+	m1.SetListener(l1)
+	if err := m1.SetCacheDir(t.TempDir()); err != nil {
+		t.Fatalf("m1 SetCacheDir: %v", err)
+	}
+	defer m1.Disconnect()
+
+	l2 := newTestListener()
+	m2 := mobile.NewMobileClient()
+	m2.SetListener(l2)
+	if err := m2.SetCacheDir(t.TempDir()); err != nil {
+		t.Fatalf("m2 SetCacheDir: %v", err)
+	}
+	defer m2.Disconnect()
+
+	w1JSON, err := m1.Connect(emb.BoundAddr(), hostUUID, "HostPICO", "pw", "", 0, 5000)
+	if err != nil {
+		t.Fatalf("m1 Connect: %v", err)
+	}
+	var w1 protocol.WelcomeData
+	if err := json.Unmarshal([]byte(w1JSON), &w1); err != nil {
+		t.Fatalf("unmarshal w1: %v", err)
+	}
+	if !m1.IsAdmin() || w1.Room.WorldType != protocol.WorldTypeXR {
+		t.Fatalf("expected host auto-admin and WorldTypeXR lobby, got isAdmin=%v worldType=%v", m1.IsAdmin(), w1.Room.WorldType)
+	}
+
+	if _, err := m2.Connect(emb.BoundAddr(), "", "PeerPICO", "pw", "", 0, 5000); err != nil {
+		t.Fatalf("m2 Connect: %v", err)
+	}
+	if m2.IsAdmin() {
+		t.Fatal("expected peer not admin initially")
+	}
+
+	// Chat round-trip
+	if err := m1.SendChat("你好 PICO"); err != nil {
+		t.Fatalf("SendChat: %v", err)
+	}
+	for _, pair := range []struct {
+		name string
+		ch   <-chan protocol.ChatBroadcastData
+	}{
+		{"m1", l1.chatCh},
+		{"m2", l2.chatCh},
+	} {
+		select {
+		case msg := <-pair.ch:
+			if msg.Text != "你好 PICO" || msg.Name != "HostPICO" {
+				t.Fatalf("%s unexpected chat: %+v", pair.name, msg)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s OnChat", pair.name)
+		}
+	}
+
+	// Voice PCM16 round-trip + Little-Endian PollVoiceFrames decoding
+	pcm640 := make([]byte, 640)
+	for i := range pcm640 {
+		pcm640[i] = byte((i * 7) & 0xff)
+	}
+	if err := m1.SendVoicePCM16(pcm640); err != nil {
+		t.Fatalf("SendVoicePCM16: %v", err)
+	}
+	var polled []byte
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		buf, err := m2.PollVoiceFrames(16)
+		if err != nil {
+			t.Fatalf("PollVoiceFrames: %v", err)
+		}
+		if len(buf) > 0 {
+			polled = buf
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(polled) != 2+12+640 {
+		t.Fatalf("expected compact voice packet len=%d, got %d", 2+12+640, len(polled))
+	}
+	count := binary.LittleEndian.Uint16(polled[0:2])
+	pid := binary.LittleEndian.Uint32(polled[2:6])
+	flags := binary.LittleEndian.Uint16(polled[10:12])
+	dlen := binary.LittleEndian.Uint16(polled[12:14])
+	if count != 1 || pid != uint32(m1.PlayerID()) || flags != protocol.FlagVoicePCM16 || dlen != 640 || !bytes.Equal(polled[14:], pcm640) {
+		t.Fatalf("unexpected voice frame header/payload: count=%d pid=%d flags=%d len=%d", count, pid, flags, dlen)
+	}
+	if empty, err := m2.PollVoiceFrames(16); err != nil || empty != nil {
+		t.Fatalf("expected empty queue on second PollVoiceFrames, len=%d err=%v", len(empty), err)
+	}
+
+	// Layout update + Role promotion + Room creation + FetchRooms + SwitchRoom
+	if err := m1.UpdateRoomLayout(int(protocol.RoomLayoutSideBySide)); err != nil {
+		t.Fatalf("UpdateRoomLayout: %v", err)
+	}
+	select {
+	case layEv := <-l2.roomLayoutUpdatedCh:
+		if layEv.LayoutType != protocol.RoomLayoutSideBySide {
+			t.Fatalf("expected SideBySide layout, got %v", layEv.LayoutType)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 OnRoomLayoutUpdated")
+	}
+
+	if err := m1.UpdatePlayerRole(m2.PlayerID(), "", true); err != nil {
+		t.Fatalf("UpdatePlayerRole: %v", err)
+	}
+	select {
+	case roleEv := <-l2.playerRoleUpdatedCh:
+		if !roleEv.IsAdmin || roleEv.PlayerID != uint32(m2.PlayerID()) {
+			t.Fatalf("unexpected OnPlayerRoleUpdated for m2: %+v", roleEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 OnPlayerRoleUpdated")
+	}
+	if !m2.IsAdmin() {
+		t.Fatal("expected m2.IsAdmin() == true after UpdatePlayerRole")
+	}
+
+	if err := m2.CreateRoom("XR Room", 7, int(protocol.RoomLayoutRound), int(protocol.WorldTypeXR)); err != nil {
+		t.Fatalf("m2 CreateRoom: %v", err)
+	}
+	var sw2 protocol.RoomSwitchedData
+	select {
+	case sw2 = <-l2.roomSwitchedCh:
+		if sw2.Room.Name != "XR Room" || sw2.Room.WorldType != protocol.WorldTypeXR || sw2.Room.RoomID == 0 {
+			t.Fatalf("unexpected sw2: %+v", sw2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 OnRoomSwitched after CreateRoom")
+	}
+
+	roomsJSON, err := m1.FetchRoomsJSON(3000)
+	if err != nil || !bytes.Contains([]byte(roomsJSON), []byte("XR Room")) {
+		t.Fatalf("expected XR Room in FetchRoomsJSON, got %q err=%v", roomsJSON, err)
+	}
+	if err := m1.SwitchRoom(int(sw2.Room.RoomID)); err != nil {
+		t.Fatalf("m1 SwitchRoom: %v", err)
+	}
+	select {
+	case sw1 := <-l1.roomSwitchedCh:
+		if sw1.Room.RoomID != sw2.Room.RoomID {
+			t.Fatalf("expected m1 switched to room %d, got %d", sw2.Room.RoomID, sw1.Room.RoomID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m1 OnRoomSwitched")
+	}
+
+	statusJSON, err := emb.GetStatusJSON()
+	if err != nil || !bytes.Contains([]byte(statusJSON), []byte("XR Room")) {
+		t.Fatalf("unexpected GetStatusJSON: %q err=%v", statusJSON, err)
+	}
+
+	if err := emb.Stop(); err != nil {
+		t.Fatalf("EmbeddedServer Stop: %v", err)
+	}
+	select {
+	case <-l1.disconnectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m1 OnDisconnected on embedded stop")
+	}
+}
+
+type testEmbeddedServerListener struct {
+	logCh chan string
+}
+
+func (l *testEmbeddedServerListener) OnLog(level string, category string, message string) {
+	select {
+	case l.logCh <- level + ":" + category + ":" + message:
+	default:
 	}
 }

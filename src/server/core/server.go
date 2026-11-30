@@ -64,6 +64,9 @@ func NewServer(cfg Config) *Server {
 	}
 	// Always initialize built-in Public Lobby (Room 0).
 	s.rooms[protocol.LobbyRoomID] = newRoom(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers, cfg.DefaultRoomLayout)
+	if cfg.DefaultRoomWorldType != protocol.WorldTypeDefault {
+		s.rooms[protocol.LobbyRoomID].SetWorldType(cfg.DefaultRoomWorldType, "")
+	}
 
 	store, err := NewAvatarStore(
 		cfg.AvatarCacheDir,

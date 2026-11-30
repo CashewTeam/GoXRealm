@@ -1,7 +1,7 @@
 # VRM 联机服务端与客户端 — 系统架构设计（v4.0）
 
 > 本文档描述当前已落地的系统分层、模块职责、技术选型与目录结构。
-> 配合文档：[项目说明 (README)](../README.md) | [通信协议规范](protocol.md) | [XR 世界扫描计划归档](archive/xr-world-scan-sync-plan.md) | [第三阶段归档计划 (v3.0)](archive/dev-plan-v3.md) | [第二阶段归档计划 (v2.0)](archive/dev-plan-v2.md) | [第一阶段归档计划 (v1.0)](archive/dev-plan.md)
+> 配合文档：[项目说明 (README)](../README.md) | [通信协议规范](protocol.md) | [第四阶段开发计划 (v4.0)](dev-plan.md) | [XR 世界扫描计划归档](archive/xr-world-scan-sync-plan.md) | [第三阶段归档计划 (v3.0)](archive/dev-plan-v3.md) | [第二阶段归档计划 (v2.0)](archive/dev-plan-v2.md) | [第一阶段归档计划 (v1.0)](archive/dev-plan.md)
 > 架构核心：**服务端与客户端均以纯 Go 核心库驱动（`CGO_ENABLED=0`）**，全平台统一 **单端口 `HTTP + WebSocket`（默认 `:25545`）**，支持独立开服、桌面端 AI Bot / XR 物理碰撞与 PICO XR 空间网格实时同步。
 
 ---
@@ -168,6 +168,7 @@ VRMLanServer/
 ├── vrm-bot-bridge/                     # DSH (DeepSeek Harness) 定制桥接插件 (@local/vrm-bot-bridge：WS 聊天转发 + MCP 注册)
 ├── docs/
 │   ├── architecture.md                 # 系统架构设计（本文档，v4.0）
+│   ├── dev-plan.md                     # 第四阶段开发计划（v4.0 — PICO 端本地开服 / 腕上大厅与房内 UI / 30s 消息 HUD / 原生空间音频）
 │   ├── protocol.md                     # 通信协议规范（v3.0 — 含 XR 纯 Mesh 同步与二进制块）
 │   └── archive/
 │       ├── dev-plan.md                 # 第一阶段开发计划归档（v1.0）

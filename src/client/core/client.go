@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +32,15 @@ const (
 	defaultPingInterval         = 5 * time.Second
 	clientTextQueueSize         = 64
 	clientBinaryQueueSize       = 32
+	maxVoiceQueueFrames         = 192
 )
+
+type queuedVoiceFrame struct {
+	playerID uint32
+	seqNum   uint32
+	flags    uint16
+	payload  []byte
+}
 
 // ErrHeartbeatTimeout indicates no WebSocket frame/pong was received from the server within HeartbeatTimeout.
 var ErrHeartbeatTimeout = errors.New("server heartbeat timeout")
@@ -216,6 +225,9 @@ type Client struct {
 	remoteMu      sync.RWMutex
 	remoteStates  map[uint32]*remotePlayerState
 	remoteVersion atomic.Uint64
+
+	voiceMu    sync.Mutex
+	voiceQueue []queuedVoiceFrame
 }
 
 func newBaseClient(cb Callbacks, cache *AvatarCache) *Client {
@@ -661,10 +673,21 @@ func (c *Client) CreateRoom(name string, maxPlayers int) error {
 
 // CreateRoomWithLayout creates a room with an optional explicit RoomLayoutType.
 func (c *Client) CreateRoomWithLayout(name string, maxPlayers int, layoutType *protocol.RoomLayoutType) error {
+	return c.CreateRoomWithOptions(name, maxPlayers, layoutType, nil)
+}
+
+// CreateRoomWithOptions creates a room with optional explicit layout and world types.
+func (c *Client) CreateRoomWithOptions(
+	name string,
+	maxPlayers int,
+	layoutType *protocol.RoomLayoutType,
+	worldType *protocol.RoomWorldType,
+) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomCreate, c.seqText.Add(1), protocol.RoomCreateRequest{
 		Name:       name,
 		MaxPlayers: maxPlayers,
 		LayoutType: layoutType,
+		WorldType:  worldType,
 	})
 	if err != nil {
 		return err
@@ -1315,21 +1338,26 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 			outFrame := data
 			outPayload := payload
 
-			if hdr.MsgType == protocol.MsgVoice && (hdr.Flags&protocol.FlagEncrypted != 0) {
-				c.mu.RLock()
-				roomKey := c.roomKey
-				c.mu.RUnlock()
-				if len(roomKey) != vrmcrypto.KeySize {
-					continue
+			if hdr.MsgType == protocol.MsgVoice {
+				if hdr.Flags&protocol.FlagEncrypted != 0 {
+					c.mu.RLock()
+					roomKey := c.roomKey
+					c.mu.RUnlock()
+					if len(roomKey) != vrmcrypto.KeySize {
+						continue
+					}
+					nonce := vrmcrypto.BinaryFrameNonce(hdr)
+					plain, err := vrmcrypto.DecryptWithNonce(roomKey, nonce[:], payload)
+					if err != nil {
+						continue
+					}
+					hdr.Flags &^= protocol.FlagEncrypted
+					outFrame = protocol.EncodeBinaryFrame(hdr, plain)
+					outPayload = plain
 				}
-				nonce := vrmcrypto.BinaryFrameNonce(hdr)
-				plain, err := vrmcrypto.DecryptWithNonce(roomKey, nonce[:], payload)
-				if err != nil {
-					continue
+				if hdr.PlayerID != c.PlayerID() && len(outPayload) > 0 && len(outPayload) <= 0xFFFF {
+					c.enqueueVoiceFrame(hdr.PlayerID, hdr.SeqNum, hdr.Flags, outPayload)
 				}
-				hdr.Flags &^= protocol.FlagEncrypted
-				outFrame = protocol.EncodeBinaryFrame(hdr, plain)
-				outPayload = plain
 			} else if hdr.MsgType == protocol.MsgTransform {
 				if tf, err := protocol.DecodeTransformPayload(payload); err == nil {
 					c.mu.Lock()
@@ -1582,6 +1610,7 @@ func (c *Client) clearRemoteStates() {
 	c.remoteMu.Lock()
 	c.remoteStates = make(map[uint32]*remotePlayerState)
 	c.remoteMu.Unlock()
+	c.clearVoiceQueue()
 }
 
 func (c *Client) resetRemoteStates(selfID uint32, players []protocol.PlayerState) {
@@ -1602,6 +1631,7 @@ func (c *Client) resetRemoteStates(selfID uint32, players []protocol.PlayerState
 		}
 	}
 	c.remoteMu.Unlock()
+	c.clearVoiceQueue()
 }
 
 func (c *Client) deleteRemoteState(playerID uint32) {
@@ -1694,4 +1724,84 @@ func (c *Client) PollRemoteStatesCompact(lastVersion uint64) (uint64, []byte) {
 		return latest, nil
 	}
 	return latest, protocol.EncodeRemoteStatesSnapshot(latest, snaps)
+}
+
+func (c *Client) enqueueVoiceFrame(playerID, seqNum uint32, flags uint16, payload []byte) {
+	cp := append([]byte(nil), payload...)
+	c.voiceMu.Lock()
+	if len(c.voiceQueue) >= maxVoiceQueueFrames {
+		copy(c.voiceQueue, c.voiceQueue[1:])
+		c.voiceQueue[len(c.voiceQueue)-1] = queuedVoiceFrame{
+			playerID: playerID,
+			seqNum:   seqNum,
+			flags:    flags,
+			payload:  cp,
+		}
+	} else {
+		c.voiceQueue = append(c.voiceQueue, queuedVoiceFrame{
+			playerID: playerID,
+			seqNum:   seqNum,
+			flags:    flags,
+			payload:  cp,
+		})
+	}
+	c.voiceMu.Unlock()
+}
+
+func (c *Client) clearVoiceQueue() {
+	c.voiceMu.Lock()
+	c.voiceQueue = nil
+	c.voiceMu.Unlock()
+}
+
+// PollVoiceFramesCompact dequeues up to maxFrames decoded remote voice frames and packs them
+// into a Little-Endian byte slice: [count(u16)] + N * [playerID(u32), seqNum(u32), flags(u16), dataLen(u16), payload].
+// Returns nil when the downlink voice queue is empty.
+func (c *Client) PollVoiceFramesCompact(maxFrames int) []byte {
+	if maxFrames <= 0 {
+		maxFrames = 64
+	}
+	c.voiceMu.Lock()
+	n := len(c.voiceQueue)
+	if n == 0 {
+		c.voiceMu.Unlock()
+		return nil
+	}
+	if n > maxFrames {
+		n = maxFrames
+	}
+	if n > 0xFFFF {
+		n = 0xFFFF
+	}
+	frames := make([]queuedVoiceFrame, n)
+	copy(frames, c.voiceQueue[:n])
+	rem := len(c.voiceQueue) - n
+	if rem > 0 {
+		copy(c.voiceQueue, c.voiceQueue[n:])
+		for i := rem; i < len(c.voiceQueue); i++ {
+			c.voiceQueue[i].payload = nil
+		}
+		c.voiceQueue = c.voiceQueue[:rem]
+	} else {
+		c.voiceQueue = nil
+	}
+	c.voiceMu.Unlock()
+
+	totalLen := 2
+	for _, f := range frames {
+		totalLen += 12 + len(f.payload)
+	}
+	buf := make([]byte, totalLen)
+	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(frames)))
+	off := 2
+	for _, f := range frames {
+		binary.LittleEndian.PutUint32(buf[off:off+4], f.playerID)
+		binary.LittleEndian.PutUint32(buf[off+4:off+8], f.seqNum)
+		binary.LittleEndian.PutUint16(buf[off+8:off+10], f.flags)
+		binary.LittleEndian.PutUint16(buf[off+10:off+12], uint16(len(f.payload)))
+		off += 12
+		copy(buf[off:off+len(f.payload)], f.payload)
+		off += len(f.payload)
+	}
+	return buf
 }

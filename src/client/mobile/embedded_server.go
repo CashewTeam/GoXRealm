@@ -1,0 +1,284 @@
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"vrmlanserver/src/server/core"
+	"vrmlanserver/src/server/transport"
+	"vrmlanserver/src/shared/protocol"
+)
+
+// EmbeddedServerListener receives live server log events on Android/PICO.
+type EmbeddedServerListener interface {
+	OnLog(level string, category string, message string)
+}
+
+// EmbeddedServer wraps core.Server and transport.Server inside the unified vrmclient.aar
+// so PICO headsets can host a LAN server in-process without a second gomobile binary.
+type EmbeddedServer struct {
+	mu       sync.Mutex
+	coreSrv  *core.Server
+	gw       *transport.Server
+	cancel   context.CancelFunc
+	subID    uint64
+	running  bool
+	listener EmbeddedServerListener
+}
+
+func NewEmbeddedServer() *EmbeddedServer {
+	return &EmbeddedServer{}
+}
+
+func (e *EmbeddedServer) SetEventListener(l EmbeddedServerListener) {
+	e.mu.Lock()
+	e.listener = l
+	e.mu.Unlock()
+}
+
+// StartWithHost launches the single-port HTTP + WebSocket + LAN discovery server in-process.
+// hostUUID is automatically registered in AdminUUIDs so the local PICO owner gains admin privileges.
+func (e *EmbeddedServer) StartWithHost(
+	serverName string,
+	listenAddr string,
+	cacheDir string,
+	roomPassword string,
+	hostUUID string,
+	maxPlayers int,
+	defaultLayout int,
+	defaultWorld int,
+) error {
+	e.mu.Lock()
+	if e.running {
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	cfg := core.DefaultConfig()
+	if strings.TrimSpace(serverName) != "" {
+		cfg.ServerName = strings.TrimSpace(serverName)
+	}
+	if strings.TrimSpace(listenAddr) != "" {
+		cfg.ListenAddr = strings.TrimSpace(listenAddr)
+	}
+	if strings.TrimSpace(cacheDir) != "" {
+		cfg.AvatarCacheDir = strings.TrimSpace(cacheDir)
+	}
+	if maxPlayers > 0 {
+		cfg.MaxPlayers = maxPlayers
+	}
+	cfg.RoomPassword = roomPassword
+	cfg.DefaultRoomLayout = protocol.NormalizeRoomLayout(protocol.RoomLayoutType(defaultLayout))
+	cfg.DefaultRoomWorldType = protocol.NormalizeRoomWorldType(protocol.RoomWorldType(defaultWorld))
+	cfg.EnableLANDiscovery = true
+	if normHost := protocol.NormalizeUUID(hostUUID); normHost != "" {
+		cfg.AdminUUIDs = []string{normHost}
+	}
+	cfg.Normalize()
+
+	coreSrv := core.NewServer(cfg)
+	subID, evCh := coreSrv.SubscribeEvents()
+	gw := transport.NewServer(coreSrv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := gw.Start(ctx); err != nil {
+		cancel()
+		coreSrv.UnsubscribeEvents(subID)
+		return err
+	}
+
+	e.mu.Lock()
+	e.coreSrv = coreSrv
+	e.gw = gw
+	e.cancel = cancel
+	e.subID = subID
+	e.running = true
+	e.mu.Unlock()
+
+	go func() {
+		for ev := range evCh {
+			e.mu.Lock()
+			l := e.listener
+			e.mu.Unlock()
+			if l != nil {
+				l.OnLog(string(ev.Level), ev.Category, ev.Message)
+			}
+		}
+	}()
+	return nil
+}
+
+// Stop gracefully shuts down the embedded server.
+func (e *EmbeddedServer) Stop() error {
+	e.mu.Lock()
+	if !e.running {
+		e.mu.Unlock()
+		return nil
+	}
+	gw := e.gw
+	coreSrv := e.coreSrv
+	subID := e.subID
+	cancel := e.cancel
+	e.running = false
+	e.gw = nil
+	e.coreSrv = nil
+	e.cancel = nil
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	var err error
+	if gw != nil {
+		ctx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err = gw.Stop(ctx)
+		stopCancel()
+	}
+	if coreSrv != nil {
+		coreSrv.UnsubscribeEvents(subID)
+	}
+	return err
+}
+
+func (e *EmbeddedServer) IsRunning() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.running
+}
+
+func (e *EmbeddedServer) BoundAddr() string {
+	e.mu.Lock()
+	gw := e.gw
+	e.mu.Unlock()
+	if gw == nil {
+		return ""
+	}
+	return gw.Addr()
+}
+
+// SetPlayerAdmin grants or revokes admin permission on the embedded server for uuid.
+func (e *EmbeddedServer) SetPlayerAdmin(uuid string, isAdmin bool) bool {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	e.mu.Unlock()
+	if coreSrv == nil {
+		return false
+	}
+	return coreSrv.SetAdmin(uuid, isAdmin)
+}
+
+// LocalIPv4 returns the preferred non-loopback LAN "ip:port" address for display, or loopback fallback.
+func (e *EmbeddedServer) LocalIPv4() string {
+	bound := e.BoundAddr()
+	if bound == "" {
+		return ""
+	}
+	addrs := detectEmbeddedLANAddresses(bound)
+	if len(addrs) > 0 {
+		return addrs[0]
+	}
+	return bound
+}
+
+// LocalIPv4ListJSON returns detected LAN "ip:port" addresses serialized as a JSON string array.
+func (e *EmbeddedServer) LocalIPv4ListJSON() string {
+	bound := e.BoundAddr()
+	if bound == "" {
+		return "[]"
+	}
+	addrs := detectEmbeddedLANAddresses(bound)
+	if len(addrs) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(addrs)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+type embeddedServerStatusJSON struct {
+	Running   bool               `json:"running"`
+	BoundAddr string             `json:"boundAddr"`
+	LocalAddr string             `json:"localAddr"`
+	Status    core.ServerStatus  `json:"status"`
+	Rooms     []core.RoomSnapshot `json:"rooms"`
+}
+
+// GetStatusJSON returns the running flag, addresses, server metrics, and rooms snapshot as JSON.
+func (e *EmbeddedServer) GetStatusJSON() (string, error) {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	gw := e.gw
+	running := e.running
+	e.mu.Unlock()
+	if !running || coreSrv == nil || gw == nil {
+		return "", errors.New("server is not running")
+	}
+	bound := gw.Addr()
+	local := e.LocalIPv4()
+	b, err := json.Marshal(embeddedServerStatusJSON{
+		Running:   true,
+		BoundAddr: bound,
+		LocalAddr: local,
+		Status:    coreSrv.GetStatus(),
+		Rooms:     coreSrv.ListRooms(),
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func detectEmbeddedLANAddresses(boundAddr string) []string {
+	_, port, err := net.SplitHostPort(boundAddr)
+	if err != nil || port == "" {
+		port = "25545"
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var privateOut []string
+	var otherOut []string
+	seen := make(map[string]struct{})
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			hostPort := net.JoinHostPort(ip4.String(), port)
+			if _, dup := seen[hostPort]; dup {
+				continue
+			}
+			seen[hostPort] = struct{}{}
+			if ip4.IsPrivate() {
+				privateOut = append(privateOut, hostPort)
+			} else {
+				otherOut = append(otherOut, hostPort)
+			}
+		}
+	}
+	return append(privateOut, otherOut...)
+}
