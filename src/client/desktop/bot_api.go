@@ -101,6 +101,10 @@ func botEventIsSelf(ev botEvent) bool {
 		return d.IsSelf
 	case *botVoiceTranscript:
 		return d != nil && d.IsSelf
+	case botPhotoRecord:
+		return false
+	case *botPhotoRecord:
+		return false
 	case map[string]any:
 		v, _ := d["isSelf"].(bool)
 		return v
@@ -254,6 +258,7 @@ type botAPIGateway struct {
 	vrmaOrder      []string
 	vrmaFiles      map[string]tempVRMAEntry
 	worldSemantics *botWorldSemanticIndex
+	photoStore     *botPhotoStore
 }
 
 func generateBotGatewayID() string {
@@ -265,6 +270,10 @@ func generateBotGatewayID() string {
 }
 
 func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
+	photoDir := filepath.Join(".", "cache", "bot_photos")
+	if bridge != nil && strings.TrimSpace(bridge.botConfigPath) != "" {
+		photoDir = filepath.Join(filepath.Dir(bridge.botConfigPath), "cache", "bot_photos")
+	}
 	g := &botAPIGateway{
 		bridge:         bridge,
 		gatewayID:      generateBotGatewayID(),
@@ -272,12 +281,16 @@ func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 		wsClients:      make(map[*botWSClient]struct{}),
 		vrmaFiles:      make(map[string]tempVRMAEntry),
 		worldSemantics: newBotWorldSemanticIndex(),
+		photoStore:     newBotPhotoStore(photoDir),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/bot/state", g.handleStateGet)
 	mux.HandleFunc("GET /api/v1/bot/events", g.handleEventsGet)
 	mux.HandleFunc("GET /api/v1/bot/world/semantics", g.handleWorldSemanticsGet)
+	mux.HandleFunc("GET /api/v1/bot/photos", g.handlePhotosGet)
+	mux.HandleFunc("GET /api/v1/bot/photos/{id}", g.handlePhotoDownload)
+	mux.HandleFunc("POST /api/v1/bot/photos/ack", g.handlePhotosAckPost)
 	mux.HandleFunc("POST /api/v1/bot/session", g.handleSessionPost)
 	mux.HandleFunc("POST /api/v1/bot/seat", g.handleSeatPost)
 	mux.HandleFunc("POST /api/v1/bot/avatar", g.handleAvatarPost)
@@ -627,6 +640,43 @@ func (g *botAPIGateway) RecordUtterance(meta botUtteranceMeta) {
 		meta.NearbyWorld = g.buildNearbyWorldContextForPlayer(meta.PlayerID, meta.Name, false)
 	}
 	g.PublishEvent("voice_utterance", "voice_utterance", meta)
+}
+
+func (g *botAPIGateway) RecordPhoto(photo protocol.PlayerPhotoBroadcastData) {
+	if g.photoStore == nil {
+		return
+	}
+	jpegBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(photo.ImageB64))
+	if err != nil || len(jpegBytes) == 0 || len(jpegBytes) > protocol.MaxPlayerPhotoBytes {
+		return
+	}
+
+	roomID := g.bridge.client.Room().RoomID
+	seatIndex := 0
+	for _, p := range g.bridge.client.Players() {
+		if p.PlayerID == photo.PlayerID {
+			seatIndex = p.SeatIndex
+			break
+		}
+	}
+
+	saved, err := g.photoStore.Save(botPhotoRecord{
+		ID:          photo.PhotoID,
+		PlayerID:    photo.PlayerID,
+		Name:        photo.Name,
+		RoomID:      roomID,
+		SeatIndex:   seatIndex,
+		MimeType:    photo.MimeType,
+		Width:       photo.Width,
+		Height:      photo.Height,
+		Timestamp:   photo.Timestamp,
+		Consumed:    false,
+		NearbyWorld: g.buildNearbyWorldContextForPlayer(photo.PlayerID, photo.Name, false),
+	}, jpegBytes)
+	if err != nil {
+		return
+	}
+	g.PublishEvent("photo", "player_photo", saved)
 }
 
 func (g *botAPIGateway) PublishVoicePartial(p botVoicePartial) {
@@ -1690,6 +1740,88 @@ func (g *botAPIGateway) handleVoiceUtteranceDownload(w http.ResponseWriter, r *h
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
 	_, _ = w.Write(wav)
+}
+
+func (g *botAPIGateway) handlePhotosGet(w http.ResponseWriter, r *http.Request) {
+	if g.photoStore == nil {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"photos": []any{}})
+		return
+	}
+	q := r.URL.Query()
+	unconsumedOnly := parseQueryBool(q.Get("unconsumed"))
+	includeBase64 := parseQueryBool(q.Get("includeBase64"))
+
+	var roomIDPtr *uint32
+	if rawRoom := strings.TrimSpace(q.Get("roomId")); rawRoom != "" {
+		v, err := strconv.ParseUint(rawRoom, 10, 32)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid roomId"})
+			return
+		}
+		rid := uint32(v)
+		roomIDPtr = &rid
+	}
+	limit := 20
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			limit = n
+		}
+	}
+
+	records := g.photoStore.List(unconsumedOnly, roomIDPtr, limit)
+	if !includeBase64 {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"photos": records})
+		return
+	}
+	enriched := make([]map[string]any, 0, len(records))
+	for _, rec := range records {
+		rawBytes, _ := json.Marshal(rec)
+		var m map[string]any
+		if json.Unmarshal(rawBytes, &m) != nil {
+			continue
+		}
+		if _, data, ok := g.photoStore.Get(rec.ID); ok {
+			m["imageBase64"] = base64.StdEncoding.EncodeToString(data)
+		}
+		enriched = append(enriched, m)
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"photos": enriched})
+}
+
+func (g *botAPIGateway) handlePhotoDownload(w http.ResponseWriter, r *http.Request) {
+	if g.photoStore == nil {
+		http.Error(w, "photo store unavailable", http.StatusNotFound)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	rec, data, ok := g.photoStore.Get(id)
+	if !ok {
+		http.Error(w, "photo not found", http.StatusNotFound)
+		return
+	}
+	mimeType := strings.TrimSpace(rec.MimeType)
+	if mimeType == "" {
+		mimeType = "image/jpeg"
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
+
+func (g *botAPIGateway) handlePhotosAckPost(w http.ResponseWriter, r *http.Request) {
+	if g.photoStore == nil {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": 0})
+		return
+	}
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	acked := g.photoStore.Ack(req.IDs)
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": acked})
 }
 
 func (g *botAPIGateway) handleVoiceSpeakPost(w http.ResponseWriter, r *http.Request) {

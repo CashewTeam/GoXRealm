@@ -44,6 +44,12 @@ const DEFAULTS = {
   stateFile: '',
   /** 是否同步订阅 Bot 端本地语音识别 (voice_asr / voice_transcript)。 */
   enableVoiceAsr: true,
+  /** 是否接收其他玩家拍摄分享的现场照片并在下次触发对话时作为上下文注入。 */
+  enablePhotos: true,
+  /** 单轮最多自动附带的未读玩家现场照片数量。 */
+  maxPhotosPerTurn: 4,
+  /** true 时额外以内联 image content block 随文本一并注入（仅多模态模型启用）。 */
+  inlinePhotoBlocks: false,
   /** 心跳间隔；服务端 pong 应答。 */
   heartbeatMs: 25000,
   /** 注入文本里每条消息的最大字符数。 */
@@ -76,6 +82,9 @@ export const Config = Schema.object({
   autoReplyViaRest: Schema.boolean().default(DEFAULTS.autoReplyViaRest),
   stateFile: Schema.string().default(DEFAULTS.stateFile),
   enableVoiceAsr: Schema.boolean().default(DEFAULTS.enableVoiceAsr),
+  enablePhotos: Schema.boolean().default(DEFAULTS.enablePhotos),
+  maxPhotosPerTurn: Schema.number().default(DEFAULTS.maxPhotosPerTurn),
+  inlinePhotoBlocks: Schema.boolean().default(DEFAULTS.inlinePhotoBlocks),
   heartbeatMs: Schema.number().default(DEFAULTS.heartbeatMs),
   maxTextChars: Schema.number().default(DEFAULTS.maxTextChars),
   marker: Schema.string().default(DEFAULTS.marker),
@@ -180,6 +189,10 @@ export function apply(ctx, config) {
   const lastAssistantText = new Map()
   /** 本回合是否由桥注入触发（决定 turn/end 时是否回写）。 */
   const awaitingReply = new Map()
+  /** roomId -> Array<photoRecord> 尚未随下次消息注入的未读照片 */
+  const unreadPhotosByRoom = new Map()
+  /** 已消费过的 photoId（防止重连补发重复注入） */
+  const consumedPhotoIds = new Set()
 
   // ---- lastSeq 持久化 -------------------------------------------------------
   const statePath = String(cfg.stateFile || '')
@@ -376,24 +389,154 @@ export function apply(ctx, config) {
     if (spatialLine) {
       text += `\n${spatialLine}`
     }
+    const unreadPhotos = cfg.enablePhotos ? consumeUnreadPhotos(id) : []
+    const photoText = formatPhotosContext(unreadPhotos)
+    if (photoText) {
+      text += `\n${photoText}`
+    }
     if (buffer.items.length > 1 && hasVoice) {
       text += '\n（以上为近期累积的房间对话记录，请结合前文上下文，优先针对最新一条发言回应。）'
     }
+    const content = buildFollowupContent(text, unreadPhotos)
     try {
-      agent.followup({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text }],
-        source: { kind: 'user' },
-      })
+      try {
+        agent.followup({
+          id: randomUUID(),
+          role: 'user',
+          content,
+          source: { kind: 'user' },
+        })
+      } catch (multimodalError) {
+        if (content.length > 1) {
+          warn('内联图片块未被当前模型/会话接受，已回退为纯文本+文件路径注入:', multimodalError?.message ?? multimodalError)
+          agent.followup({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text }],
+            source: { kind: 'user' },
+          })
+        } else {
+          throw multimodalError
+        }
+      }
       if (sessionId) {
         injectedSessions.add(sessionId)
         if (cfg.autoReplyViaRest) awaitingReply.set(sessionId, true)
       }
-      log(`注入 room #${id} → session ${sessionId}`, `(${buffer.items.length} 条)`)
+      log(`注入 room #${id} → session ${sessionId}`, `(${buffer.items.length} 条${unreadPhotos.length > 0 ? `, 附带${unreadPhotos.length}张照片` : ''})`)
     } catch (error) {
       warn('followup 失败:', error?.message ?? error)
     }
+  }
+
+  // ---- 玩家拍照缓存与上下文注入 ---------------------------------------------
+  function enqueueUnreadPhoto(photo) {
+    const photoId = String(photo?.id ?? '').trim()
+    if (!photoId || photo?.consumed === true || consumedPhotoIds.has(photoId)) return
+    const rid = Number.isFinite(photo?.roomId) ? photo.roomId : (roomId ?? 0)
+    const list = unreadPhotosByRoom.get(rid) ?? []
+    if (list.some(item => item.id === photoId)) return
+    list.push(photo)
+    if (list.length > 20) {
+      list.splice(0, list.length - 20)
+    }
+    unreadPhotosByRoom.set(rid, list)
+  }
+
+  function consumeUnreadPhotos(forRoomId) {
+    const rid = Number.isFinite(forRoomId) ? forRoomId : (roomId ?? 0)
+    const list = unreadPhotosByRoom.get(rid)
+    if (!list || list.length === 0) return []
+    unreadPhotosByRoom.delete(rid)
+
+    const ackIds = []
+    for (const p of list) {
+      if (p?.id) {
+        consumedPhotoIds.add(p.id)
+        ackIds.push(p.id)
+      }
+    }
+    if (consumedPhotoIds.size > 400) {
+      const drop = consumedPhotoIds.size - 200
+      let count = 0
+      for (const oldId of consumedPhotoIds) {
+        consumedPhotoIds.delete(oldId)
+        count += 1
+        if (count >= drop) break
+      }
+    }
+    if (ackIds.length > 0) {
+      void ackPhotosOnGateway(ackIds)
+    }
+
+    const cap = Math.max(1, Number(cfg.maxPhotosPerTurn) || DEFAULTS.maxPhotosPerTurn)
+    return list.length > cap ? list.slice(list.length - cap) : list
+  }
+
+  function formatPhotosContext(photos) {
+    if (!Array.isArray(photos) || photos.length === 0) return ''
+    const lines = photos.map((p, idx) => {
+      const who = String(p?.name || `player ${p?.playerId ?? '?'}`).trim()
+      const pid = p?.playerId ?? '?'
+      const dims = p?.width > 0 && p?.height > 0 ? `${p.width}×${p.height}` : '未知分辨率'
+      const tsStr = Number.isFinite(p?.timestamp) ? new Date(p.timestamp).toLocaleTimeString('zh-CN', { hour12: false }) : ''
+      const filePath = String(p?.filePath ?? '').trim()
+      const nearby = p?.nearbyWorld?.summaryText ? ` | 拍照时空间: ${p.nearbyWorld.summaryText}` : ''
+      return `  ${idx + 1}. ${who} (playerId=${pid}${tsStr ? `, ${tsStr}` : ''}, ${dims}) → ${filePath || p?.downloadUrl || ''}${nearby}`
+    })
+    return `[玩家现场照片] 自上次交互以来收到 ${photos.length} 张玩家视角照片（尚未查看）：\n${lines.join('\n')}`
+  }
+
+  function buildFollowupContent(text, photos) {
+    const content = [{ type: 'text', text }]
+    if (!cfg.inlinePhotoBlocks || !Array.isArray(photos) || photos.length === 0) {
+      return content
+    }
+    for (const p of photos) {
+      const filePath = String(p?.filePath ?? '').trim()
+      if (!filePath) continue
+      try {
+        const st = statSync(filePath)
+        if (!st.isFile() || st.size <= 0 || st.size > 1536 * 1024) continue
+        const b64 = readFileSync(filePath).toString('base64')
+        content.push({
+          type: 'image',
+          data: b64,
+          mimeType: p?.mimeType || 'image/jpeg',
+        })
+      } catch { /* 读取本地缓存图片失败时忽略，文本里仍有 filePath 与工具指引 */ }
+    }
+    return content
+  }
+
+  async function ackPhotosOnGateway(ids) {
+    try {
+      await fetch(httpUrl('/api/v1/bot/photos/ack'), {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ ids }),
+        signal: AbortSignal.timeout(5000),
+      })
+    } catch { /* 网关暂不可达时本地 consumedPhotoIds 仍可防重 */ }
+  }
+
+  async function hydrateUnconsumedPhotos() {
+    if (!cfg.enablePhotos) return
+    try {
+      const response = await fetch(httpUrl('/api/v1/bot/photos?unconsumed=true&limit=20'), {
+        headers: authHeaders(),
+        signal: AbortSignal.timeout(5000),
+      })
+      if (!response.ok) return
+      const payload = await response.json()
+      const list = Array.isArray(payload?.photos) ? payload.photos : []
+      for (const p of list) {
+        enqueueUnreadPhoto(p)
+      }
+      if (list.length > 0) {
+        log(`已缓存 ${list.length} 张未读玩家照片，将在下次消息触发时注入`)
+      }
+    } catch { /* 忽略初始拉取失败 */ }
   }
 
   // ---- 出站 REST 回写 -------------------------------------------------------
@@ -458,6 +601,21 @@ export function apply(ctx, config) {
     scheduleFlush(id, Math.max(0, Number(cfg.voiceDebounceMs) || DEFAULTS.voiceDebounceMs))
   }
 
+  function handlePhotoFrame(frame) {
+    if (!cfg.enablePhotos || frame.topic !== 'photo') return
+    const data = frame.data ?? {}
+    if (selfPlayerId > 0 && data.playerId === selfPlayerId) return
+    if (Number.isSafeInteger(frame.seq) && frame.seq > 0) {
+      if (lastSeq !== undefined && frame.seq <= lastSeq) return
+      lastSeq = frame.seq
+      persistSeq()
+    }
+    if (data.roomId !== undefined) roomId = data.roomId
+    // 仅暂存为未读图片上下文，等待下一次玩家文字或语音消息触发时一并投入，不主动唤醒。
+    enqueueUnreadPhoto(data)
+    log(`收到未读现场照片 ${data.id ?? '?'} 来自 ${data.name ?? data.playerId ?? '?'} (room #${data.roomId ?? roomId ?? 0})`)
+  }
+
   function handleFrame(raw, ws) {
     lastFrameAt = Date.now()
     let frame
@@ -514,6 +672,7 @@ export function apply(ctx, config) {
           warn('网关已覆盖部分断线消息，将接收仍保留的补发记录')
         }
         if (cfg.logRoomState) void logRoomState()
+        if (cfg.enablePhotos) void hydrateUnconsumedPhotos()
         void logAgents()
         return
       }
@@ -525,6 +684,9 @@ export function apply(ctx, config) {
         return
       case 'voice_partial':
         handleVoicePartialFrame(frame)
+        return
+      case 'player_photo':
+        handlePhotoFrame(frame)
         return
       case 'lagged': {
         const dropped = frame.data?.dropped ?? '?'
@@ -609,7 +771,12 @@ export function apply(ctx, config) {
     if (stopped) return
     const url = new URL('/api/v1/bot/ws', baseUrl)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    url.searchParams.set('topics', cfg.enableVoiceAsr ? 'chat,voice_asr' : 'chat')
+    const topics = [
+      'chat',
+      cfg.enableVoiceAsr ? 'voice_asr' : '',
+      cfg.enablePhotos ? 'photo' : '',
+    ].filter(Boolean).join(',')
+    url.searchParams.set('topics', topics)
     url.searchParams.set('excludeSelf', 'true')
     if (lastSeq !== undefined) {
       url.searchParams.set('sinceSeq', String(lastSeq))
@@ -727,6 +894,7 @@ export function apply(ctx, config) {
       ? [
         `以 \`${cfg.marker}\` 开头的消息来自 VRM 房间里的真人玩家，不是 DSH 聊天框。`,
         '若当前处于 XR 扫描空间，收到的消息会自动附带 `[附近空间语义]` 上下文（列出 Bot 与说话人附近的物体、方位与距离）；',
+        '若玩家此前用 PICO 拍了现场照片，本轮消息会附带 `[玩家现场照片]` 上下文与本地 `.jpg` 路径，可优先用视觉工具 `vision_glance` 查看图片，或调 `mcp__vrm-bot__vrm_bot_get_photos` 查看；',
         '需要完整空间布局、家具/门窗精确坐标或尺寸时，可调用 mcp__vrm-bot__vrm_bot_get_world_semantics。',
         '本插件会自动把你这轮的最终文本回复发回房间（最长 500 字符），所以普通对话不要再调 mcp__vrm-bot__vrm_bot_send_chat，避免重复发言；',
         '需要动作、表情、移动等非文本反馈时，照常调用对应的 mcp__vrm-bot__ 工具。',
@@ -734,6 +902,7 @@ export function apply(ctx, config) {
       : [
         `以 \`${cfg.marker}\` 开头的消息来自 VRM 房间里的真人玩家，不是 DSH 聊天框。`,
         '若当前处于 XR 扫描空间，收到的消息会自动附带 `[附近空间语义]` 上下文；',
+        '若附带了 `[玩家现场照片]`，可通过 `vision_glance` 查看对应的本地 `.jpg` 路径或调 `mcp__vrm-bot__vrm_bot_get_photos` 获取；',
         '需要完整空间家具/门窗/房间边界坐标时，可调用 mcp__vrm-bot__vrm_bot_get_world_semantics。',
         '请在房间里用 mcp__vrm-bot__vrm_bot_send_chat 回复（最长 500 字符），使用玩家所用的语言，',
         '并把 DSH 侧的回复压缩成一行说明你发了什么。需要房间/位置/玩家信息时先调 mcp__vrm-bot__vrm_bot_get_state。',

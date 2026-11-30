@@ -20,6 +20,7 @@ import {
   MSG_VMC_OSC,
   MSG_VOICE,
   PlayerRoleUpdatedData,
+  PlayerPhotoBroadcastData,
   PlayerState,
   RoomInfo,
   RoomLayoutUpdatedData,
@@ -52,6 +53,7 @@ export interface BridgeHandlers {
   onVmc: (playerId: number, oscBytes: Uint8Array) => void;
   onVoice: (playerId: number, flags: number, audioBytes: Uint8Array) => void;
   onChat: (msg: ChatBroadcastData) => void;
+  onPlayerPhoto?: (photo: PlayerPhotoBroadcastData) => void;
   onPong: (rttMs: number) => void;
   onDisconnected: (reason: string) => void;
   onBotStateChanged?: (status: BotRuntimeStatus) => void;
@@ -830,6 +832,9 @@ export class BridgeClient {
             break;
           case "chat":
             this.handlers.onChat(env.data as ChatBroadcastData);
+            break;
+          case "player_photo":
+            this.handlers.onPlayerPhoto?.(env.data as PlayerPhotoBroadcastData);
             break;
           case "pong":
             if (typeof env.data?.rttMs === "number") {

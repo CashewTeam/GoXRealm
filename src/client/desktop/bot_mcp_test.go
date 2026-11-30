@@ -75,7 +75,7 @@ func TestBotMCPAuthProtocolAndToolsList(t *testing.T) {
 		t.Fatalf("unknown method response = %d %s", unknownRec.Code, unknownRec.Body.String())
 	}
 
-	// 3. tools/list must expose all 13 high-cohesion vrm_bot_* tools with annotations
+	// 3. tools/list must expose all 14 high-cohesion vrm_bot_* tools with annotations
 	listRec := postMCP(handler, tok, `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("tools/list status = %d", listRec.Code)
@@ -88,13 +88,14 @@ func TestBotMCPAuthProtocolAndToolsList(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Result.Tools) != 13 {
-		t.Fatalf("tools count = %d, want 13", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 14 {
+		t.Fatalf("tools count = %d, want 14", len(listResp.Result.Tools))
 	}
 	expectedTools := map[string]bool{
 		"vrm_bot_get_state":           false,
 		"vrm_bot_get_world_semantics": false,
 		"vrm_bot_get_vision":          false,
+		"vrm_bot_get_photos":          false,
 		"vrm_bot_poll_events":         false,
 		"vrm_bot_session":             false,
 		"vrm_bot_seat":                false,

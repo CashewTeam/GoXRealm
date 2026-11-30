@@ -7,6 +7,7 @@ const (
 
 	BinaryHeaderSize     = 12
 	TransformPayloadSize = 28
+	MaxPlayerPhotoBytes  = 1024 * 1024
 )
 
 // ClientType identifies the type of connecting client.
@@ -72,6 +73,7 @@ const (
 	TypeRoomWorldUpdated  = "room_world_updated"
 	TypeXRWorldSync       = "xr_world_sync"
 	TypeWorldSubscribe    = "world_subscribe"
+	TypePlayerPhoto       = "player_photo"
 )
 
 const DiscoveryProbeMagic = "VRM_LAN_DISCOVER_V1"

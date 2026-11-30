@@ -70,6 +70,7 @@ type Callbacks struct {
 	OnXRWorldSync       func(ev protocol.XRWorldSyncData)
 	OnPlayerRoleUpdated func(ev protocol.PlayerRoleUpdatedData)
 	OnChat              func(msg protocol.ChatBroadcastData)
+	OnPlayerPhoto       func(photo protocol.PlayerPhotoBroadcastData)
 	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
 	OnPong              func(rttMs int64)
 	OnServerError       func(ev protocol.ErrorData)
@@ -1075,6 +1076,52 @@ func (c *Client) SendChat(text string) error {
 	return c.sendText(raw)
 }
 
+// SendPlayerPhoto encrypts (when room encryption is active) and broadcasts a captured JPEG photo
+// to other players in the current room without server caching.
+func (c *Client) SendPlayerPhoto(jpegBytes []byte, width, height int) error {
+	if len(jpegBytes) == 0 {
+		return errors.New("photo payload is empty")
+	}
+	if len(jpegBytes) > protocol.MaxPlayerPhotoBytes {
+		return fmt.Errorf("photo payload %d exceeds %d byte limit", len(jpegBytes), protocol.MaxPlayerPhotoBytes)
+	}
+
+	c.mu.RLock()
+	roomKey := append([]byte(nil), c.roomKey...)
+	selfID := c.playerID
+	c.mu.RUnlock()
+
+	seq := c.seqText.Add(1)
+	req := protocol.PlayerPhotoRequestData{
+		PhotoID:  fmt.Sprintf("photo-%d-%d-%d", selfID, time.Now().UnixMilli(), seq),
+		MimeType: "image/jpeg",
+		Width:    width,
+		Height:   height,
+	}
+
+	if len(roomKey) == vrmcrypto.KeySize {
+		nonce, err := vrmcrypto.GenerateNonce()
+		if err != nil {
+			return err
+		}
+		ct, err := vrmcrypto.EncryptWithNonce(roomKey, nonce, jpegBytes)
+		if err != nil {
+			return err
+		}
+		req.ImageB64 = base64.StdEncoding.EncodeToString(ct)
+		req.Encrypted = true
+		req.IV = base64.StdEncoding.EncodeToString(nonce)
+	} else {
+		req.ImageB64 = base64.StdEncoding.EncodeToString(jpegBytes)
+	}
+
+	raw, err := protocol.MarshalEnvelope(protocol.TypePlayerPhoto, seq, req)
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
 func (c *Client) SendAvatarUpdate(hash, fileName string, fileSize int64) error {
 	return c.sendAvatarUpdate(hash, fileName, fileSize, false, "")
 }
@@ -1562,6 +1609,24 @@ func (c *Client) handleText(raw []byte) {
 			}
 			if cb.OnChat != nil {
 				cb.OnChat(msg)
+			}
+		}
+	case protocol.TypePlayerPhoto:
+		var photo protocol.PlayerPhotoBroadcastData
+		if json.Unmarshal(env.Data, &photo) == nil {
+			if photo.Encrypted && len(roomKey) == vrmcrypto.KeySize {
+				ct, err1 := base64.StdEncoding.DecodeString(photo.ImageB64)
+				iv, err2 := base64.StdEncoding.DecodeString(photo.IV)
+				if err1 == nil && err2 == nil {
+					if pt, err := vrmcrypto.DecryptWithNonce(roomKey, iv, ct); err == nil {
+						photo.ImageB64 = base64.StdEncoding.EncodeToString(pt)
+						photo.Encrypted = false
+						photo.IV = ""
+					}
+				}
+			}
+			if cb.OnPlayerPhoto != nil {
+				cb.OnPlayerPhoto(photo)
 			}
 		}
 	case protocol.TypePong:

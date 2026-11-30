@@ -21,6 +21,7 @@ import {
 } from "./bridge/protocol";
 import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
+import { PHOTO_BUBBLE_DURATION_MS } from "./scene/photoBubble";
 import { CameraMode, World } from "./scene/World";
 
 const canvasRoot = document.getElementById("canvas-root")!;
@@ -2428,6 +2429,14 @@ const bridge = new BridgeClient({
   onChat(msg) {
     appendChatMessage(msg.name, msg.text, msg.timestamp);
     world.showChatBubble(msg.playerId === myPlayerId ? "local" : msg.playerId, msg.text);
+  },
+  onPlayerPhoto(photo) {
+    if (!photo?.imageB64) return;
+    const mime = photo.mimeType || "image/jpeg";
+    const dataUrl = `data:${mime};base64,${photo.imageB64}`;
+    const target = photo.playerId === myPlayerId ? "local" : photo.playerId;
+    world.showPhotoBubble(target, dataUrl, photo.name || `Player #${photo.playerId}`, PHOTO_BUBBLE_DURATION_MS);
+    appendSystemMessage(`📷 ${photo.name || `Player #${photo.playerId}`} 分享了一张现场照片`);
   },
   onPong(rttMs) {
     hudRtt.textContent = `${rttMs} ms`;

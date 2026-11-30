@@ -368,6 +368,10 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.emitEvent("chat", msg)
 			b.botGateway.RecordChat(msg)
 		},
+		OnPlayerPhoto: func(photo protocol.PlayerPhotoBroadcastData) {
+			b.emitEvent("player_photo", photo)
+			b.botGateway.RecordPhoto(photo)
+		},
 		OnPong: func(rttMs int64) {
 			b.emitEvent("pong", map[string]int64{"rttMs": rttMs})
 		},

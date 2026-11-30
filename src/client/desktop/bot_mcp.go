@@ -311,6 +311,34 @@ func mcpToolDefinitions() []mcpTool {
 			Annotations: &mcpToolAnnotations{Title: "Capture 3D Vision", ReadOnlyHint: boolPtr(true)},
 		},
 		{
+			Name:        "vrm_bot_get_photos",
+			Description: "List and optionally inspect real-world JPEG photos captured and shared by XR players in the room (saved locally with filePath, resolution, sender info, and nearby XR semantics). Supports filtering unconsumed photos and returning inline MCP image blocks.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"unconsumedOnly": map[string]any{
+						"type":        "boolean",
+						"description": "When true, return only photos not yet acknowledged as consumed (default false).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     50,
+						"description": "Maximum number of recent photos to return (default 10).",
+					},
+					"includeImage": map[string]any{
+						"type":        "boolean",
+						"description": "When true, includes inline MCP image blocks alongside metadata (default true).",
+					},
+					"markConsumed": map[string]any{
+						"type":        "boolean",
+						"description": "When true, marks the returned photos as consumed/acknowledged (default false).",
+					},
+				},
+			},
+			Annotations: &mcpToolAnnotations{Title: "Get Player Shared Photos", ReadOnlyHint: boolPtr(true)},
+		},
+		{
 			Name:        "vrm_bot_poll_events",
 			Description: "Poll incremental room events after sinceSeq (chat messages, player joins/leaves/seats, lifecycle changes, ASR transcripts, and finalized VAD speech utterances with download URLs and optional inline WAV base64). Chat and voice events in XR rooms automatically carry nearbyWorld spatial mesh semantics around Bot and speaker.",
 			InputSchema: map[string]any{
@@ -641,6 +669,58 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 				},
 			},
 		}
+
+	case "vrm_bot_get_photos":
+		if g.photoStore == nil {
+			return mcpTextResult(map[string]any{"photos": []any{}, "count": 0})
+		}
+		unconsumedOnly := argBool(args, "unconsumedOnly", false)
+		limit := argInt(args, "limit", 10)
+		if limit <= 0 {
+			limit = 10
+		} else if limit > maxBotStoredPhotos {
+			limit = maxBotStoredPhotos
+		}
+		includeImage := argBool(args, "includeImage", true)
+		markConsumed := argBool(args, "markConsumed", false)
+
+		records := g.photoStore.List(unconsumedOnly, nil, limit)
+		if markConsumed && len(records) > 0 {
+			ids := make([]string, 0, len(records))
+			for _, rec := range records {
+				ids = append(ids, rec.ID)
+			}
+			g.photoStore.Ack(ids)
+			for i := range records {
+				records[i].Consumed = true
+			}
+		}
+
+		blocks := make([]mcpContentBlock, 0, len(records)+1)
+		if includeImage {
+			for _, rec := range records {
+				if _, data, ok := g.photoStore.Get(rec.ID); ok && len(data) > 0 {
+					mime := strings.TrimSpace(rec.MimeType)
+					if mime == "" {
+						mime = "image/jpeg"
+					}
+					blocks = append(blocks, mcpContentBlock{
+						Type:     "image",
+						Data:     base64.StdEncoding.EncodeToString(data),
+						MimeType: mime,
+					})
+				}
+			}
+		}
+		metaBytes, _ := json.MarshalIndent(map[string]any{
+			"photos": records,
+			"count":  len(records),
+		}, "", "  ")
+		blocks = append(blocks, mcpContentBlock{
+			Type: "text",
+			Text: string(metaBytes),
+		})
+		return mcpCallToolResult{Content: blocks}
 
 	case "vrm_bot_poll_events":
 		sinceSeq := uint64(max(0, argInt(args, "sinceSeq", 0)))
@@ -1006,6 +1086,6 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		})
 
 	default:
-		return mcpToolError(fmt.Sprintf("Unknown tool '%s'. Call tools/list to inspect the 13 supported vrm_bot_* tools.", name))
+		return mcpToolError(fmt.Sprintf("Unknown tool '%s'. Call tools/list to inspect the 14 supported vrm_bot_* tools.", name))
 	}
 }

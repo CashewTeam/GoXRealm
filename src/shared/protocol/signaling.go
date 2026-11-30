@@ -114,6 +114,30 @@ type ChatBroadcastData struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
+type PlayerPhotoRequestData struct {
+	PhotoID   string `json:"photoId,omitempty"`
+	MimeType  string `json:"mimeType,omitempty"`
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
+	ImageB64  string `json:"imageB64"`
+	Encrypted bool   `json:"encrypted,omitempty"`
+	IV        string `json:"iv,omitempty"`
+}
+
+type PlayerPhotoBroadcastData struct {
+	PhotoID   string `json:"photoId"`
+	PlayerID  uint32 `json:"playerId"`
+	UUID      string `json:"uuid,omitempty"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mimeType"`
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
+	ImageB64  string `json:"imageB64"`
+	Encrypted bool   `json:"encrypted,omitempty"`
+	IV        string `json:"iv,omitempty"`
+	Timestamp int64  `json:"timestamp"`
+}
+
 type PingData struct {
 	T int64 `json:"t"`
 }

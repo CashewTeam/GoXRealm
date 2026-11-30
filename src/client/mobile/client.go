@@ -330,6 +330,12 @@ func (m *MobileClient) SendChat(text string) error {
 	return m.core.SendChat(text)
 }
 
+// SendPlayerPhoto encrypts (when room encryption is active) and broadcasts a captured JPEG photo
+// to other players in the current room.
+func (m *MobileClient) SendPlayerPhoto(jpegBytes []byte, width int, height int) error {
+	return m.core.SendPlayerPhoto(jpegBytes, width, height)
+}
+
 // SendVoicePCM16 sends a 16 kHz Mono PCM16 voice slice (encrypted by roomKey in client/core).
 func (m *MobileClient) SendVoicePCM16(pcm16 []byte) error {
 	if len(pcm16) == 0 {

@@ -303,6 +303,18 @@ export interface ChatBroadcastData {
   timestamp: number;
 }
 
+export interface PlayerPhotoBroadcastData {
+  photoId: string;
+  playerId: number;
+  uuid?: string;
+  name: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  imageB64: string;
+  timestamp: number;
+}
+
 export interface AvatarUpdatedData {
   playerId: number;
   avatarHash: string;

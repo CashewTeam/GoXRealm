@@ -48,6 +48,7 @@ import {
   VisionPlayerCandidate,
 } from "../bot/VisionCapture";
 import { createChatBubbleSprite } from "./chatBubble";
+import { loadPhotoBubbleSprite, PHOTO_BUBBLE_DURATION_MS } from "./photoBubble";
 
 interface NameTagHandle {
   sprite: THREE.Sprite;
@@ -62,6 +63,12 @@ interface ChatBubbleHandle {
   expiresAt: number;
 }
 
+interface PhotoBubbleHandle {
+  sprite: THREE.Sprite;
+  worldHeight: number;
+  expiresAt: number;
+}
+
 interface RemoteAvatar {
   playerId: number;
   name: string;
@@ -69,6 +76,8 @@ interface RemoteAvatar {
   stickmanCtrl: VrmAvatarController;
   nameTag: NameTagHandle;
   chatBubble: ChatBubbleHandle | null;
+  photoBubble: PhotoBubbleHandle | null;
+  photoToken: number;
   audioNode: THREE.PositionalAudio | null;
   vrmCtrl: VrmAvatarController | null;
   avatarHash: string;
@@ -148,6 +157,8 @@ export class World {
   private localStickman: VrmAvatarController | null = null;
   private localNameTag: NameTagHandle | null = null;
   private localChatBubble: ChatBubbleHandle | null = null;
+  private localPhotoBubble: PhotoBubbleHandle | null = null;
+  private localPhotoToken = 0;
   private localVrm: VrmAvatarController | null = null;
   private pendingVrma: { anim: VRMAnimation; name: string; loop: boolean } | null = null;
 
@@ -1065,6 +1076,12 @@ export class World {
       disposeSprite(this.localChatBubble.sprite);
       this.localChatBubble = null;
     }
+    if (this.localPhotoBubble && this.localRoot) {
+      this.localRoot.remove(this.localPhotoBubble.sprite);
+      disposeSprite(this.localPhotoBubble.sprite);
+      this.localPhotoBubble = null;
+    }
+    this.localPhotoToken += 1;
     if (this.localVrm) {
       this.localRoot?.remove(this.localVrm.vrm.scene);
       this.localVrm.dispose();
@@ -1208,7 +1225,8 @@ export class World {
         disposeSprite(this.localChatBubble.sprite);
       }
       const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
-      sprite.position.set(0, baseY + 0.22, 0);
+      const photoOffset = this.localPhotoBubble ? this.localPhotoBubble.worldHeight + 0.06 : 0;
+      sprite.position.set(0, baseY + 0.22 + photoOffset, 0);
       sprite.visible = this.cameraMode !== "first";
       this.localRoot.add(sprite);
       this.localChatBubble = { sprite, expiresAt };
@@ -1224,9 +1242,75 @@ export class World {
       remote.root.remove(remote.chatBubble.sprite);
       disposeSprite(remote.chatBubble.sprite);
     }
-    sprite.position.set(0, remote.nameTag.sprite.position.y + 0.22, 0);
+    const photoOffset = remote.photoBubble ? remote.photoBubble.worldHeight + 0.06 : 0;
+    sprite.position.set(0, remote.nameTag.sprite.position.y + 0.22 + photoOffset, 0);
     remote.root.add(sprite);
     remote.chatBubble = { sprite, expiresAt };
+  }
+
+  public showPhotoBubble(
+    target: "local" | number,
+    dataUrl: string,
+    senderName: string,
+    durationMs = PHOTO_BUBBLE_DURATION_MS
+  ): void {
+    if (target === "local") {
+      if (!this.localRoot) return;
+      const token = ++this.localPhotoToken;
+      void loadPhotoBubbleSprite(dataUrl, senderName, durationMs)
+        .then(({ sprite, worldHeight, durationMs: dur }) => {
+          if (!this.localRoot || this.localPhotoToken !== token) {
+            disposeSprite(sprite);
+            return;
+          }
+          if (this.localPhotoBubble) {
+            this.localRoot.remove(this.localPhotoBubble.sprite);
+            disposeSprite(this.localPhotoBubble.sprite);
+          }
+          const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
+          sprite.position.set(0, baseY + 0.22, 0);
+          sprite.visible = this.cameraMode !== "first";
+          this.localRoot.add(sprite);
+          this.localPhotoBubble = {
+            sprite,
+            worldHeight,
+            expiresAt: performance.now() + dur,
+          };
+          if (this.localChatBubble) {
+            this.localChatBubble.sprite.position.y = baseY + 0.22 + worldHeight + 0.06;
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const remote = this.remotes.get(target);
+    if (!remote) return;
+    const token = ++remote.photoToken;
+    void loadPhotoBubbleSprite(dataUrl, senderName, durationMs)
+      .then(({ sprite, worldHeight, durationMs: dur }) => {
+        const current = this.remotes.get(target);
+        if (!current || current.photoToken !== token) {
+          disposeSprite(sprite);
+          return;
+        }
+        if (current.photoBubble) {
+          current.root.remove(current.photoBubble.sprite);
+          disposeSprite(current.photoBubble.sprite);
+        }
+        const baseY = current.nameTag.sprite.position.y;
+        sprite.position.set(0, baseY + 0.22, 0);
+        current.root.add(sprite);
+        current.photoBubble = {
+          sprite,
+          worldHeight,
+          expiresAt: performance.now() + dur,
+        };
+        if (current.chatBubble) {
+          current.chatBubble.sprite.position.y = baseY + 0.22 + worldHeight + 0.06;
+        }
+      })
+      .catch(() => {});
   }
 
   public upsertRemotePlayer(p: PlayerState, avatarUrl?: string): void {
@@ -1257,6 +1341,8 @@ export class World {
         stickmanCtrl,
         nameTag,
         chatBubble: null,
+        photoBubble: null,
+        photoToken: 0,
         audioNode,
         vrmCtrl: null,
         avatarHash: "",
@@ -1315,6 +1401,11 @@ export class World {
         remote.root.remove(remote.chatBubble.sprite);
         disposeSprite(remote.chatBubble.sprite);
       }
+      if (remote.photoBubble) {
+        remote.root.remove(remote.photoBubble.sprite);
+        disposeSprite(remote.photoBubble.sprite);
+      }
+      remote.photoToken += 1;
       if (remote.vrmCtrl) {
         remote.root.remove(remote.vrmCtrl.vrm.scene);
         remote.vrmCtrl.dispose();
@@ -1567,6 +1658,15 @@ export class World {
         disposeSprite(this.localChatBubble.sprite);
         this.localChatBubble = null;
       }
+      if (this.localPhotoBubble && now > this.localPhotoBubble.expiresAt) {
+        this.localRoot.remove(this.localPhotoBubble.sprite);
+        disposeSprite(this.localPhotoBubble.sprite);
+        this.localPhotoBubble = null;
+        if (this.localChatBubble) {
+          const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
+          this.localChatBubble.sprite.position.y = baseY + 0.22;
+        }
+      }
 
       // Stream Transform + VMC/OSC at 25Hz
       this.syncAccumulator += dt;
@@ -1604,6 +1704,14 @@ export class World {
         remote.root.remove(remote.chatBubble.sprite);
         disposeSprite(remote.chatBubble.sprite);
         remote.chatBubble = null;
+      }
+      if (remote.photoBubble && now > remote.photoBubble.expiresAt) {
+        remote.root.remove(remote.photoBubble.sprite);
+        disposeSprite(remote.photoBubble.sprite);
+        remote.photoBubble = null;
+        if (remote.chatBubble) {
+          remote.chatBubble.sprite.position.y = remote.nameTag.sprite.position.y + 0.22;
+        }
       }
     }
 

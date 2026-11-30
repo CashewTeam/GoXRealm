@@ -627,6 +627,52 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.broadcastText(room, out, 0)
 		}
 
+	case protocol.TypePlayerPhoto:
+		if room == nil {
+			return
+		}
+		var req protocol.PlayerPhotoRequestData
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			return
+		}
+		imgB64 := strings.TrimSpace(req.ImageB64)
+		if imgB64 == "" {
+			return
+		}
+		maxB64Len := (protocol.MaxPlayerPhotoBytes*4)/3 + 1024
+		if len(imgB64) > maxB64Len {
+			s.sendError(player, "PHOTO_TOO_LARGE", "照片体积超过 1MB 上限")
+			return
+		}
+		mimeType := strings.TrimSpace(req.MimeType)
+		if mimeType == "" {
+			mimeType = "image/jpeg"
+		}
+		nowMs := time.Now().UnixMilli()
+		photoID := strings.TrimSpace(req.PhotoID)
+		if photoID == "" {
+			photoID = fmt.Sprintf("photo-%d-%d", player.ID, nowMs)
+		}
+		bcast := protocol.PlayerPhotoBroadcastData{
+			PhotoID:   photoID,
+			PlayerID:  player.ID,
+			UUID:      player.UUID,
+			Name:      player.Name,
+			MimeType:  mimeType,
+			Width:     req.Width,
+			Height:    req.Height,
+			ImageB64:  imgB64,
+			Encrypted: req.Encrypted,
+			IV:        req.IV,
+			Timestamp: nowMs,
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypePlayerPhoto, 0, bcast); err == nil {
+			// Broadcast strictly to other room peers without caching on the server.
+			s.broadcastText(room, out, player.ID)
+			s.events.Publish(LevelInfo, "photo", fmt.Sprintf("player uuid=%s (%s) shared photo %s (%dx%d, encrypted=%v)",
+				shortUUID(player.UUID), player.Name, photoID, req.Width, req.Height, req.Encrypted))
+		}
+
 	case protocol.TypeAvatarUpdate:
 		var req protocol.AvatarUpdateData
 		if err := json.Unmarshal(env.Data, &req); err != nil {
