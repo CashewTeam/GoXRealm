@@ -22,6 +22,7 @@ type Config struct {
 	ListenAddr           string                  `json:"listenAddr"`
 	MaxPlayers           int                     `json:"maxPlayers"`
 	DefaultRoomLayout    protocol.RoomLayoutType `json:"defaultRoomLayout"`
+	DefaultRoundRadius   float32                 `json:"defaultRoundRadius,omitempty"`
 	DefaultRoomWorldType protocol.RoomWorldType  `json:"defaultRoomWorldType,omitempty"`
 	RoomPassword         string                  `json:"roomPassword"`
 	AvatarCacheDir      string  `json:"avatarCacheDir"`
@@ -42,6 +43,7 @@ func DefaultConfig() Config {
 		ListenAddr:          DefaultListenAddr,
 		MaxPlayers:          DefaultMaxPlayers,
 		DefaultRoomLayout:   protocol.RoomLayoutRound,
+		DefaultRoundRadius:  protocol.DefaultRoundRadius,
 		RoomPassword:        "",
 		AvatarCacheDir:      "./cache/avatars",
 		MaxAvatarBytes:      100 * 1024 * 1024,      // 100 MB
@@ -65,6 +67,7 @@ func (c *Config) Normalize() {
 		c.MaxPlayers = def.MaxPlayers
 	}
 	c.DefaultRoomLayout = protocol.NormalizeRoomLayout(c.DefaultRoomLayout)
+	c.DefaultRoundRadius = protocol.NormalizeRoundRadius(c.DefaultRoundRadius)
 	c.DefaultRoomWorldType = protocol.NormalizeRoomWorldType(c.DefaultRoomWorldType)
 	if c.AvatarCacheDir == "" {
 		c.AvatarCacheDir = def.AvatarCacheDir

@@ -372,6 +372,9 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.emitEvent("player_photo", photo)
 			b.botGateway.RecordPhoto(photo)
 		},
+		OnPlayerStatus: func(ev protocol.PlayerStatusBroadcastData) {
+			b.emitEvent("player_status", ev)
+		},
 		OnPong: func(rttMs int64) {
 			b.emitEvent("pong", map[string]int64{"rttMs": rttMs})
 		},
@@ -383,6 +386,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.botAudio.StopSpeaking()
 			b.clearLocalTransform()
 			b.botGateway.ClearWorldSemantics()
+			b.botGateway.thinkingActive.Store(false)
 			msg := ""
 			if err != nil {
 				msg = err.Error()
@@ -2012,7 +2016,7 @@ func (b *localBridge) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.CreateRoomWithLayout(req.Name, req.MaxPlayers, req.LayoutType); err != nil {
+	if err := b.client.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2051,7 +2055,7 @@ func (b *localBridge) handleRoomLayoutUpdate(w http.ResponseWriter, r *http.Requ
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.UpdateRoomLayout(req.LayoutType); err != nil {
+	if err := b.client.UpdateRoomLayoutWithRadius(req.LayoutType, req.RoundRadius); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

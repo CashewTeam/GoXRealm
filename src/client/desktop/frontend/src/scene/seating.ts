@@ -4,12 +4,24 @@ export const ROOM_LAYOUT_ROUND = 0 as const;
 export const ROOM_LAYOUT_SIDE_BY_SIDE = 1 as const;
 export type RoomLayoutType = 0 | 1;
 
-export const ROUND_BASE_RADIUS = 1.875;
+export const DEFAULT_ROUND_RADIUS = 1.125;
+export const MIN_ROUND_RADIUS = 0.6;
+export const MAX_ROUND_RADIUS = 5.0;
+export const ROUND_BASE_RADIUS = DEFAULT_ROUND_RADIUS;
 export const ROUND_RING_STEP = 1.5;
 export const SIDE_BY_SIDE_SPACING = 0.96;
 export const SIDE_BY_SIDE_BASE_Z = 1.25;
 export const SIDE_BY_SIDE_ROW_STEP = 1.2;
 export const SEATS_PER_GROUP = 7;
+
+export function normalizeRoundRadius(radius?: number): number {
+  if (typeof radius !== "number" || !Number.isFinite(radius) || radius <= 0) {
+    return DEFAULT_ROUND_RADIUS;
+  }
+  if (radius < MIN_ROUND_RADIUS) return MIN_ROUND_RADIUS;
+  if (radius > MAX_ROUND_RADIUS) return MAX_ROUND_RADIUS;
+  return radius;
+}
 
 export function normalizeRoomLayout(layout?: number): RoomLayoutType {
   return layout === ROOM_LAYOUT_SIDE_BY_SIDE ? ROOM_LAYOUT_SIDE_BY_SIDE : ROOM_LAYOUT_ROUND;
@@ -19,9 +31,10 @@ export function getRoomLayoutLabel(layout?: number): string {
   return normalizeRoomLayout(layout) === ROOM_LAYOUT_SIDE_BY_SIDE ? "Side by side" : "Round";
 }
 
-export function computeSeatTransform(layout: number, seatIndex: number): Transform {
+export function computeSeatTransform(layout: number, seatIndex: number, roundRadius?: number): Transform {
   const seat = Math.max(1, Math.floor(seatIndex));
   const normLayout = normalizeRoomLayout(layout);
+  const baseRadius = normalizeRoundRadius(roundRadius);
 
   let x = 0;
   let z = 0;
@@ -37,7 +50,7 @@ export function computeSeatTransform(layout: number, seatIndex: number): Transfo
   } else {
     const ring = Math.floor((seat - 1) / SEATS_PER_GROUP);
     const slot = (seat - 1) % SEATS_PER_GROUP;
-    const r = ROUND_BASE_RADIUS + ring * ROUND_RING_STEP;
+    const r = baseRadius + ring * ROUND_RING_STEP;
     const d = Math.SQRT1_2;
     const unitDirs: [number, number][] = [
       [-1, 0], // #1: 9 o'clock left

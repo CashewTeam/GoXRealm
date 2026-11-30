@@ -40,6 +40,14 @@ export interface PlayerStepResult {
   isGrounded: boolean;
 }
 
+export interface StaticCylinderObstacle {
+  x: number;
+  z: number;
+  radius: number;
+  minY: number;
+  maxY: number;
+}
+
 interface WorldTriangle {
   a: THREE.Vector3;
   b: THREE.Vector3;
@@ -364,9 +372,15 @@ function sampleTriangleYAtXZ(x: number, z: number, tri: WorldTriangle, maxEdgeDi
 export class XRWorldPhysics {
   private surfaces = new Map<string, CompiledSurface>();
   private stairways: CompiledSurface[] = [];
+  private staticObstacles: StaticCylinderObstacle[] = [];
   private lastRevision = 0;
   private fallbackFloorY = 0;
   private querySeq = 0;
+  private _geometryVersion = 0;
+
+  public get geometryVersion(): number {
+    return this._geometryVersion;
+  }
 
   public get surfaceCount(): number {
     return this.surfaces.size;
@@ -376,16 +390,24 @@ export class XRWorldPhysics {
     return this.fallbackFloorY;
   }
 
+  public setStaticObstacles(obstacles: StaticCylinderObstacle[]): void {
+    this.staticObstacles = obstacles.map((obs) => ({ ...obs }));
+    this._geometryVersion++;
+  }
+
   public clear(): void {
     this.surfaces.clear();
     this.stairways = [];
     this.lastRevision = 0;
     this.fallbackFloorY = 0;
+    this._geometryVersion++;
   }
 
   public applySync(sync: XRWorldSyncData): number {
     if (sync.reset) {
-      this.clear();
+      this.surfaces.clear();
+      this.stairways = [];
+      this.fallbackFloorY = 0;
       this.lastRevision = sync.revision || 0;
     } else if (sync.revision > 0 && this.lastRevision > 0 && sync.revision < this.lastRevision) {
       return this.surfaces.size;
@@ -410,6 +432,7 @@ export class XRWorldPhysics {
       }
     }
     this.rebuildCaches();
+    this._geometryVersion++;
     return this.surfaces.size;
   }
 
@@ -621,6 +644,33 @@ export class XRWorldPhysics {
 
     for (let iter = 0; iter < 4; iter++) {
       let moved = false;
+      for (const obs of this.staticObstacles) {
+        if (obs.maxY < yLow || obs.minY > yHigh) continue;
+        const minDist = obs.radius + radius;
+        const dx = cx - obs.x;
+        const dz = cz - obs.z;
+        const distSq = dx * dx + dz * dz;
+        if (distSq >= minDist * minDist) continue;
+        const dist = Math.sqrt(distSq);
+        if (dist > 1e-4) {
+          const push = minDist - dist;
+          cx += (dx / dist) * push;
+          cz += (dz / dist) * push;
+        } else {
+          const pdx = prevX - obs.x;
+          const pdz = prevZ - obs.z;
+          const pDist = Math.hypot(pdx, pdz);
+          if (pDist > 1e-4) {
+            cx = obs.x + (pdx / pDist) * minDist;
+            cz = obs.z + (pdz / pDist) * minDist;
+          } else {
+            cx = obs.x + minDist;
+            cz = obs.z;
+          }
+        }
+        moved = true;
+      }
+
       for (const plane of this.surfaces.values()) {
         if (!plane.collidable) continue;
         if (
@@ -899,5 +949,178 @@ export class XRWorldPhysics {
       velY: nextVelY,
       isGrounded,
     };
+  }
+
+  public probeGroundY(x: number, refY: number, z: number, stepClearance = PLAYER_STEP_HEIGHT): number {
+    return this.sampleBestGroundY(x, refY, z, stepClearance);
+  }
+
+  public isPositionBlocked(
+    x: number,
+    baseY: number,
+    z: number,
+    playerHeight = PLAYER_HEIGHT_BY_POSTURE.stand,
+    margin = 0
+  ): boolean {
+    const stepClearance = Math.min(PLAYER_STEP_HEIGHT, playerHeight * 0.45);
+    const yLow = baseY + stepClearance;
+    const yHigh = baseY + playerHeight;
+    const radius = PLAYER_RADIUS + Math.max(0, margin);
+    const radiusSq = radius * radius;
+
+    for (const obs of this.staticObstacles) {
+      if (obs.maxY < yLow || obs.minY > yHigh) continue;
+      const minDist = obs.radius + radius;
+      const dx = x - obs.x;
+      const dz = z - obs.z;
+      if (dx * dx + dz * dz < minDist * minDist) {
+        return true;
+      }
+    }
+
+    for (const plane of this.surfaces.values()) {
+      if (!plane.collidable) continue;
+      if (
+        x < plane.minX - radius ||
+        x > plane.maxX + radius ||
+        z < plane.minZ - radius ||
+        z > plane.maxZ + radius ||
+        plane.maxY < yLow ||
+        plane.minY > yHigh
+      ) {
+        continue;
+      }
+
+      let blocked = false;
+      this.forEachTriangleInXZ(
+        plane,
+        x - radius,
+        x + radius,
+        z - radius,
+        z + radius,
+        (tri) => {
+          if (!tri.collidable) return;
+          if (
+            x < tri.minX - radius ||
+            x > tri.maxX + radius ||
+            z < tri.minZ - radius ||
+            z > tri.maxZ + radius ||
+            tri.maxY < yLow ||
+            tri.minY > yHigh
+          ) {
+            return;
+          }
+
+          const { segY, triPt, distSq } = closestVerticalSegmentToTriangle(x, yLow, yHigh, z, tri);
+          if (distSq >= radiusSq) return;
+
+          const slopeMinY = tri.isStairway ? STAIR_NORMAL_MIN_Y : WALKABLE_NORMAL_MIN_Y;
+          if (Math.abs(tri.normal.y) >= slopeMinY && triPt.y <= yLow + 0.02) {
+            return;
+          }
+
+          if (!tri.isStairway && this.isClearedByStairway(triPt.x, triPt.y, triPt.z, false)) {
+            return;
+          }
+
+          const dy = segY - triPt.y;
+          const dist = Math.sqrt(distSq);
+          const horizLen = Math.hypot(x - triPt.x, z - triPt.z);
+          if (
+            horizLen > 1e-4 &&
+            dist > 1e-4 &&
+            Math.abs(dy) / dist > 0.85 &&
+            Math.abs(tri.normal.y) >= slopeMinY
+          ) {
+            return;
+          }
+
+          blocked = true;
+          return false;
+        }
+      );
+      if (blocked) return true;
+    }
+
+    return false;
+  }
+
+  public canTraverseSegment(
+    fromX: number,
+    fromY: number,
+    fromZ: number,
+    toX: number,
+    toZ: number,
+    playerHeight = PLAYER_HEIGHT_BY_POSTURE.stand,
+    margin = 0
+  ): { passable: boolean; endY: number } {
+    const dx = toX - fromX;
+    const dz = toZ - fromZ;
+    const dist = Math.hypot(dx, dz);
+    let curY = this.sampleBestGroundY(fromX, fromY, fromZ, PLAYER_STEP_HEIGHT);
+    if (dist <= 1e-5) {
+      return {
+        passable: !this.isPositionBlocked(fromX, curY, fromZ, playerHeight, margin),
+        endY: curY,
+      };
+    }
+
+    const steps = Math.max(1, Math.ceil(dist / 0.18));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const sx = fromX + dx * t;
+      const sz = fromZ + dz * t;
+      const nextY = this.sampleBestGroundY(sx, curY, sz, PLAYER_STEP_HEIGHT);
+      if (nextY - curY > PLAYER_STEP_HEIGHT + 0.05 || curY - nextY > 0.65) {
+        return { passable: false, endY: curY };
+      }
+      if (this.isPositionBlocked(sx, nextY, sz, playerHeight, margin)) {
+        return { passable: false, endY: curY };
+      }
+      curY = nextY;
+    }
+    return { passable: true, endY: curY };
+  }
+
+  public findSafePositionNear(
+    targetX: number,
+    targetY: number,
+    targetZ: number,
+    preferredDirX: number,
+    preferredDirZ: number,
+    desiredDist: number,
+    playerHeight = PLAYER_HEIGHT_BY_POSTURE.stand
+  ): { x: number; y: number; z: number } | null {
+    const safeDist = Math.max(0.45, Number.isFinite(desiredDist) ? desiredDist : 1.5);
+    const dirLen = Math.hypot(preferredDirX, preferredDirZ);
+    const baseAngle = dirLen > 1e-4 ? Math.atan2(preferredDirZ, preferredDirX) : 0;
+
+    const radii = [safeDist, Math.max(0.75, safeDist * 0.7), safeDist + 0.5, 0.8, 0.45];
+    const angleOffsetsDeg = [0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180];
+
+    let fallbackCandidate: { x: number; y: number; z: number } | null = null;
+    for (const r of radii) {
+      for (const deg of angleOffsetsDeg) {
+        const ang = baseAngle + (deg * Math.PI) / 180;
+        const cx = targetX + Math.cos(ang) * r;
+        const cz = targetZ + Math.sin(ang) * r;
+        const cy = this.probeGroundY(cx, targetY, cz, PLAYER_STEP_HEIGHT);
+        if (Math.abs(cy - targetY) > 0.85) continue;
+        if (this.isPositionBlocked(cx, cy, cz, playerHeight, 0.05)) continue;
+        if (this.canTraverseSegment(cx, cy, cz, targetX, targetZ, playerHeight, 0).passable) {
+          return { x: cx, y: cy, z: cz };
+        }
+        if (!fallbackCandidate) {
+          fallbackCandidate = { x: cx, y: cy, z: cz };
+        }
+      }
+    }
+
+    if (fallbackCandidate) {
+      return fallbackCandidate;
+    }
+
+    const ty = this.probeGroundY(targetX, targetY, targetZ, PLAYER_STEP_HEIGHT);
+    return { x: targetX, y: ty, z: targetZ };
   }
 }

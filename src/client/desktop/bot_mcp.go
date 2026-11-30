@@ -440,19 +440,20 @@ func mcpToolDefinitions() []mcpTool {
 		},
 		{
 			Name:        "vrm_bot_move",
-			Description: "Navigate smoothly to world coordinates ('move_to'), follow a player ('follow'), turn head/body to gaze ('look_at'), or stop ('stop').",
+			Description: "Navigate smoothly around scene obstacles to world coordinates ('move_to'), pathfind-follow a player with auto-teleport when too far/unreachable ('follow'), turn head/body to gaze ('look_at'), or stop ('stop').",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"mode"},
 				"properties": map[string]any{
-					"mode":     map[string]any{"type": "string", "enum": []string{"move_to", "follow", "look_at", "stop"}},
-					"x":        map[string]any{"type": "number"},
-					"z":        map[string]any{"type": "number"},
-					"playerId": map[string]any{"type": "integer", "minimum": 1},
-					"distance": map[string]any{"type": "number", "minimum": 0.5, "maximum": 10},
-					"yaw":      map[string]any{"type": "number"},
-					"pitch":    map[string]any{"type": "number"},
-					"sprint":   map[string]any{"type": "boolean"},
+					"mode":             map[string]any{"type": "string", "enum": []string{"move_to", "follow", "look_at", "stop"}},
+					"x":                map[string]any{"type": "number"},
+					"z":                map[string]any{"type": "number"},
+					"playerId":         map[string]any{"type": "integer", "minimum": 1},
+					"distance":         map[string]any{"type": "number", "minimum": 0.5, "maximum": 10},
+					"teleportDistance": map[string]any{"type": "number", "minimum": 3, "maximum": 50, "description": "Auto-teleport threshold in meters when following a player too far or blocked (default max(distance + 6, 10))."},
+					"yaw":              map[string]any{"type": "number"},
+					"pitch":            map[string]any{"type": "number"},
+					"sprint":           map[string]any{"type": "boolean"},
 				},
 			},
 			Annotations: &mcpToolAnnotations{Title: "Move, Follow or Gaze", IdempotentHint: boolPtr(true)},
@@ -1020,6 +1021,7 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		if err := g.bridge.client.SendChat(text); err != nil {
 			return mcpToolError(err.Error())
 		}
+		g.clearThinkingIfActive()
 		return mcpTextResult(map[string]any{"ok": true, "text": text})
 
 	case "vrm_bot_voice":
@@ -1077,6 +1079,7 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 			return mcpToolError(err.Error())
 		}
 		durMs, frames, qLen := g.bridge.botAudio.EnqueuePCM16(pcm16, interrupt)
+		g.clearThinkingIfActive()
 		return mcpTextResult(map[string]any{
 			"ok":         true,
 			"durationMs": durMs,

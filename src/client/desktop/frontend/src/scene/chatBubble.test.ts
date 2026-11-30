@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   CHAT_BUBBLE_MAX_TEXT_WIDTH,
   computeChatBubbleLayout,
+  formatThinkingBubbleText,
   wrapChatBubbleLines,
 } from "./chatBubble";
 
@@ -80,5 +81,12 @@ describe("chatBubble multi-line wrap and 1:1 aspect ratio layout", () => {
     expect(multiLayout.worldHeight).toBeGreaterThan(shortLayout.worldHeight);
     expect(shortLayout.durationMs).toBe(5200);
     expect(multiLayout.durationMs).toBeGreaterThan(5200);
+  });
+
+  test("formats thinking bubble base label and cycles animated dots", () => {
+    expect(formatThinkingBubbleText("", 1)).toEqual({ label: "思考中", dots: "." });
+    expect(formatThinkingBubbleText("思考中...", 2)).toEqual({ label: "思考中", dots: ".." });
+    expect(formatThinkingBubbleText("正在整理", 3)).toEqual({ label: "正在整理", dots: "..." });
+    expect(formatThinkingBubbleText("思考中", 4)).toEqual({ label: "思考中", dots: "." });
   });
 });

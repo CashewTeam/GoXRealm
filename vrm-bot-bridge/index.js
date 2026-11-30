@@ -50,6 +50,8 @@ const DEFAULTS = {
   maxPhotosPerTurn: 4,
   /** true 时额外以内联 image content block 随文本一并注入（仅多模态模型启用）。 */
   inlinePhotoBlocks: false,
+  /** 是否在 Bot 收到消息并等待/生成回复时显示头顶思考状态气泡。 */
+  enableThinkingBubble: true,
   /** 心跳间隔；服务端 pong 应答。 */
   heartbeatMs: 25000,
   /** 注入文本里每条消息的最大字符数。 */
@@ -85,6 +87,7 @@ export const Config = Schema.object({
   enablePhotos: Schema.boolean().default(DEFAULTS.enablePhotos),
   maxPhotosPerTurn: Schema.number().default(DEFAULTS.maxPhotosPerTurn),
   inlinePhotoBlocks: Schema.boolean().default(DEFAULTS.inlinePhotoBlocks),
+  enableThinkingBubble: Schema.boolean().default(DEFAULTS.enableThinkingBubble),
   heartbeatMs: Schema.number().default(DEFAULTS.heartbeatMs),
   maxTextChars: Schema.number().default(DEFAULTS.maxTextChars),
   marker: Schema.string().default(DEFAULTS.marker),
@@ -193,6 +196,40 @@ export function apply(ctx, config) {
   const unreadPhotosByRoom = new Map()
   /** 已消费过的 photoId（防止重连补发重复注入） */
   const consumedPhotoIds = new Set()
+  /** 处于去抖等待/排队的 roomId 集合 */
+  const thinkingRooms = new Set()
+  /** 处于 Agent 推理回复中的 sessionKey 集合 */
+  const thinkingSessions = new Set()
+  let thinkingSent = false
+
+  async function setBotThinking(active, text = '思考中') {
+    if (!cfg.enableThinkingBubble) return
+    if (!active && !thinkingSent) return
+    thinkingSent = Boolean(active)
+    try {
+      const response = await fetch(httpUrl('/api/v1/bot/status'), {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify(
+          active
+            ? { thinking: true, text, ttlMs: 45000 }
+            : { thinking: false }
+        ),
+        signal: AbortSignal.timeout(3000),
+      })
+      if (!response.ok && response.status !== 409) {
+        warn('更新思考状态失败:', response.status)
+      }
+    } catch (error) {
+      warn('更新思考状态异常:', error?.message ?? error)
+    }
+  }
+
+  function clearThinkingIfIdle() {
+    if (thinkingRooms.size === 0 && thinkingSessions.size === 0) {
+      void setBotThinking(false)
+    }
+  }
 
   // ---- lastSeq 持久化 -------------------------------------------------------
   const statePath = String(cfg.stateFile || '')
@@ -320,6 +357,8 @@ export function apply(ctx, config) {
       buffer.lastVoiceActivityAt = now
     }
     pending.set(id, buffer)
+    thinkingRooms.add(id)
+    void setBotThinking(true)
 
     const delay = kind === 'voice'
       ? Math.max(0, Number(cfg.voiceDebounceMs) || DEFAULTS.voiceDebounceMs)
@@ -342,6 +381,8 @@ export function apply(ctx, config) {
       if (buffer.timer !== undefined) clearTimeout(buffer.timer)
       if (buffer.busyRetryTimer !== undefined) clearTimeout(buffer.busyRetryTimer)
       pending.delete(id)
+      thinkingRooms.delete(id)
+      clearThinkingIfIdle()
       return
     }
 
@@ -358,6 +399,8 @@ export function apply(ctx, config) {
     const agent = pickAgent(id)
     if (!agent) {
       warn('房间消息到达，但没有可用的活跃 Agent')
+      thinkingRooms.delete(id)
+      clearThinkingIfIdle()
       return
     }
     const sessionId = agent.session?.id ?? agent.session?.header?.id
@@ -375,7 +418,11 @@ export function apply(ctx, config) {
     if (buffer.timer !== undefined) clearTimeout(buffer.timer)
     if (buffer.busyRetryTimer !== undefined) clearTimeout(buffer.busyRetryTimer)
     pending.delete(id)
+    thinkingRooms.delete(id)
     if (sessionId) deferredSessions.delete(sessionId)
+    const thinkingKey = sessionId || `room:${id}`
+    thinkingSessions.add(thinkingKey)
+    void setBotThinking(true)
 
     let text = buffer.items.map(item => item.line).join('\n')
     let latestNearbyWorld = null
@@ -425,6 +472,8 @@ export function apply(ctx, config) {
       }
       log(`注入 room #${id} → session ${sessionId}`, `(${buffer.items.length} 条${unreadPhotos.length > 0 ? `, 附带${unreadPhotos.length}张照片` : ''})`)
     } catch (error) {
+      thinkingSessions.delete(thinkingKey)
+      clearThinkingIfIdle()
       warn('followup 失败:', error?.message ?? error)
     }
   }
@@ -854,7 +903,9 @@ export function apply(ctx, config) {
         if (text) void postReply(text)
       }
     }
-    if (event?.type === 'turn/end' && (injectedSessions.has(sessionId) || deferredSessions.has(sessionId))) {
+    if (event?.type === 'turn/end' && (injectedSessions.has(sessionId) || deferredSessions.has(sessionId) || thinkingSessions.has(sessionId))) {
+      thinkingSessions.delete(sessionId)
+      clearThinkingIfIdle()
       const timer = setTimeout(() => {
         turnEndTimers.delete(timer)
         if (stopped) return
@@ -882,6 +933,9 @@ export function apply(ctx, config) {
       if (buffer.busyRetryTimer !== undefined) clearTimeout(buffer.busyRetryTimer)
       pending.delete(id)
     }
+    thinkingRooms.clear()
+    thinkingSessions.clear()
+    void setBotThinking(false)
     teardownSocket()
     persistSeq(true)
   })

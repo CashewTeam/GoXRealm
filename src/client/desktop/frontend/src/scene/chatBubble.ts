@@ -242,3 +242,112 @@ export function createChatBubbleSprite(text: string): { sprite: THREE.Sprite; du
   sprite.renderOrder = 2;
   return { sprite, durationMs: layout.durationMs };
 }
+
+export interface ThinkingBubbleHandle {
+  sprite: THREE.Sprite;
+  drawDots: (dotCount: number) => void;
+  dispose: () => void;
+}
+
+export function formatThinkingBubbleText(baseText = "思考中", dotCount = 3): { label: string; dots: string } {
+  const clean = baseText.trim().replace(/[.。…]+$/, "") || "思考中";
+  const clamped = ((Math.max(1, Math.floor(dotCount)) - 1) % 3) + 1;
+  return { label: clean, dots: ".".repeat(clamped) };
+}
+
+export function createThinkingBubbleSprite(baseText = "思考中"): ThinkingBubbleHandle {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d")!;
+  ctx.font = CHAT_BUBBLE_FONT;
+
+  const { label } = formatThinkingBubbleText(baseText, 3);
+  const fullDisplay = `${label}...`;
+  const iconWidth = 34;
+  const maxTextWidth = Math.ceil(ctx.measureText(fullDisplay).width) + iconWidth;
+  const boxWidth = Math.min(
+    CHAT_BUBBLE_MAX_BOX_WIDTH,
+    Math.max(180, maxTextWidth + CHAT_BUBBLE_PAD_X * 2)
+  );
+  const boxHeight = CHAT_BUBBLE_LINE_HEIGHT + CHAT_BUBBLE_PAD_Y * 2;
+  const canvasWidth = roundUpEven(boxWidth + CHAT_BUBBLE_OUTER_MARGIN * 2);
+  const canvasHeight = roundUpEven(boxHeight + CHAT_BUBBLE_TAIL_HEIGHT + CHAT_BUBBLE_OUTER_MARGIN * 2);
+
+  canvas.width = canvasWidth;
+  canvas.height = canvasHeight;
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+
+  const boxX = (canvasWidth - boxWidth) / 2;
+  const boxY = CHAT_BUBBLE_OUTER_MARGIN;
+  const radius = 18;
+  const tailCenterX = canvasWidth / 2;
+  const tailTopY = boxY + boxHeight - 1;
+  const tailTipY = boxY + boxHeight + CHAT_BUBBLE_TAIL_HEIGHT;
+  const centerY = boxY + boxHeight / 2;
+
+  const drawDots = (dotCount: number) => {
+    const { dots } = formatThinkingBubbleText(label, dotCount);
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxWidth, boxHeight, radius);
+    ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(tailCenterX - CHAT_BUBBLE_TAIL_HALF_WIDTH, tailTopY);
+    ctx.lineTo(tailCenterX + CHAT_BUBBLE_TAIL_HALF_WIDTH, tailTopY);
+    ctx.lineTo(tailCenterX, tailTipY);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+    ctx.fill();
+
+    // Cyan indicator dot on the left of the thinking label.
+    const dotX = boxX + CHAT_BUBBLE_PAD_X + 8;
+    ctx.beginPath();
+    ctx.arc(dotX, centerY, 7, 0, Math.PI * 2);
+    ctx.fillStyle = "#38bdf8";
+    ctx.fill();
+
+    ctx.font = CHAT_BUBBLE_FONT;
+    ctx.fillStyle = "#e0f2fe";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    const labelX = boxX + CHAT_BUBBLE_PAD_X + iconWidth;
+    ctx.fillText(label, labelX, centerY);
+
+    ctx.fillStyle = "#38bdf8";
+    const dotsX = labelX + ctx.measureText(label).width + 2;
+    ctx.fillText(dots, dotsX, centerY);
+
+    tex.needsUpdate = true;
+  };
+
+  drawDots(1);
+
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.center.set(0.5, 0);
+  sprite.scale.set(
+    canvasWidth * CHAT_BUBBLE_WORLD_UNITS_PER_PX,
+    canvasHeight * CHAT_BUBBLE_WORLD_UNITS_PER_PX,
+    1
+  );
+  sprite.renderOrder = 2;
+
+  return {
+    sprite,
+    drawDots,
+    dispose: () => {
+      tex.dispose();
+      mat.dispose();
+    },
+  };
+}

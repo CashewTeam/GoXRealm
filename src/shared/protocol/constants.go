@@ -74,6 +74,15 @@ const (
 	TypeXRWorldSync       = "xr_world_sync"
 	TypeWorldSubscribe    = "world_subscribe"
 	TypePlayerPhoto       = "player_photo"
+	TypePlayerStatus      = "player_status"
+)
+
+const (
+	PlayerStatusThinking     = "thinking"
+	DefaultPlayerStatusTTLMs = 30000
+	MinPlayerStatusTTLMs     = 1000
+	MaxPlayerStatusTTLMs     = 120000
+	MaxPlayerStatusTextRunes = 64
 )
 
 const DiscoveryProbeMagic = "VRM_LAN_DISCOVER_V1"

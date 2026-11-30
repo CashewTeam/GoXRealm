@@ -2,7 +2,11 @@ import { describe, expect, it } from "bun:test";
 import {
   computeCameraYawForSeat,
   computeSeatTransform,
+  DEFAULT_ROUND_RADIUS,
   extractYawFromQuat,
+  MAX_ROUND_RADIUS,
+  MIN_ROUND_RADIUS,
+  normalizeRoundRadius,
   ROOM_LAYOUT_ROUND,
   ROOM_LAYOUT_SIDE_BY_SIDE,
 } from "./seating";
@@ -12,7 +16,7 @@ function distXZ(a: [number, number, number], b: [number, number, number]): numbe
 }
 
 describe("Seating geometry & camera alignment", () => {
-  it("places Round seats #1~#7 on 3.75m circle facing center with synced camYaw", () => {
+  it("places Round seats #1~#7 on 2.25m default circle (0.6x) facing center with synced camYaw", () => {
     const s1 = computeSeatTransform(ROOM_LAYOUT_ROUND, 1);
     const s2 = computeSeatTransform(ROOM_LAYOUT_ROUND, 2);
     const s3 = computeSeatTransform(ROOM_LAYOUT_ROUND, 3);
@@ -21,12 +25,13 @@ describe("Seating geometry & camera alignment", () => {
     const s6 = computeSeatTransform(ROOM_LAYOUT_ROUND, 6);
     const s7 = computeSeatTransform(ROOM_LAYOUT_ROUND, 7);
 
-    // Diameter 3.75m across #1 and #2 (1.5x scale)
-    expect(distXZ(s1.pos, s2.pos)).toBeCloseTo(3.75, 4);
-    expect(s1.pos[0]).toBeCloseTo(-1.875, 4);
-    expect(s2.pos[0]).toBeCloseTo(1.875, 4);
+    // Default radius 1.125m (0.6x of 1.875m) -> Diameter 2.25m across #1 and #2
+    expect(DEFAULT_ROUND_RADIUS).toBeCloseTo(1.125, 4);
+    expect(distXZ(s1.pos, s2.pos)).toBeCloseTo(2.25, 4);
+    expect(s1.pos[0]).toBeCloseTo(-1.125, 4);
+    expect(s2.pos[0]).toBeCloseTo(1.125, 4);
 
-    // Adjacent 8-point chord ~1.4351m (~1.44m)
+    // Adjacent 8-point chord 2 * 1.125 * sin(22.5°) ≈ 0.8610m
     for (const [a, b] of [
       [s1, s4],
       [s4, s3],
@@ -35,8 +40,15 @@ describe("Seating geometry & camera alignment", () => {
       [s1, s6],
       [s2, s7],
     ]) {
-      expect(distXZ(a.pos, b.pos)).toBeCloseTo(1.4351, 3);
+      expect(distXZ(a.pos, b.pos)).toBeCloseTo(0.861, 3);
     }
+
+    // Custom radius normalization & placement
+    expect(normalizeRoundRadius(undefined)).toBeCloseTo(DEFAULT_ROUND_RADIUS, 4);
+    expect(normalizeRoundRadius(0.1)).toBeCloseTo(MIN_ROUND_RADIUS, 4);
+    expect(normalizeRoundRadius(12)).toBeCloseTo(MAX_ROUND_RADIUS, 4);
+    const custom = computeSeatTransform(ROOM_LAYOUT_ROUND, 1, 2.4);
+    expect(custom.pos[0]).toBeCloseTo(-2.4, 4);
 
     // Every seat avatar faces (0,0,0) and camera forward aligns with avatar forward
     for (const s of [s1, s2, s3, s4, s5, s6, s7]) {

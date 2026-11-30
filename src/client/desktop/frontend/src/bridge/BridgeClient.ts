@@ -21,6 +21,7 @@ import {
   MSG_VOICE,
   PlayerRoleUpdatedData,
   PlayerPhotoBroadcastData,
+  PlayerStatusBroadcastData,
   PlayerState,
   RoomInfo,
   RoomLayoutUpdatedData,
@@ -54,6 +55,7 @@ export interface BridgeHandlers {
   onVoice: (playerId: number, flags: number, audioBytes: Uint8Array) => void;
   onChat: (msg: ChatBroadcastData) => void;
   onPlayerPhoto?: (photo: PlayerPhotoBroadcastData) => void;
+  onPlayerStatus?: (ev: PlayerStatusBroadcastData) => void;
   onPong: (rttMs: number) => void;
   onDisconnected: (reason: string) => void;
   onBotStateChanged?: (status: BotRuntimeStatus) => void;
@@ -629,12 +631,17 @@ export class BridgeClient {
     return [];
   }
 
-  public async createRoom(name: string, layoutType?: number): Promise<void> {
+  public async createRoom(name: string, layoutType?: number, roundRadius?: number): Promise<void> {
     if (this.bridgeAddr) {
+      const payload: Record<string, unknown> = { name };
+      if (layoutType !== undefined) payload.layoutType = layoutType;
+      if (typeof roundRadius === "number" && Number.isFinite(roundRadius) && roundRadius > 0) {
+        payload.roundRadius = roundRadius;
+      }
       await fetch(`http://${this.bridgeAddr}/bridge/rooms/create`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(layoutType !== undefined ? { name, layoutType } : { name }),
+        body: JSON.stringify(payload),
       });
     }
   }
@@ -659,12 +666,16 @@ export class BridgeClient {
     }
   }
 
-  public async updateRoomLayout(layoutType: number): Promise<void> {
+  public async updateRoomLayout(layoutType: number, roundRadius?: number): Promise<void> {
     if (this.bridgeAddr) {
+      const payload: Record<string, unknown> = { layoutType };
+      if (typeof roundRadius === "number" && Number.isFinite(roundRadius) && roundRadius > 0) {
+        payload.roundRadius = roundRadius;
+      }
       await fetch(`http://${this.bridgeAddr}/bridge/rooms/layout`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ layoutType }),
+        body: JSON.stringify(payload),
       });
     }
   }
@@ -835,6 +846,9 @@ export class BridgeClient {
             break;
           case "player_photo":
             this.handlers.onPlayerPhoto?.(env.data as PlayerPhotoBroadcastData);
+            break;
+          case "player_status":
+            this.handlers.onPlayerStatus?.(env.data as PlayerStatusBroadcastData);
             break;
           case "pong":
             if (typeof env.data?.rttMs === "number") {

@@ -1441,6 +1441,34 @@ body {
   color: var(--muted);
 }
 
+.seat-radius-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  margin-bottom: 2px;
+}
+
+.seat-radius-label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.seat-radius-slider {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+}
+
+.seat-radius-val {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  min-width: 40px;
+  text-align: right;
+}
+
 .controls-card {
   width: 280px;
   padding: 9px 12px;

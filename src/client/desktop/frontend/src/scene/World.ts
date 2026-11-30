@@ -17,12 +17,17 @@ import {
   computeSeatTransform,
   extractYawFromQuat,
   normalizeRoomLayout,
+  normalizeRoundRadius,
   ROOM_LAYOUT_ROUND,
   ROOM_LAYOUT_SIDE_BY_SIDE,
-  ROUND_BASE_RADIUS,
 } from "./seating";
 import { XRWorldRenderer } from "./XRWorldRenderer";
-import { JUMP_VELOCITY, XRWorldPhysics } from "./XRWorldPhysics";
+import {
+  JUMP_VELOCITY,
+  PLAYER_HEIGHT_BY_POSTURE,
+  StaticCylinderObstacle,
+  XRWorldPhysics,
+} from "./XRWorldPhysics";
 import {
   ExpressionListInfo,
   LipSyncDebugState,
@@ -47,7 +52,7 @@ import {
   VisionMode,
   VisionPlayerCandidate,
 } from "../bot/VisionCapture";
-import { createChatBubbleSprite } from "./chatBubble";
+import { createChatBubbleSprite, createThinkingBubbleSprite } from "./chatBubble";
 import { loadPhotoBubbleSprite, PHOTO_BUBBLE_DURATION_MS } from "./photoBubble";
 
 interface NameTagHandle {
@@ -61,6 +66,10 @@ interface NameTagHandle {
 interface ChatBubbleHandle {
   sprite: THREE.Sprite;
   expiresAt: number;
+  isThinking?: boolean;
+  drawThinkingDots?: (dotCount: number) => void;
+  thinkingDotPhase?: number;
+  nextThinkingDotAtMs?: number;
 }
 
 interface PhotoBubbleHandle {
@@ -318,13 +327,16 @@ export class World {
       [8, -8],
       [-8, -8],
     ];
+    const staticPillars: StaticCylinderObstacle[] = [];
     for (const [x, z] of ringPoints) {
       const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, 3.2, 12), pillarMat);
       pillar.position.set(x, 1.6, z);
       pillar.castShadow = true;
       pillar.receiveShadow = true;
       this.defaultWorldGroup.add(pillar);
+      staticPillars.push({ x, z, radius: 0.55, minY: 0, maxY: 3.2 });
     }
+    this.xrPhysics.setStaticObstacles(staticPillars);
     this.scene.add(this.defaultWorldGroup);
 
     const xrGrid = new THREE.GridHelper(60, 60, 0x2a3b58, 0x1a2436);
@@ -346,6 +358,14 @@ export class World {
     if (!isXR) {
       this.xrWorldRenderer.clear();
       this.xrPhysics.clear();
+      this.xrPhysics.setStaticObstacles([
+        { x: 8, z: 8, radius: 0.55, minY: 0, maxY: 3.2 },
+        { x: -8, z: 8, radius: 0.55, minY: 0, maxY: 3.2 },
+        { x: 8, z: -8, radius: 0.55, minY: 0, maxY: 3.2 },
+        { x: -8, z: -8, radius: 0.55, minY: 0, maxY: 3.2 },
+      ]);
+    } else {
+      this.xrPhysics.setStaticObstacles([]);
     }
   }
 
@@ -527,16 +547,18 @@ export class World {
     layoutType: number,
     maxSeats: number,
     localSeat: number,
-    occupiedByOthers: Map<number, string>
+    occupiedByOthers: Map<number, string>,
+    roundRadius?: number
   ): void {
     this.clearSeatGuides();
     const normLayout = normalizeRoomLayout(layoutType);
+    const radius = normalizeRoundRadius(roundRadius);
     const totalSeats = Math.max(1, Math.min(28, maxSeats || 7));
     const group = new THREE.Group();
 
     // Draw reference ring (Round) or shared Screen marker at 12 o'clock / -Z
     if (normLayout === ROOM_LAYOUT_ROUND) {
-      const ringGeo = new THREE.RingGeometry(ROUND_BASE_RADIUS - 0.018, ROUND_BASE_RADIUS + 0.018, 64);
+      const ringGeo = new THREE.RingGeometry(radius - 0.018, radius + 0.018, 64);
       ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({
         color: 0x3b63a8,
@@ -548,7 +570,7 @@ export class World {
       group.add(ringMesh);
     }
 
-    // Screen ("屏占 / Screen") focal marker painted flat on the floor at (0, 0, -1.25)
+    // Screen ("屏占 / Screen") focal marker painted flat on the floor
     const screenMat = new THREE.MeshBasicMaterial({
       color: 0x5c7cfa,
       transparent: true,
@@ -558,15 +580,15 @@ export class World {
       new THREE.BoxGeometry(normLayout === ROOM_LAYOUT_SIDE_BY_SIDE ? 2.8 : 0.9, 0.025, 0.07),
       screenMat
     );
-    screenBar.position.set(0, 0.014, -ROUND_BASE_RADIUS);
+    screenBar.position.set(0, 0.014, -radius);
     group.add(screenBar);
 
     const screenDecal = this.createFloorDecalMesh("屏占 Screen", "#9ec5ff", 1.1, 0.42, 42, 320, 128);
-    screenDecal.position.set(0, 0.016, -ROUND_BASE_RADIUS - 0.24);
+    screenDecal.position.set(0, 0.016, -radius - 0.24);
     group.add(screenDecal);
 
     for (let seat = 1; seat <= totalSeats; seat++) {
-      const tf = computeSeatTransform(normLayout, seat);
+      const tf = computeSeatTransform(normLayout, seat, radius);
       const isMine = seat === localSeat;
       const isOther = occupiedByOthers.has(seat);
       const padColor = isMine ? 0x0a84ff : isOther ? 0x30d158 : 0x56647a;
@@ -1248,6 +1270,76 @@ export class World {
     remote.chatBubble = { sprite, expiresAt };
   }
 
+  public setThinkingBubble(
+    target: "local" | number,
+    active: boolean,
+    text = "思考中",
+    ttlMs = 30000
+  ): void {
+    if (!active) {
+      if (target === "local") {
+        if (this.localChatBubble?.isThinking && this.localRoot) {
+          this.localRoot.remove(this.localChatBubble.sprite);
+          disposeSprite(this.localChatBubble.sprite);
+          this.localChatBubble = null;
+        }
+        return;
+      }
+      const remote = this.remotes.get(target);
+      if (remote?.chatBubble?.isThinking) {
+        remote.root.remove(remote.chatBubble.sprite);
+        disposeSprite(remote.chatBubble.sprite);
+        remote.chatBubble = null;
+      }
+      return;
+    }
+
+    const now = performance.now();
+    const clampedTtl = Math.min(120000, Math.max(1000, ttlMs || 30000));
+    const { sprite, drawDots } = createThinkingBubbleSprite(text || "思考中");
+    const expiresAt = now + clampedTtl;
+    const handle: ChatBubbleHandle = {
+      sprite,
+      expiresAt,
+      isThinking: true,
+      drawThinkingDots: drawDots,
+      thinkingDotPhase: 1,
+      nextThinkingDotAtMs: now + 450,
+    };
+
+    if (target === "local") {
+      if (!this.localRoot) {
+        disposeSprite(sprite);
+        return;
+      }
+      if (this.localChatBubble) {
+        this.localRoot.remove(this.localChatBubble.sprite);
+        disposeSprite(this.localChatBubble.sprite);
+      }
+      const baseY = this.localNameTag ? this.localNameTag.sprite.position.y : 2.05;
+      const photoOffset = this.localPhotoBubble ? this.localPhotoBubble.worldHeight + 0.06 : 0;
+      sprite.position.set(0, baseY + 0.22 + photoOffset, 0);
+      sprite.visible = this.cameraMode !== "first";
+      this.localRoot.add(sprite);
+      this.localChatBubble = handle;
+      return;
+    }
+
+    const remote = this.remotes.get(target);
+    if (!remote) {
+      disposeSprite(sprite);
+      return;
+    }
+    if (remote.chatBubble) {
+      remote.root.remove(remote.chatBubble.sprite);
+      disposeSprite(remote.chatBubble.sprite);
+    }
+    const photoOffset = remote.photoBubble ? remote.photoBubble.worldHeight + 0.06 : 0;
+    sprite.position.set(0, remote.nameTag.sprite.position.y + 0.22 + photoOffset, 0);
+    remote.root.add(sprite);
+    remote.chatBubble = handle;
+  }
+
   public showPhotoBubble(
     target: "local" | number,
     dataUrl: string,
@@ -1653,10 +1745,21 @@ export class World {
       localAvatar?.updateLocal(dt, locomotion);
       this.updateCamera(dt);
 
-      if (this.localChatBubble && now > this.localChatBubble.expiresAt) {
-        this.localRoot.remove(this.localChatBubble.sprite);
-        disposeSprite(this.localChatBubble.sprite);
-        this.localChatBubble = null;
+      if (this.localChatBubble) {
+        if (now > this.localChatBubble.expiresAt) {
+          this.localRoot.remove(this.localChatBubble.sprite);
+          disposeSprite(this.localChatBubble.sprite);
+          this.localChatBubble = null;
+        } else if (
+          this.localChatBubble.isThinking &&
+          this.localChatBubble.drawThinkingDots &&
+          now >= (this.localChatBubble.nextThinkingDotAtMs ?? 0)
+        ) {
+          const nextPhase = ((this.localChatBubble.thinkingDotPhase ?? 1) % 3) + 1;
+          this.localChatBubble.thinkingDotPhase = nextPhase;
+          this.localChatBubble.nextThinkingDotAtMs = now + 450;
+          this.localChatBubble.drawThinkingDots(nextPhase);
+        }
       }
       if (this.localPhotoBubble && now > this.localPhotoBubble.expiresAt) {
         this.localRoot.remove(this.localPhotoBubble.sprite);
@@ -1700,10 +1803,21 @@ export class World {
         remote.speakingUntil = 0;
         setNameTagSpeaking(remote.nameTag, false);
       }
-      if (remote.chatBubble && now > remote.chatBubble.expiresAt) {
-        remote.root.remove(remote.chatBubble.sprite);
-        disposeSprite(remote.chatBubble.sprite);
-        remote.chatBubble = null;
+      if (remote.chatBubble) {
+        if (now > remote.chatBubble.expiresAt) {
+          remote.root.remove(remote.chatBubble.sprite);
+          disposeSprite(remote.chatBubble.sprite);
+          remote.chatBubble = null;
+        } else if (
+          remote.chatBubble.isThinking &&
+          remote.chatBubble.drawThinkingDots &&
+          now >= (remote.chatBubble.nextThinkingDotAtMs ?? 0)
+        ) {
+          const nextPhase = ((remote.chatBubble.thinkingDotPhase ?? 1) % 3) + 1;
+          remote.chatBubble.thinkingDotPhase = nextPhase;
+          remote.chatBubble.nextThinkingDotAtMs = now + 450;
+          remote.chatBubble.drawThinkingDots(nextPhase);
+        }
       }
       if (remote.photoBubble && now > remote.photoBubble.expiresAt) {
         remote.root.remove(remote.photoBubble.sprite);
@@ -1740,11 +1854,46 @@ export class World {
         localPos: this.localPos,
         localYaw,
         eyeHeight,
+        postureHeight: PLAYER_HEIGHT_BY_POSTURE[this.posture] ?? PLAYER_HEIGHT_BY_POSTURE.stand,
+        navWorld: this.xrPhysics,
         getPlayerPos: (playerId) => {
           const r = this.remotes.get(playerId);
           return r ? r.root.position : null;
         },
       });
+
+      if (botOut.teleportTo) {
+        const tp = botOut.teleportTo;
+        this.localPos.set(tp.x, tp.y, tp.z);
+        this.localVelY = 0;
+        this.wasGrounded = true;
+        this.localQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), tp.yaw);
+        if (this.cameraMode === "first") {
+          this.camYaw = tp.yaw + Math.PI;
+          this.camPitch = botOut.targetLookPitch ?? 0;
+        }
+        this.botLookPitch = botOut.targetLookPitch ?? 0;
+        this.isSprinting = false;
+        this.pendingBotJump = false;
+        this.localRoot!.position.copy(this.localPos);
+        this.localRoot!.quaternion.copy(this.localQuat);
+        this.activeLocalAvatar?.resetSpringBones();
+        this.onCoordsUpdate?.(this.localPos);
+        this.onLocalTransform?.({
+          pos: [this.localPos.x, this.localPos.y, this.localPos.z],
+          rot: [this.localQuat.x, this.localQuat.y, this.localQuat.z, this.localQuat.w],
+        });
+        return {
+          moveSpeed: 0,
+          isSprinting: false,
+          isGrounded: true,
+          verticalVelocity: 0,
+          justJumped: false,
+          justLanded: false,
+          posture: this.posture,
+          lookPitch: this.botLookPitch,
+        };
+      }
 
       const baseSpeed =
         this.posture === "prone"

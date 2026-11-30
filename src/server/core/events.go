@@ -54,6 +54,7 @@ type RoomSnapshot struct {
 	RoomID             uint32                  `json:"roomId"`
 	Name               string                  `json:"name"`
 	LayoutType         protocol.RoomLayoutType `json:"layoutType"`
+	RoundRadius        float32                 `json:"roundRadius,omitempty"`
 	WorldType          protocol.RoomWorldType  `json:"worldType"`
 	WorldOwnerPlayerID uint32                  `json:"worldOwnerPlayerId,omitempty"`
 	MaxPlayers         int                     `json:"maxPlayers"`

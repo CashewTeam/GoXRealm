@@ -63,10 +63,7 @@ func NewServer(cfg Config) *Server {
 		}
 	}
 	// Always initialize built-in Public Lobby (Room 0).
-	s.rooms[protocol.LobbyRoomID] = newRoom(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers, cfg.DefaultRoomLayout)
-	if cfg.DefaultRoomWorldType != protocol.WorldTypeDefault {
-		s.rooms[protocol.LobbyRoomID].SetWorldType(cfg.DefaultRoomWorldType, "")
-	}
+	s.rooms[protocol.LobbyRoomID] = newRoomWithRadius(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers, cfg.DefaultRoomLayout, cfg.DefaultRoomWorldType, cfg.DefaultRoundRadius)
 
 	store, err := NewAvatarStore(
 		cfg.AvatarCacheDir,
@@ -317,12 +314,13 @@ func (s *Server) CreateRoom(name string, maxPlayers int, layoutType ...protocol.
 	return s.CreateRoomWithOptions(name, maxPlayers, lt, nil)
 }
 
-// CreateRoomWithOptions creates a new custom room with optional layoutType and worldType overrides.
+// CreateRoomWithOptions creates a new custom room with optional layoutType, worldType, and roundRadius overrides.
 func (s *Server) CreateRoomWithOptions(
 	name string,
 	maxPlayers int,
 	layoutType *protocol.RoomLayoutType,
 	worldType *protocol.RoomWorldType,
+	roundRadius ...*float32,
 ) (protocol.RoomInfo, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
@@ -339,15 +337,19 @@ func (s *Server) CreateRoomWithOptions(
 	if worldType != nil {
 		wt = protocol.NormalizeRoomWorldType(*worldType)
 	}
+	radius := s.cfg.DefaultRoundRadius
+	if len(roundRadius) > 0 && roundRadius[0] != nil && *roundRadius[0] > 0 {
+		radius = protocol.NormalizeRoundRadius(*roundRadius[0])
+	}
 	id := s.nextRoomID.Add(1)
-	room := newRoom(id, trimmed, maxPlayers, layout, wt)
+	room := newRoomWithRadius(id, trimmed, maxPlayers, layout, wt, radius)
 
 	s.mu.Lock()
 	s.rooms[id] = room
 	s.mu.Unlock()
 
-	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d, layout=%s, world=%s)",
-		id, trimmed, maxPlayers, layout.String(), wt.String()))
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d, layout=%s, radius=%.2fm, world=%s)",
+		id, trimmed, maxPlayers, layout.String(), radius, wt.String()))
 	return room.Info(), nil
 }
 
@@ -476,7 +478,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		return protocol.RoomSwitchedData{
 			Room:           targetRoom.Info(),
 			SeatIndex:      curSeat,
-			SpawnTransform: protocol.ComputeSeatTransform(targetRoom.LayoutType(), curSeat),
+			SpawnTransform: protocol.ComputeSeatTransformWithRadius(targetRoom.LayoutType(), curSeat, targetRoom.RoundRadius()),
 			Players:        others,
 			RoomKeyEnc:     keyEnc,
 		}, nil
@@ -673,6 +675,56 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 				shortUUID(player.UUID), player.Name, photoID, req.Width, req.Height, req.Encrypted))
 		}
 
+	case protocol.TypePlayerStatus:
+		if room == nil {
+			return
+		}
+		var req protocol.PlayerStatusRequestData
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_PLAYER_STATUS", "invalid player_status payload")
+			return
+		}
+		status := strings.ToLower(strings.TrimSpace(req.Status))
+		switch status {
+		case "", protocol.PlayerStatusThinking:
+		default:
+			s.sendError(player, "INVALID_PLAYER_STATUS", fmt.Sprintf("unsupported player status %q", req.Status))
+			return
+		}
+		text := strings.TrimSpace(req.Text)
+		if status == protocol.PlayerStatusThinking {
+			if text == "" {
+				text = "思考中"
+			} else if runes := []rune(text); len(runes) > protocol.MaxPlayerStatusTextRunes {
+				text = string(runes[:protocol.MaxPlayerStatusTextRunes])
+			}
+		} else {
+			text = ""
+		}
+		var ttlMs int64
+		if status == protocol.PlayerStatusThinking {
+			ttlMs = req.TTLMs
+			if ttlMs <= 0 {
+				ttlMs = protocol.DefaultPlayerStatusTTLMs
+			} else if ttlMs < protocol.MinPlayerStatusTTLMs {
+				ttlMs = protocol.MinPlayerStatusTTLMs
+			} else if ttlMs > protocol.MaxPlayerStatusTTLMs {
+				ttlMs = protocol.MaxPlayerStatusTTLMs
+			}
+		}
+		bcast := protocol.PlayerStatusBroadcastData{
+			PlayerID:  player.ID,
+			UUID:      player.UUID,
+			Name:      player.Name,
+			Status:    status,
+			Text:      text,
+			TTLMs:     ttlMs,
+			Timestamp: time.Now().UnixMilli(),
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypePlayerStatus, 0, bcast); err == nil {
+			s.broadcastText(room, out, 0)
+		}
+
 	case protocol.TypeAvatarUpdate:
 		var req protocol.AvatarUpdateData
 		if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -702,7 +754,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "INVALID_ROOM", "invalid room_create payload")
 			return
 		}
-		info, err := s.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType)
+		info, err := s.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius)
 		if err != nil {
 			s.sendError(player, "ROOM_CREATE_FAILED", err.Error())
 			return
@@ -771,17 +823,23 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "ROOM_NOT_FOUND", "room not found")
 			return
 		}
-		seats := room.SetLayout(req.LayoutType)
+		var radiusOpt []float32
+		if req.RoundRadius != nil && *req.RoundRadius > 0 {
+			radiusOpt = []float32{*req.RoundRadius}
+		}
+		seats := room.SetLayout(req.LayoutType, radiusOpt...)
 		layout := room.LayoutType()
+		roundRadius := room.RoundRadius()
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdated, env.Seq, protocol.RoomLayoutUpdatedData{
-			RoomID:     room.ID,
-			LayoutType: layout,
-			Seats:      seats,
+			RoomID:      room.ID,
+			LayoutType:  layout,
+			RoundRadius: roundRadius,
+			Seats:       seats,
 		}); err == nil {
 			s.broadcastText(room, out, 0)
 		}
-		s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d layout updated to %s by player %d (%s)",
-			room.ID, layout.String(), player.ID, player.Name))
+		s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d layout updated to %s (radius=%.2fm) by player %d (%s)",
+			room.ID, layout.String(), roundRadius, player.ID, player.Name))
 
 	case protocol.TypeRoomWorldUpdate:
 		if !player.IsAdmin() {

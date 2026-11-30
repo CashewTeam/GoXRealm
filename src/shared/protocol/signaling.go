@@ -41,6 +41,7 @@ type RoomInfo struct {
 	RoomID             uint32         `json:"roomId"`
 	Name               string         `json:"name"`
 	LayoutType         RoomLayoutType `json:"layoutType"`
+	RoundRadius        float32        `json:"roundRadius,omitempty"`
 	WorldType          RoomWorldType  `json:"worldType"`
 	WorldOwnerPlayerID uint32         `json:"worldOwnerPlayerId,omitempty"`
 	WorldOwnerName     string         `json:"worldOwnerName,omitempty"`
@@ -138,6 +139,22 @@ type PlayerPhotoBroadcastData struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
+type PlayerStatusRequestData struct {
+	Status string `json:"status"`
+	Text   string `json:"text,omitempty"`
+	TTLMs  int64  `json:"ttlMs,omitempty"`
+}
+
+type PlayerStatusBroadcastData struct {
+	PlayerID  uint32 `json:"playerId"`
+	UUID      string `json:"uuid,omitempty"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Text      string `json:"text,omitempty"`
+	TTLMs     int64  `json:"ttlMs,omitempty"`
+	Timestamp int64  `json:"timestamp"`
+}
+
 type PingData struct {
 	T int64 `json:"t"`
 }
@@ -164,10 +181,11 @@ type RoomsResponse struct {
 }
 
 type RoomCreateRequest struct {
-	Name       string          `json:"name"`
-	MaxPlayers int             `json:"maxPlayers,omitempty"`
-	LayoutType *RoomLayoutType `json:"layoutType,omitempty"`
-	WorldType  *RoomWorldType  `json:"worldType,omitempty"`
+	Name        string          `json:"name"`
+	MaxPlayers  int             `json:"maxPlayers,omitempty"`
+	LayoutType  *RoomLayoutType `json:"layoutType,omitempty"`
+	RoundRadius *float32        `json:"roundRadius,omitempty"`
+	WorldType   *RoomWorldType  `json:"worldType,omitempty"`
 }
 
 type RoomSwitchRequest struct {
@@ -193,7 +211,8 @@ type SeatUpdatedData struct {
 }
 
 type RoomLayoutUpdateRequest struct {
-	LayoutType RoomLayoutType `json:"layoutType"`
+	LayoutType  RoomLayoutType `json:"layoutType"`
+	RoundRadius *float32       `json:"roundRadius,omitempty"`
 }
 
 type PlayerSeatAssignment struct {
@@ -203,9 +222,10 @@ type PlayerSeatAssignment struct {
 }
 
 type RoomLayoutUpdatedData struct {
-	RoomID     uint32                 `json:"roomId"`
-	LayoutType RoomLayoutType         `json:"layoutType"`
-	Seats      []PlayerSeatAssignment `json:"seats"`
+	RoomID      uint32                 `json:"roomId"`
+	LayoutType  RoomLayoutType         `json:"layoutType"`
+	RoundRadius float32                `json:"roundRadius,omitempty"`
+	Seats       []PlayerSeatAssignment `json:"seats"`
 }
 
 type PlayerRoleUpdateRequest struct {

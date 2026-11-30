@@ -29,6 +29,7 @@ type testListener struct {
 	roomWorldUpdatedCh  chan protocol.RoomWorldUpdatedData
 	playerRoleUpdatedCh chan protocol.PlayerRoleUpdatedData
 	chatCh              chan protocol.ChatBroadcastData
+	playerStatusCh      chan protocol.PlayerStatusBroadcastData
 	serverErrCh         chan string
 }
 
@@ -45,6 +46,7 @@ func newTestListener() *testListener {
 		roomWorldUpdatedCh:  make(chan protocol.RoomWorldUpdatedData, 8),
 		playerRoleUpdatedCh: make(chan protocol.PlayerRoleUpdatedData, 4),
 		chatCh:              make(chan protocol.ChatBroadcastData, 8),
+		playerStatusCh:      make(chan protocol.PlayerStatusBroadcastData, 8),
 		serverErrCh:         make(chan string, 4),
 	}
 }
@@ -117,6 +119,13 @@ func (l *testListener) OnChat(chatJSON string) {
 	var ev protocol.ChatBroadcastData
 	if json.Unmarshal([]byte(chatJSON), &ev) == nil {
 		l.chatCh <- ev
+	}
+}
+
+func (l *testListener) OnPlayerStatus(eventJSON string) {
+	var ev protocol.PlayerStatusBroadcastData
+	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
+		l.playerStatusCh <- ev
 	}
 }
 
@@ -533,7 +542,19 @@ func TestMobileEmbeddedServerChatVoiceAndRooms(t *testing.T) {
 		t.Fatalf("expected empty queue on second PollVoiceFrames, len=%d err=%v", len(empty), err)
 	}
 
-	// Layout update + Role promotion + Room creation + FetchRooms + SwitchRoom
+	// Layout update + custom round radius + Role promotion + Room creation + FetchRooms + SwitchRoom
+	if err := m1.UpdateRoomLayoutWithRadius(int(protocol.RoomLayoutRound), 2.2); err != nil {
+		t.Fatalf("UpdateRoomLayoutWithRadius: %v", err)
+	}
+	select {
+	case layEv := <-l2.roomLayoutUpdatedCh:
+		if layEv.LayoutType != protocol.RoomLayoutRound || math.Abs(float64(layEv.RoundRadius)-2.2) > 1e-4 {
+			t.Fatalf("expected Round layout with radius 2.2, got %+v", layEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 OnRoomLayoutUpdated (custom radius)")
+	}
+
 	if err := m1.UpdateRoomLayout(int(protocol.RoomLayoutSideBySide)); err != nil {
 		t.Fatalf("UpdateRoomLayout: %v", err)
 	}

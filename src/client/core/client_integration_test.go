@@ -800,8 +800,8 @@ func TestSeatingAssignmentSwitchAndLayoutUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("c1 connect: %v", err)
 	}
-	if w1.SeatIndex != 1 || math.Abs(float64(w1.SpawnTransform.Pos[0])+1.875) > 1e-3 {
-		t.Fatalf("expected c1 at Round seat #1 (-1.875,0,0), got seat=#%d tf=%+v", w1.SeatIndex, w1.SpawnTransform)
+	if w1.SeatIndex != 1 || math.Abs(float64(w1.SpawnTransform.Pos[0])+1.125) > 1e-3 {
+		t.Fatalf("expected c1 at Round seat #1 (-1.125,0,0), got seat=#%d tf=%+v", w1.SeatIndex, w1.SpawnTransform)
 	}
 
 	w2, err := c2.Connect(ctx, clientcore.ConnectOptions{
@@ -812,8 +812,8 @@ func TestSeatingAssignmentSwitchAndLayoutUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("c2 connect: %v", err)
 	}
-	if w2.SeatIndex != 2 || math.Abs(float64(w2.SpawnTransform.Pos[0])-1.875) > 1e-3 {
-		t.Fatalf("expected c2 at Round seat #2 (+1.875,0,0), got seat=#%d tf=%+v", w2.SeatIndex, w2.SpawnTransform)
+	if w2.SeatIndex != 2 || math.Abs(float64(w2.SpawnTransform.Pos[0])-1.125) > 1e-3 {
+		t.Fatalf("expected c2 at Round seat #2 (+1.125,0,0), got seat=#%d tf=%+v", w2.SeatIndex, w2.SpawnTransform)
 	}
 
 	// Disconnect c2 -> seat #2 becomes available; next client reuses seat #2
@@ -903,6 +903,23 @@ func TestSeatingAssignmentSwitchAndLayoutUpdate(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for room_layout_updated")
+	}
+
+	// Switch back to Round with custom radius (2.4m) -> verifies configurable roundRadius broadcast & seat recompute
+	customRadius := float32(2.4)
+	if err := c1.UpdateRoomLayoutWithRadius(protocol.RoomLayoutRound, &customRadius); err != nil {
+		t.Fatalf("update room layout with custom radius: %v", err)
+	}
+	select {
+	case ev := <-layoutCh1:
+		if ev.LayoutType != protocol.RoomLayoutRound || math.Abs(float64(ev.RoundRadius)-2.4) > 1e-4 {
+			t.Fatalf("expected Round radius 2.4, got %+v", ev)
+		}
+		if math.Abs(float64(c1.SpawnTransform().Pos[0])-1.697056) > 1e-2 {
+			t.Fatalf("expected c1 at seat #5 with radius 2.4 (~1.697m), got %+v", c1.SpawnTransform())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for custom radius room_layout_updated")
 	}
 
 	// Revoke admin from c1 live -> subsequent layout switch is forbidden again

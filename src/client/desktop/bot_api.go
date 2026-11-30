@@ -259,6 +259,7 @@ type botAPIGateway struct {
 	vrmaFiles      map[string]tempVRMAEntry
 	worldSemantics *botWorldSemanticIndex
 	photoStore     *botPhotoStore
+	thinkingActive atomic.Bool
 }
 
 func generateBotGatewayID() string {
@@ -299,6 +300,7 @@ func newBotAPIGateway(bridge *localBridge) *botAPIGateway {
 	mux.HandleFunc("POST /api/v1/bot/expression", g.handleExpressionPost)
 	mux.HandleFunc("POST /api/v1/bot/vrma", g.handleVrmaPost)
 	mux.HandleFunc("POST /api/v1/bot/chat", g.handleChatPost)
+	mux.HandleFunc("POST /api/v1/bot/status", g.handleStatusPost)
 	mux.HandleFunc("GET /api/v1/bot/voice/utterances", g.handleVoiceUtterancesGet)
 	mux.HandleFunc("GET /api/v1/bot/voice/utterances/{id}", g.handleVoiceUtteranceDownload)
 	mux.HandleFunc("POST /api/v1/bot/voice/speak", g.handleVoiceSpeakPost)
@@ -978,6 +980,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			"roomId":             room.RoomID,
 			"name":               room.Name,
 			"layoutType":         room.LayoutType,
+			"roundRadius":        protocol.NormalizeRoundRadius(room.RoundRadius),
 			"maxPlayers":         maxPlayers,
 			"freeSeats":          freeSeats,
 			"worldType":          room.WorldType,
@@ -1714,7 +1717,75 @@ func (g *botAPIGateway) handleChatPost(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	g.clearThinkingIfActive()
 	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "text": text})
+}
+
+func (g *botAPIGateway) clearThinkingIfActive() {
+	if !g.thinkingActive.Swap(false) {
+		return
+	}
+	if g.bridge != nil && g.bridge.client != nil && g.bridge.client.IsConnected() {
+		_ = g.bridge.client.SendPlayerStatus("", "", 0)
+	}
+}
+
+func (g *botAPIGateway) handleStatusPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Thinking *bool  `json:"thinking"`
+		Status   string `json:"status"`
+		Text     string `json:"text"`
+		TTLMs    int64  `json:"ttlMs"`
+	}
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	rawStatus := strings.ToLower(strings.TrimSpace(req.Status))
+	if rawStatus == "" && req.Thinking != nil {
+		if *req.Thinking {
+			rawStatus = protocol.PlayerStatusThinking
+		}
+	} else if rawStatus != "" && rawStatus != protocol.PlayerStatusThinking {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be 'thinking' or empty"})
+		return
+	}
+
+	text := strings.TrimSpace(req.Text)
+	var ttlMs int64
+	if rawStatus == protocol.PlayerStatusThinking {
+		if text == "" {
+			text = "思考中"
+		}
+		ttlMs = req.TTLMs
+		if ttlMs <= 0 {
+			ttlMs = protocol.DefaultPlayerStatusTTLMs
+		} else if ttlMs < protocol.MinPlayerStatusTTLMs {
+			ttlMs = protocol.MinPlayerStatusTTLMs
+		} else if ttlMs > protocol.MaxPlayerStatusTTLMs {
+			ttlMs = protocol.MaxPlayerStatusTTLMs
+		}
+	} else {
+		text = ""
+	}
+
+	if !g.bridge.client.IsConnected() {
+		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected to server"})
+		return
+	}
+	if err := g.bridge.client.SendPlayerStatus(rawStatus, text, ttlMs); err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	isThinking := rawStatus == protocol.PlayerStatusThinking
+	g.thinkingActive.Store(isThinking)
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"status":   rawStatus,
+		"thinking": isThinking,
+		"text":     text,
+		"ttlMs":    ttlMs,
+	})
 }
 
 func (g *botAPIGateway) handleVoiceUtterancesGet(w http.ResponseWriter, r *http.Request) {
@@ -1893,6 +1964,7 @@ func (g *botAPIGateway) handleVoiceSpeakPost(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	durationMs, frames, qLen := g.bridge.botAudio.EnqueuePCM16(pcm16, req.Interrupt)
+	g.clearThinkingIfActive()
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"durationMs": durationMs,

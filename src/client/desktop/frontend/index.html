@@ -166,6 +166,12 @@
               <button id="btn-layout-side" type="button" class="seg-btn" data-layout="1">Side by side</button>
             </div>
           </div>
+          <div id="seat-radius-row" class="seat-radius-row" title="仅管理员可调节环形座位半径">
+            <span class="seat-radius-label">环形半径</span>
+            <input id="seat-radius-range" type="range" min="0.6" max="5.0" step="0.05" value="1.125" class="seat-radius-slider" />
+            <span id="seat-radius-value" class="seat-radius-val">1.13m</span>
+            <button id="btn-seat-radius-reset" type="button" class="btn-mini">默认</button>
+          </div>
           <div id="seat-grid" class="seat-grid"></div>
           <div class="seating-footer">
             <span class="seating-hint">点击空座换位 ·</span>
@@ -630,6 +636,10 @@
               <option value="0">0 · Round（圆环围坐）</option>
               <option value="1">1 · Side by side（平行并排）</option>
             </select>
+          </label>
+          <label class="field">
+            <span class="field-label">环形座位半径 (米，默认 1.125，范围 0.6~5.0)</span>
+            <input id="room-create-radius" type="number" min="0.6" max="5.0" step="0.05" value="1.125" class="mac-input" />
           </label>
         </div>
         <div class="modal-footer">

@@ -195,6 +195,7 @@ export interface RoomInfo {
   roomId: number;
   name: string;
   layoutType?: number;
+  roundRadius?: number;
   worldType?: number;
   worldOwnerPlayerId?: number;
   worldOwnerName?: string;
@@ -247,6 +248,7 @@ export interface PlayerSeatAssignment {
 export interface RoomLayoutUpdatedData {
   roomId: number;
   layoutType: number;
+  roundRadius?: number;
   seats: PlayerSeatAssignment[];
 }
 
@@ -312,6 +314,16 @@ export interface PlayerPhotoBroadcastData {
   width?: number;
   height?: number;
   imageB64: string;
+  timestamp: number;
+}
+
+export interface PlayerStatusBroadcastData {
+  playerId: number;
+  uuid?: string;
+  name: string;
+  status: "" | "thinking" | string;
+  text?: string;
+  ttlMs?: number;
   timestamp: number;
 }
 

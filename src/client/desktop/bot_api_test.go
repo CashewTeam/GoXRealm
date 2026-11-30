@@ -854,3 +854,44 @@ func TestBotWSGatewayIDRestartResetsReplay(t *testing.T) {
 		t.Fatalf("expected Msg1 to be replayed after gatewayId mismatch reset, got: %s", string(firstMsg))
 	}
 }
+
+func TestBotAPIStatusEndpointValidationAndClear(t *testing.T) {
+	tmp := t.TempDir()
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:      filepath.Join(tmp, "bot_client_config.json"),
+		BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+		Edition:         "bot",
+		APIAddrOverride: "127.0.0.1:0",
+	})
+	defer b.Stop()
+
+	handler := b.botGateway.Handler()
+	token := b.botAuthToken()
+
+	// 1. Disconnected returns 409 Conflict for valid thinking status request.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/bot/status", strings.NewReader(`{"thinking":true,"text":"思考中"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("disconnected POST /api/v1/bot/status = %d, want 409", rec.Code)
+	}
+
+	// 2. Invalid status returns 400 Bad Request.
+	recInvalid := httptest.NewRecorder()
+	reqInvalid := httptest.NewRequest(http.MethodPost, "/api/v1/bot/status", strings.NewReader(`{"status":"dancing"}`))
+	reqInvalid.Header.Set("Authorization", "Bearer "+token)
+	reqInvalid.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(recInvalid, reqInvalid)
+	if recInvalid.Code != http.StatusBadRequest {
+		t.Fatalf("invalid status POST /api/v1/bot/status = %d, want 400", recInvalid.Code)
+	}
+
+	// 3. clearThinkingIfActive swaps thinkingActive from true -> false safely even when disconnected.
+	b.botGateway.thinkingActive.Store(true)
+	b.botGateway.clearThinkingIfActive()
+	if b.botGateway.thinkingActive.Load() {
+		t.Fatalf("expected thinkingActive to be cleared")
+	}
+}

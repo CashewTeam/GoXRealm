@@ -27,6 +27,7 @@ type Room struct {
 
 	mu             sync.RWMutex
 	layoutType     protocol.RoomLayoutType
+	roundRadius    float32
 	worldType      protocol.RoomWorldType
 	worldOwnerID   uint32
 	worldOwnerName string
@@ -39,21 +40,26 @@ type Room struct {
 }
 
 func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType ...protocol.RoomWorldType) *Room {
-	key, _ := vrmcrypto.GenerateRandomKey()
 	wt := protocol.WorldTypeDefault
 	if len(worldType) > 0 {
 		wt = protocol.NormalizeRoomWorldType(worldType[0])
 	}
+	return newRoomWithRadius(id, name, maxPlayers, layoutType, wt, protocol.DefaultRoundRadius)
+}
+
+func newRoomWithRadius(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType protocol.RoomWorldType, roundRadius float32) *Room {
+	key, _ := vrmcrypto.GenerateRandomKey()
 	return &Room{
-		ID:         id,
-		Name:       name,
-		MaxPlayers: maxPlayers,
-		Key:        key,
-		layoutType: protocol.NormalizeRoomLayout(layoutType),
-		worldType:  wt,
-		xrMeshes:   make(map[string]protocol.XRMeshChunkData),
-		players:    make(map[uint32]*Player),
-		seats:      make(map[int]uint32),
+		ID:          id,
+		Name:        name,
+		MaxPlayers:  maxPlayers,
+		Key:         key,
+		layoutType:  protocol.NormalizeRoomLayout(layoutType),
+		roundRadius: protocol.NormalizeRoundRadius(roundRadius),
+		worldType:   protocol.NormalizeRoomWorldType(worldType),
+		xrMeshes:    make(map[string]protocol.XRMeshChunkData),
+		players:     make(map[uint32]*Player),
+		seats:       make(map[int]uint32),
 	}
 }
 
@@ -61,6 +67,12 @@ func (r *Room) LayoutType() protocol.RoomLayoutType {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.layoutType
+}
+
+func (r *Room) RoundRadius() float32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return protocol.NormalizeRoundRadius(r.roundRadius)
 }
 
 // Add assigns the smallest free seat index (>= 1), sets the player's authoritative
@@ -91,7 +103,7 @@ func (r *Room) Add(p *Player) ([]protocol.PlayerState, int, protocol.Transform, 
 		return existing[i].PlayerID < existing[j].PlayerID
 	})
 
-	spawnTf := protocol.ComputeSeatTransform(r.layoutType, seatIndex)
+	spawnTf := protocol.ComputeSeatTransformWithRadius(r.layoutType, seatIndex, r.roundRadius)
 	p.SetSeat(seatIndex, spawnTf)
 	r.seats[seatIndex] = p.ID
 	r.players[p.ID] = p
@@ -150,16 +162,19 @@ func (r *Room) SelectSeat(playerID uint32, targetSeat int) (protocol.Transform, 
 		r.seats[targetSeat] = playerID
 	}
 
-	tf := protocol.ComputeSeatTransform(r.layoutType, targetSeat)
+	tf := protocol.ComputeSeatTransformWithRadius(r.layoutType, targetSeat, r.roundRadius)
 	p.SetSeat(targetSeat, tf)
 	return tf, nil
 }
 
-// SetLayout changes the room seating layout and recomputes authoritative seat Transforms for all members.
-func (r *Room) SetLayout(layoutType protocol.RoomLayoutType) []protocol.PlayerSeatAssignment {
+// SetLayout changes the room seating layout (and optional roundRadius) and recomputes authoritative seat Transforms for all members.
+func (r *Room) SetLayout(layoutType protocol.RoomLayoutType, roundRadius ...float32) []protocol.PlayerSeatAssignment {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.layoutType = protocol.NormalizeRoomLayout(layoutType)
+	if len(roundRadius) > 0 && roundRadius[0] > 0 {
+		r.roundRadius = protocol.NormalizeRoundRadius(roundRadius[0])
+	}
 	return r.recomputeSeatsLocked()
 }
 
@@ -177,7 +192,7 @@ func (r *Room) recomputeSeatsLocked() []protocol.PlayerSeatAssignment {
 		if seat < 1 {
 			seat = 1
 		}
-		tf := protocol.ComputeSeatTransform(r.layoutType, seat)
+		tf := protocol.ComputeSeatTransformWithRadius(r.layoutType, seat, r.roundRadius)
 		p.SetSeat(seat, tf)
 		assignments = append(assignments, protocol.PlayerSeatAssignment{
 			PlayerID:  p.ID,
@@ -387,6 +402,7 @@ func (r *Room) Info() protocol.RoomInfo {
 		RoomID:             r.ID,
 		Name:               r.Name,
 		LayoutType:         r.layoutType,
+		RoundRadius:        protocol.NormalizeRoundRadius(r.roundRadius),
 		WorldType:          r.worldType,
 		WorldOwnerPlayerID: r.worldOwnerID,
 		WorldOwnerName:     r.worldOwnerName,
@@ -410,6 +426,7 @@ func (r *Room) Snapshot() RoomSnapshot {
 		RoomID:             r.ID,
 		Name:               r.Name,
 		LayoutType:         r.layoutType,
+		RoundRadius:        protocol.NormalizeRoundRadius(r.roundRadius),
 		WorldType:          r.worldType,
 		WorldOwnerPlayerID: r.worldOwnerID,
 		MaxPlayers:         r.MaxPlayers,

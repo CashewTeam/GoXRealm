@@ -21,25 +21,40 @@ func TestRoundSeatingGeometry(t *testing.T) {
 		seats[i] = ComputeSeatTransform(RoomLayoutRound, i)
 	}
 
-	// #1 and #2 sit at 9 o'clock (-1.875, 0) and 3 o'clock (+1.875, 0), diameter = 3.75m
-	if d := distXZ(seats[1].Pos, seats[2].Pos); math.Abs(d-3.75) > 1e-4 {
-		t.Fatalf("expected #1<->#2 diameter 3.75m, got %.6f", d)
+	// #1 and #2 sit at 9 o'clock (-1.125, 0) and 3 o'clock (+1.125, 0), diameter = 2.25m (0.6x of 3.75m)
+	if d := distXZ(seats[1].Pos, seats[2].Pos); math.Abs(d-2.25) > 1e-4 {
+		t.Fatalf("expected #1<->#2 diameter 2.25m, got %.6f", d)
 	}
-	if math.Abs(float64(seats[1].Pos[0])+1.875) > 1e-4 || math.Abs(float64(seats[2].Pos[0])-1.875) > 1e-4 {
+	if math.Abs(float64(seats[1].Pos[0])+1.125) > 1e-4 || math.Abs(float64(seats[2].Pos[0])-1.125) > 1e-4 {
 		t.Fatalf("unexpected #1/#2 x positions: %+v %+v", seats[1].Pos, seats[2].Pos)
 	}
-	// #3 sits at 6 o'clock (0, 0, +1.875)
-	if math.Abs(float64(seats[3].Pos[0])) > 1e-4 || math.Abs(float64(seats[3].Pos[2])-1.875) > 1e-4 {
+	// #3 sits at 6 o'clock (0, 0, +1.125)
+	if math.Abs(float64(seats[3].Pos[0])) > 1e-4 || math.Abs(float64(seats[3].Pos[2])-1.125) > 1e-4 {
 		t.Fatalf("unexpected #3 position: %+v", seats[3].Pos)
 	}
 
-	// Adjacent chord length on 8-point circle (radius 1.875m) is ~1.4351m (~1.44m)
+	// Adjacent chord length on 8-point circle (radius 1.125m) is 2*1.125*sin(22.5°) ≈ 0.8610m
 	pairs := [][2]int{{1, 4}, {4, 3}, {3, 5}, {5, 2}, {1, 6}, {2, 7}}
 	for _, pair := range pairs {
 		d := distXZ(seats[pair[0]].Pos, seats[pair[1]].Pos)
-		if math.Abs(d-1.4351) > 1e-3 {
+		if math.Abs(d-0.8610) > 1e-3 {
 			t.Fatalf("unexpected chord distance between #%d and #%d: %.6f", pair[0], pair[1], d)
 		}
+	}
+
+	// Custom round radius normalization and seat computation
+	if r := NormalizeRoundRadius(0); r != DefaultRoundRadius {
+		t.Fatalf("expected NormalizeRoundRadius(0)=%.3f, got %.3f", DefaultRoundRadius, r)
+	}
+	if r := NormalizeRoundRadius(0.1); r != MinRoundRadius {
+		t.Fatalf("expected NormalizeRoundRadius(0.1)=%.3f, got %.3f", MinRoundRadius, r)
+	}
+	if r := NormalizeRoundRadius(9.0); r != MaxRoundRadius {
+		t.Fatalf("expected NormalizeRoundRadius(9.0)=%.3f, got %.3f", MaxRoundRadius, r)
+	}
+	custom1 := ComputeSeatTransformWithRadius(RoomLayoutRound, 1, 2.5)
+	if math.Abs(float64(custom1.Pos[0])+2.5) > 1e-4 {
+		t.Fatalf("expected custom radius #1 at x=-2.5, got %+v", custom1.Pos)
 	}
 
 	// Every seat #1~#7 must face center (0, 0, 0)

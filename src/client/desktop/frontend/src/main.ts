@@ -19,7 +19,12 @@ import {
   WORLD_TYPE_USD,
   WORLD_TYPE_XR,
 } from "./bridge/protocol";
-import { getRoomLayoutLabel, normalizeRoomLayout } from "./scene/seating";
+import {
+  DEFAULT_ROUND_RADIUS,
+  getRoomLayoutLabel,
+  normalizeRoomLayout,
+  normalizeRoundRadius,
+} from "./scene/seating";
 import { VoiceManager, VoiceMode } from "./audio/VoiceManager";
 import { PHOTO_BUBBLE_DURATION_MS } from "./scene/photoBubble";
 import { CameraMode, World } from "./scene/World";
@@ -169,6 +174,10 @@ const btnDisconnect = document.getElementById("btn-disconnect")!;
 
 const btnLayoutRound = document.getElementById("btn-layout-round") as HTMLButtonElement;
 const btnLayoutSide = document.getElementById("btn-layout-side") as HTMLButtonElement;
+const seatRadiusRow = document.getElementById("seat-radius-row")!;
+const seatRadiusRange = document.getElementById("seat-radius-range") as HTMLInputElement;
+const seatRadiusValue = document.getElementById("seat-radius-value")!;
+const btnSeatRadiusReset = document.getElementById("btn-seat-radius-reset") as HTMLButtonElement;
 const seatGrid = document.getElementById("seat-grid")!;
 const btnResetSeatPanel = document.getElementById("btn-reset-seat-panel") as HTMLButtonElement;
 
@@ -187,6 +196,7 @@ const roomCreateModal = document.getElementById("room-create-modal")!;
 const roomCreateForm = document.getElementById("room-create-form") as HTMLFormElement;
 const roomCreateName = document.getElementById("room-create-name") as HTMLInputElement;
 const roomCreateLayout = document.getElementById("room-create-layout") as HTMLSelectElement;
+const roomCreateRadius = document.getElementById("room-create-radius") as HTMLInputElement;
 const btnRoomCreateCancel = document.getElementById("btn-room-create-cancel") as HTMLButtonElement;
 const btnRoomCreateCancel2 = document.getElementById("btn-room-create-cancel-2") as HTMLButtonElement;
 
@@ -1535,6 +1545,7 @@ function renderPlayerListOverlay(): void {
 
 function renderSeatingHUD(): void {
   const layout = normalizeRoomLayout(currentRoomInfo.layoutType);
+  const roundRadius = normalizeRoundRadius(currentRoomInfo.roundRadius);
   const maxSeats = Math.max(1, currentRoomInfo.maxPlayers ?? 7);
 
   hudRoom.textContent = `${currentRoomInfo.name} #${currentRoomInfo.roomId}`;
@@ -1546,6 +1557,14 @@ function renderSeatingHUD(): void {
   if (segEl) {
     segEl.title = myIsAdmin ? "切换当前房间的全员座位排列布局" : "仅管理员可修改房间座位排布";
   }
+  seatRadiusRow.classList.toggle("hidden", layout !== 0);
+  seatRadiusRange.value = String(roundRadius);
+  seatRadiusValue.textContent = `${roundRadius.toFixed(2)}m`;
+  seatRadiusRange.disabled = !myIsAdmin;
+  btnSeatRadiusReset.disabled = !myIsAdmin;
+  seatRadiusRow.title = myIsAdmin
+    ? "拖动调节环形座位半径 (0.6~5.0m)"
+    : "仅管理员可修改房间环形座位半径";
 
   const occupiedByOthers = new Map<number, string>();
   for (const info of playerSeatMap.values()) {
@@ -1580,7 +1599,7 @@ function renderSeatingHUD(): void {
     seatGrid.appendChild(btn);
   }
 
-  world.setRoomSeatingGuides(layout, totalShown, mySeatIndex, occupiedByOthers);
+  world.setRoomSeatingGuides(layout, totalShown, mySeatIndex, occupiedByOthers, roundRadius);
   renderMembersHUD();
   if (tabListOpen) {
     renderPlayerListOverlay();
@@ -2319,7 +2338,14 @@ const bridge = new BridgeClient({
   },
   onRoomLayoutUpdated(ev) {
     currentRoomInfo.layoutType = ev.layoutType;
+    if (typeof ev.roundRadius === "number" && ev.roundRadius > 0) {
+      currentRoomInfo.roundRadius = ev.roundRadius;
+    }
     const label = getRoomLayoutLabel(ev.layoutType);
+    const radiusSuffix =
+      normalizeRoomLayout(ev.layoutType) === 0
+        ? ` · 半径 ${normalizeRoundRadius(currentRoomInfo.roundRadius).toFixed(2)}m`
+        : "";
     for (const s of ev.seats) {
       if (s.playerId === myPlayerId) {
         mySeatIndex = s.seatIndex;
@@ -2338,7 +2364,7 @@ const bridge = new BridgeClient({
       }
     }
     renderSeatingHUD();
-    appendSystemMessage(`房间座位布局已切换为「${label}」，全员已按新布局归位`);
+    appendSystemMessage(`房间座位布局已切换为「${label}${radiusSuffix}」，全员已按新布局归位`);
   },
   onRoomWorldUpdated(ev) {
     currentRoomInfo.worldType = ev.worldType;
@@ -2437,6 +2463,10 @@ const bridge = new BridgeClient({
     const target = photo.playerId === myPlayerId ? "local" : photo.playerId;
     world.showPhotoBubble(target, dataUrl, photo.name || `Player #${photo.playerId}`, PHOTO_BUBBLE_DURATION_MS);
     appendSystemMessage(`📷 ${photo.name || `Player #${photo.playerId}`} 分享了一张现场照片`);
+  },
+  onPlayerStatus(ev) {
+    const target = ev.playerId === myPlayerId ? "local" : ev.playerId;
+    world.setThinkingBubble(target, ev.status === "thinking", ev.text || "思考中", ev.ttlMs ?? 30000);
   },
   onPong(rttMs) {
     hudRtt.textContent = `${rttMs} ms`;
@@ -2560,6 +2590,8 @@ bridge.setRpcHandler(async (method, params) => {
         z: typeof params.z === "number" ? params.z : undefined,
         playerId: typeof params.playerId === "number" ? params.playerId : undefined,
         distance: typeof params.distance === "number" ? params.distance : undefined,
+        teleportDistance:
+          typeof params.teleportDistance === "number" ? params.teleportDistance : undefined,
         yaw: typeof params.yaw === "number" ? params.yaw : undefined,
         pitch: typeof params.pitch === "number" ? params.pitch : undefined,
         sprint: typeof params.sprint === "boolean" ? params.sprint : undefined,
@@ -3152,6 +3184,7 @@ btnRoomCreate.addEventListener("click", () => {
   world.exitOperationMode();
   roomCreateName.value = `${mySavedProfile?.name || "Player"}的房间`;
   roomCreateLayout.value = String(normalizeRoomLayout(currentRoomInfo.layoutType));
+  roomCreateRadius.value = String(normalizeRoundRadius(currentRoomInfo.roundRadius));
   roomCreateModal.classList.remove("hidden");
   window.setTimeout(() => {
     roomCreateName.focus();
@@ -3169,18 +3202,41 @@ roomCreateForm.addEventListener("submit", async (e) => {
   const roomName = roomCreateName.value.trim();
   if (!roomName) return;
   const layout = normalizeRoomLayout(Number(roomCreateLayout.value));
+  const rawRadius = Number(roomCreateRadius.value);
+  const roundRadius =
+    Number.isFinite(rawRadius) && rawRadius > 0 ? normalizeRoundRadius(rawRadius) : DEFAULT_ROUND_RADIUS;
   roomCreateModal.classList.add("hidden");
-  await bridge.createRoom(roomName, layout);
+  await bridge.createRoom(roomName, layout, roundRadius);
 });
 
 btnResetSeatPanel.addEventListener("click", triggerResetToSeat);
 btnLayoutRound.addEventListener("click", () => {
   if (!myIsAdmin) return;
-  void bridge.updateRoomLayout(0);
+  void bridge.updateRoomLayout(0, normalizeRoundRadius(currentRoomInfo.roundRadius));
 });
 btnLayoutSide.addEventListener("click", () => {
   if (!myIsAdmin) return;
   void bridge.updateRoomLayout(1);
+});
+seatRadiusRange.addEventListener("input", () => {
+  const val = normalizeRoundRadius(Number(seatRadiusRange.value));
+  seatRadiusValue.textContent = `${val.toFixed(2)}m`;
+});
+seatRadiusRange.addEventListener("change", () => {
+  if (!myIsAdmin) {
+    renderSeatingHUD();
+    return;
+  }
+  const val = normalizeRoundRadius(Number(seatRadiusRange.value));
+  currentRoomInfo.roundRadius = val;
+  void bridge.updateRoomLayout(0, val);
+});
+btnSeatRadiusReset.addEventListener("click", () => {
+  if (!myIsAdmin) return;
+  currentRoomInfo.roundRadius = DEFAULT_ROUND_RADIUS;
+  seatRadiusRange.value = String(DEFAULT_ROUND_RADIUS);
+  seatRadiusValue.textContent = `${DEFAULT_ROUND_RADIUS.toFixed(2)}m`;
+  void bridge.updateRoomLayout(0, DEFAULT_ROUND_RADIUS);
 });
 
 btnWorldDefault.addEventListener("click", () => {

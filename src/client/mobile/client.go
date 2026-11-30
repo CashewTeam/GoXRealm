@@ -33,6 +33,7 @@ type ClientListener interface {
 	OnRoomWorldUpdated(eventJSON string)
 	OnPlayerRoleUpdated(eventJSON string)
 	OnChat(chatJSON string)
+	OnPlayerStatus(eventJSON string)
 	OnServerError(code string, message string)
 }
 
@@ -145,6 +146,15 @@ func NewMobileClient() *MobileClient {
 			}
 			if b, err := json.Marshal(ev); err == nil {
 				l.OnChat(string(b))
+			}
+		},
+		OnPlayerStatus: func(ev protocol.PlayerStatusBroadcastData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnPlayerStatus(string(b))
 			}
 		},
 		OnServerError: func(ev protocol.ErrorData) {
@@ -290,6 +300,11 @@ func (m *MobileClient) FetchRoomsJSON(timeoutMs int) (string, error) {
 
 // CreateRoom creates a custom room with optional layoutType/worldType (< 0 leaves default) and joins it.
 func (m *MobileClient) CreateRoom(name string, maxPlayers int, layoutType int, worldType int) error {
+	return m.CreateRoomWithRadius(name, maxPlayers, layoutType, worldType, 0)
+}
+
+// CreateRoomWithRadius creates a custom room with optional layoutType/worldType/roundRadius (<= 0 leaves default).
+func (m *MobileClient) CreateRoomWithRadius(name string, maxPlayers int, layoutType int, worldType int, roundRadius float64) error {
 	var layoutPtr *protocol.RoomLayoutType
 	if layoutType >= 0 {
 		lt := protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType))
@@ -300,7 +315,12 @@ func (m *MobileClient) CreateRoom(name string, maxPlayers int, layoutType int, w
 		wt := protocol.NormalizeRoomWorldType(protocol.RoomWorldType(worldType))
 		worldPtr = &wt
 	}
-	return m.core.CreateRoomWithOptions(name, maxPlayers, layoutPtr, worldPtr)
+	var radiusPtr *float32
+	if roundRadius > 0 {
+		rr := protocol.NormalizeRoundRadius(float32(roundRadius))
+		radiusPtr = &rr
+	}
+	return m.core.CreateRoomWithOptions(name, maxPlayers, layoutPtr, worldPtr, radiusPtr)
 }
 
 // SwitchRoom requests the server to switch the local player into roomID.
@@ -314,6 +334,16 @@ func (m *MobileClient) SwitchRoom(roomID int) error {
 // UpdateRoomLayout switches the current room seating layout (0=Round, 1=Side by side; admin only).
 func (m *MobileClient) UpdateRoomLayout(layoutType int) error {
 	return m.core.UpdateRoomLayout(protocol.RoomLayoutType(layoutType))
+}
+
+// UpdateRoomLayoutWithRadius switches the current room seating layout and round radius (<= 0 preserves current).
+func (m *MobileClient) UpdateRoomLayoutWithRadius(layoutType int, roundRadius float64) error {
+	var radiusPtr *float32
+	if roundRadius > 0 {
+		rr := protocol.NormalizeRoundRadius(float32(roundRadius))
+		radiusPtr = &rr
+	}
+	return m.core.UpdateRoomLayoutWithRadius(protocol.RoomLayoutType(layoutType), radiusPtr)
 }
 
 // UpdatePlayerRole grants or revokes admin role for a room member (admin only).
@@ -454,6 +484,11 @@ func (m *MobileClient) SendPoseCompact(compactFrame []byte) error {
 // SendVMCRaw forwards an already-encoded Unity Left-Handed VMC/OSC packet.
 func (m *MobileClient) SendVMCRaw(oscBundle []byte) error {
 	return m.core.SendVMC(oscBundle)
+}
+
+// SendPlayerStatus broadcasts an ephemeral player status (such as "thinking" or "" to clear).
+func (m *MobileClient) SendPlayerStatus(status, text string, ttlMs int64) error {
+	return m.core.SendPlayerStatus(status, text, ttlMs)
 }
 
 // PollRemoteStates returns all remote Transform and right-handed HumanoidPoseFrame updates

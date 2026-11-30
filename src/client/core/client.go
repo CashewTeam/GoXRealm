@@ -71,6 +71,7 @@ type Callbacks struct {
 	OnPlayerRoleUpdated func(ev protocol.PlayerRoleUpdatedData)
 	OnChat              func(msg protocol.ChatBroadcastData)
 	OnPlayerPhoto       func(photo protocol.PlayerPhotoBroadcastData)
+	OnPlayerStatus      func(ev protocol.PlayerStatusBroadcastData)
 	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
 	OnPong              func(rttMs int64)
 	OnServerError       func(ev protocol.ErrorData)
@@ -677,18 +678,25 @@ func (c *Client) CreateRoomWithLayout(name string, maxPlayers int, layoutType *p
 	return c.CreateRoomWithOptions(name, maxPlayers, layoutType, nil)
 }
 
-// CreateRoomWithOptions creates a room with optional explicit layout and world types.
+// CreateRoomWithOptions creates a room with optional explicit layout, worldType, and roundRadius overrides.
 func (c *Client) CreateRoomWithOptions(
 	name string,
 	maxPlayers int,
 	layoutType *protocol.RoomLayoutType,
 	worldType *protocol.RoomWorldType,
+	roundRadius ...*float32,
 ) error {
+	var rr *float32
+	if len(roundRadius) > 0 && roundRadius[0] != nil && *roundRadius[0] > 0 {
+		v := protocol.NormalizeRoundRadius(*roundRadius[0])
+		rr = &v
+	}
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomCreate, c.seqText.Add(1), protocol.RoomCreateRequest{
-		Name:       name,
-		MaxPlayers: maxPlayers,
-		LayoutType: layoutType,
-		WorldType:  worldType,
+		Name:        name,
+		MaxPlayers:  maxPlayers,
+		LayoutType:  layoutType,
+		RoundRadius: rr,
+		WorldType:   worldType,
 	})
 	if err != nil {
 		return err
@@ -720,8 +728,19 @@ func (c *Client) SelectSeat(seatIndex int) error {
 
 // UpdateRoomLayout switches the current room's seating layout (0=Round, 1=Side by side).
 func (c *Client) UpdateRoomLayout(layoutType protocol.RoomLayoutType) error {
+	return c.UpdateRoomLayoutWithRadius(layoutType, nil)
+}
+
+// UpdateRoomLayoutWithRadius switches the current room's seating layout and optional round seating radius.
+func (c *Client) UpdateRoomLayoutWithRadius(layoutType protocol.RoomLayoutType, roundRadius *float32) error {
+	var rr *float32
+	if roundRadius != nil && *roundRadius > 0 {
+		v := protocol.NormalizeRoundRadius(*roundRadius)
+		rr = &v
+	}
 	raw, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdate, c.seqText.Add(1), protocol.RoomLayoutUpdateRequest{
-		LayoutType: protocol.NormalizeRoomLayout(layoutType),
+		LayoutType:  protocol.NormalizeRoomLayout(layoutType),
+		RoundRadius: rr,
 	})
 	if err != nil {
 		return err
@@ -1116,6 +1135,20 @@ func (c *Client) SendPlayerPhoto(jpegBytes []byte, width, height int) error {
 	}
 
 	raw, err := protocol.MarshalEnvelope(protocol.TypePlayerPhoto, seq, req)
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// SendPlayerStatus broadcasts an ephemeral player status (such as "thinking" or "" to clear)
+// to the current room without persisting it in chat history.
+func (c *Client) SendPlayerStatus(status, text string, ttlMs int64) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypePlayerStatus, c.seqText.Add(1), protocol.PlayerStatusRequestData{
+		Status: status,
+		Text:   text,
+		TTLMs:  ttlMs,
+	})
 	if err != nil {
 		return err
 	}
@@ -1547,6 +1580,9 @@ func (c *Client) handleText(raw []byte) {
 			nowMs := time.Now().UnixMilli()
 			c.mu.Lock()
 			c.room.LayoutType = ev.LayoutType
+			if ev.RoundRadius > 0 {
+				c.room.RoundRadius = ev.RoundRadius
+			}
 			selfID := c.applySeatsLocked(ev.Seats)
 			c.mu.Unlock()
 			c.syncRemoteSeats(selfID, ev.Seats, nowMs)
@@ -1627,6 +1663,13 @@ func (c *Client) handleText(raw []byte) {
 			}
 			if cb.OnPlayerPhoto != nil {
 				cb.OnPlayerPhoto(photo)
+			}
+		}
+	case protocol.TypePlayerStatus:
+		var ev protocol.PlayerStatusBroadcastData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			if cb.OnPlayerStatus != nil {
+				cb.OnPlayerStatus(ev)
 			}
 		}
 	case protocol.TypePong:

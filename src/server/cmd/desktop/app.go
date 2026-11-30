@@ -42,9 +42,10 @@ type ServerApp struct {
 	cfgServerName      string
 	cfgListenHost      string
 	cfgListenPort      string
-	cfgMaxPlayers      string
-	cfgDefaultLayout   int // 0 = Round, 1 = Side by side
-	cfgRoomPassword    string
+	cfgMaxPlayers        string
+	cfgDefaultLayout     int // 0 = Round, 1 = Side by side
+	cfgDefaultRoundRad   string
+	cfgRoomPassword      string
 	cfgAvatarCacheDir  string
 	cfgMaxAvatarMB     string
 	cfgMaxCacheMB      string
@@ -93,6 +94,7 @@ func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	}
 	a.cfgMaxPlayers = strconv.Itoa(cfg.MaxPlayers)
 	a.cfgDefaultLayout = int(protocol.NormalizeRoomLayout(cfg.DefaultRoomLayout))
+	a.cfgDefaultRoundRad = strconv.FormatFloat(float64(protocol.NormalizeRoundRadius(cfg.DefaultRoundRadius)), 'f', -1, 32)
 	a.cfgRoomPassword = cfg.RoomPassword
 	a.cfgAvatarCacheDir = cfg.AvatarCacheDir
 	a.cfgMaxAvatarMB = strconv.FormatInt(cfg.MaxAvatarBytes/(1024*1024), 10)
@@ -148,12 +150,17 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 	if err != nil || portNum < 1 || portNum > 65535 {
 		return core.Config{}, fmt.Errorf("监听端口必须为 1~65535 的整数（例如 25545）")
 	}
+	defaultRoundRadius, err := strconv.ParseFloat(strings.TrimSpace(a.cfgDefaultRoundRad), 32)
+	if err != nil || float32(defaultRoundRadius) < protocol.MinRoundRadius || float32(defaultRoundRadius) > protocol.MaxRoundRadius {
+		return core.Config{}, fmt.Errorf("默认环形座位半径必须为 %.1f~%.1f 米", protocol.MinRoundRadius, protocol.MaxRoundRadius)
+	}
 	listen := net.JoinHostPort(listenHost, strconv.Itoa(portNum))
 	cfg := core.Config{
 		ServerName:          strings.TrimSpace(a.cfgServerName),
 		ListenAddr:          listen,
 		MaxPlayers:          maxPlayers,
 		DefaultRoomLayout:   protocol.NormalizeRoomLayout(protocol.RoomLayoutType(a.cfgDefaultLayout)),
+		DefaultRoundRadius:  float32(defaultRoundRadius),
 		RoomPassword:        a.cfgRoomPassword,
 		AvatarCacheDir:      strings.TrimSpace(a.cfgAvatarCacheDir),
 		MaxAvatarBytes:      maxAvatarMB * 1024 * 1024,
@@ -400,6 +407,9 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					})
 					ui.Field(c, "默认房间座位布局", func() {
 						ui.Segmented(c, &a.cfgDefaultLayout, "0: Round (圆环)", "1: Side by side (平行)")
+					})
+					ui.Field(c, "默认环形座位半径 (米，默认 1.125)", func() {
+						ui.TextInput(c, &a.cfgDefaultRoundRad).FillWidth().Placeholder("1.125")
 					})
 					ui.Field(c, "房间密码（可选，启用后校验密码并混入会话加密）", func() {
 						ui.TextInput(c, &a.cfgRoomPassword).FillWidth().Placeholder("留空表示无密码（仍自动 ECDH 加密）")
