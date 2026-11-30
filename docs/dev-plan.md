@@ -39,7 +39,7 @@
 | :--- | :--- | :--- | :---: |
 | **Phase 15** | Go 移动端统一 AAR 能力补齐（开服 / 房间 / 聊天 / 语音） | 在 `src/client/mobile` 合并导出 `EmbeddedServer`，补全房间 CRUD、角色授权、聊天收发与下行语音环形缓冲轮询，同步新 `vrmclient.aar` | `[x]` |
 | **Phase 16** | Miraru 风格腕上 UI 框架与权限体系 | 多权限运行时请求；移植 `WatchPoseSolver`（含手柄/头显降级）；实现腕上胶囊、玻璃面板、`BOTTOM`/`LEADING` 双布局与 `TabBar` | `[x]` |
-| **Phase 17** | PICO 联机大厅 UI 与本地开服闭环（对齐桌面端） | 实现 `LanProfileStore` 持久化、内嵌服务端管理器，及腕上大厅 3 Tab：服务器（收藏+LAN+直连）、本地开服（配置+日志+加入本机）、档案与设置 | `[ ]` |
+| **Phase 17** | PICO 联机大厅 UI 与本地开服闭环（对齐桌面端） | 实现 `LanProfileStore` 持久化、内嵌服务端管理器，及腕上大厅 3 Tab：服务器（收藏+LAN+直连）、本地开服（配置+日志+加入本机）、档案与设置 | `[x]` |
 | **Phase 18** | 房间内腕上控台（世界 / 语音 / 座位布局 / 房间） | 房内常驻快捷栏（快捷闭麦、左下角消息 HUD 开关与红点）；4 大房内 Tab 覆盖 XR 世界接管与转盘、语音调参、座位布局与角色授权、切房/创房 | `[ ]` |
 | **Phase 19** | 视野左下角 30s 消息 HUD 与玩家头顶气泡/语音态 | 实现 `ChatHudStateMachine`（30s 自动隐藏 + 手动常开 + 发送面板）与 `HudFollowSolver`；升级 `DebugStickmanVisualizer` 头顶气泡与语音状态动画 | `[ ]` |
 | **Phase 20** | PICO 原生空间音频与实时语音收发管线 | 实现 16kHz PCM16 采集（`AudioRecord` + AEC/VAD/PTT）与 PICO 原生 `SpatialAudioTrackExtension`（`OBJECT` 模式绑定头部 `Entity` + RMS 回传），全端联调 | `[ ]` |
@@ -181,9 +181,9 @@ flowchart LR
      - 角色档案新增/重命名/切换/删除；本地空间网格预览模式（**无 / 透明 / 线框**）；腕表 `TabBar` 位置（底部/左侧）；「打开独立高级调试窗」开关（唤出 `UnifiedDebugWindow` 备用）。
 
 - **任务项**
-  - [ ] 实现 `lan/app/LanProfileStore.kt`（档案、收藏服、内置服配置持久化）与 `EmbeddedServerManager.kt`。
-  - [ ] 扩展 `LanSessionAdapter.kt`：集成多服务器并发健康探测、密码入房、与内嵌服务端一键联动。
-  - [ ] 实现 `LobbyWatchContent.kt` 三个大厅 Tab，完整对齐桌面端大厅功能并在 PICO 上跑通开服→同机自连/跨端互连闭环。
+  - [x] 实现 `lan/app/LanProfileStore.kt`（档案、收藏服、内置服配置持久化）与 `EmbeddedServerManager.kt`。
+  - [x] 扩展 `LanSessionAdapter.kt`：集成多服务器并发健康探测、密码入房、与内嵌服务端一键联动。
+  - [x] 实现 `LobbyWatchContent.kt` 三个大厅 Tab，完整对齐桌面端大厅功能并在 PICO 上跑通开服→同机自连/跨端互连闭环。
 
 ---
 
