@@ -38,7 +38,7 @@
 | 阶段 | 名称 | 核心目标 | 状态 |
 | :--- | :--- | :--- | :---: |
 | **Phase 15** | Go 移动端统一 AAR 能力补齐（开服 / 房间 / 聊天 / 语音） | 在 `src/client/mobile` 合并导出 `EmbeddedServer`，补全房间 CRUD、角色授权、聊天收发与下行语音环形缓冲轮询，同步新 `vrmclient.aar` | `[x]` |
-| **Phase 16** | Miraru 风格腕上 UI 框架与权限体系 | 多权限运行时请求；移植 `WatchPoseSolver`（含手柄/头显降级）；实现腕上胶囊、玻璃面板、`BOTTOM`/`LEADING` 双布局与 `TabBar` | `[ ]` |
+| **Phase 16** | Miraru 风格腕上 UI 框架与权限体系 | 多权限运行时请求；移植 `WatchPoseSolver`（含手柄/头显降级）；实现腕上胶囊、玻璃面板、`BOTTOM`/`LEADING` 双布局与 `TabBar` | `[x]` |
 | **Phase 17** | PICO 联机大厅 UI 与本地开服闭环（对齐桌面端） | 实现 `LanProfileStore` 持久化、内嵌服务端管理器，及腕上大厅 3 Tab：服务器（收藏+LAN+直连）、本地开服（配置+日志+加入本机）、档案与设置 | `[ ]` |
 | **Phase 18** | 房间内腕上控台（世界 / 语音 / 座位布局 / 房间） | 房内常驻快捷栏（快捷闭麦、左下角消息 HUD 开关与红点）；4 大房内 Tab 覆盖 XR 世界接管与转盘、语音调参、座位布局与角色授权、切房/创房 | `[ ]` |
 | **Phase 19** | 视野左下角 30s 消息 HUD 与玩家头顶气泡/语音态 | 实现 `ChatHudStateMachine`（30s 自动隐藏 + 手动常开 + 发送面板）与 `HudFollowSolver`；升级 `DebugStickmanVisualizer` 头顶气泡与语音状态动画 | `[ ]` |
@@ -152,10 +152,10 @@ flowchart LR
    - 完全复刻 Miraru [`WatchUIView`](file:///e:/github/PICOArchive/PICO大赛/Miraru/app/src/main/java/net/aosaka/miraru/watch/WatchUIView.kt) 与 [`WatchMenuView`](file:///e:/github/PICOArchive/PICO大赛/Miraru/app/src/main/java/net/aosaka/miraru/watch/WatchMenuView.kt)：收起态圆点/胶囊按钮（含状态点与消息红点角标）、悬停高亮（`spatialHoverEffect`）、展开态透明毛玻璃面板（`Material.Regular`）及 `BOTTOM` / `LEADING` 双 `TabBar` 浮动切换。
 
 - **任务项**
-  - [ ] 升级 `SpatialPermissions.kt` 与 `AndroidManifest.xml`，支持 `HAND_TRACKING` 与 `RECORD_AUDIO` 运行时权限。
-  - [ ] 新增 `lan/core/WatchPoseSolver.kt` 及其 L1 JVM 单测 `WatchPoseSolverTest.kt`。
-  - [ ] 新增 `lan/ecs/WatchUISystem.kt` 并挂载至 `GameScene.kt` 的 `SpatialView` `AttachmentPanel`。
-  - [ ] 实现 `lan/ui/watch/WatchUIView.kt`、`WatchMenuView.kt`、`WatchPrefs.kt` 腕表外观、动画与双布局切换。
+  - [x] 升级 `SpatialPermissions.kt` 与 `AndroidManifest.xml`，支持 `HAND_TRACKING` 与 `RECORD_AUDIO` 运行时权限。
+  - [x] 新增 `lan/core/WatchPoseSolver.kt` 及其 L1 JVM 单测 `WatchPoseSolverTest.kt`。
+  - [x] 新增 `lan/ecs/WatchUISystem.kt` 并挂载至 `GameScene.kt` 的 `SpatialView` `AttachmentPanel`。
+  - [x] 实现 `lan/ui/watch/WatchUIView.kt`、`WatchMenuView.kt`、`WatchPrefs.kt` 腕表外观、动画与双布局切换。
 
 ---
 
