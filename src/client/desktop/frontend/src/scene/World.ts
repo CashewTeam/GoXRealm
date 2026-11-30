@@ -26,6 +26,7 @@ import {
   isCameraToggleKey,
   normalizeWheelZoomDelta,
   shouldDisablePointerLockOnFailure,
+  shouldPreventInWorldKeyDefault,
 } from "./cameraInput";
 import { XRWorldRenderer } from "./XRWorldRenderer";
 import {
@@ -1724,17 +1725,23 @@ export class World {
     });
 
     window.addEventListener("keydown", (e) => {
-      if (e.code === "F5") {
-        // Prevent WebView2 default page reload even when typing.
+      const typing = this.isTypingInInput();
+      if (
+        shouldPreventInWorldKeyDefault(e, {
+          inWorld: this.inputEnabled && !this.userInputSuppressed,
+          operationActive: this.operationActive,
+          typingInInput: typing,
+        })
+      ) {
         e.preventDefault();
       }
-      if (isCameraToggleKey(e, this.isTypingInInput())) {
+      if (isCameraToggleKey(e, typing)) {
         if (this.inputEnabled && !this.userInputSuppressed) {
           this.toggleCameraMode();
         }
         return;
       }
-      if (e.code === "Escape" || this.isTypingInInput() || this.userInputSuppressed) return;
+      if (e.code === "Escape" || typing || this.userInputSuppressed) return;
       if (this.inputEnabled && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.code === "KeyC") {
           this.posture = this.posture === "crouch" ? "stand" : "crouch";
@@ -1925,7 +1932,12 @@ export class World {
 
   private isTypingInInput(): boolean {
     const el = document.activeElement;
-    return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+    return (
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      el instanceof HTMLSelectElement ||
+      (el instanceof HTMLElement && el.isContentEditable)
+    );
   }
 
   private animate = (): void => {

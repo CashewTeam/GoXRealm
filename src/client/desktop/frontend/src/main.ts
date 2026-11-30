@@ -2787,39 +2787,48 @@ if (bridge.isLoopbackMode) {
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!confirmModal.classList.contains("hidden")) {
+      e.preventDefault();
       confirmModal.classList.add("hidden");
       pendingConfirmAction = null;
       return;
     }
     if (!passwordModal.classList.contains("hidden")) {
+      e.preventDefault();
       passwordModal.classList.add("hidden");
       return;
     }
     if (!serverEditModal.classList.contains("hidden")) {
+      e.preventDefault();
       serverEditModal.classList.add("hidden");
       return;
     }
     if (!directConnectModal.classList.contains("hidden")) {
+      e.preventDefault();
       directConnectModal.classList.add("hidden");
       return;
     }
     if (!embeddedServerModal.classList.contains("hidden")) {
+      e.preventDefault();
       embeddedServerModal.classList.add("hidden");
       return;
     }
     if (!modelLibraryModal.classList.contains("hidden")) {
+      e.preventDefault();
       modelLibraryModal.classList.add("hidden");
       return;
     }
     if (!profileModal.classList.contains("hidden")) {
+      e.preventDefault();
       profileModal.classList.add("hidden");
       return;
     }
     if (!roomCreateModal.classList.contains("hidden")) {
+      e.preventDefault();
       roomCreateModal.classList.add("hidden");
       return;
     }
     if (!botModal.classList.contains("hidden")) {
+      e.preventDefault();
       botModal.classList.add("hidden");
       return;
     }
@@ -2864,21 +2873,30 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
-  if (e.code === "KeyT" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if (e.code === "KeyT" && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (inWorld && noModal) {
       e.preventDefault();
-      openQuickChat();
+      if (!e.repeat) {
+        openQuickChat();
+      }
     }
     return;
   }
 
-  if (e.code === "KeyR" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if (e.code === "KeyR" && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (inWorld && noModal) {
-      triggerResetToSeat();
+      e.preventDefault();
+      if (!e.repeat) {
+        triggerResetToSeat();
+      }
     }
     return;
   }
-  if (e.code !== "KeyV" || e.repeat) return;
+  if (e.code !== "KeyV") return;
+  if (inWorld && noModal && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+  }
+  if (e.repeat) return;
   voice.setPttPressed(true);
 });
 window.addEventListener("keyup", (e) => {

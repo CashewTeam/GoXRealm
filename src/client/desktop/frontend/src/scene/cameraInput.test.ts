@@ -5,6 +5,7 @@ import {
   isCameraToggleKey,
   normalizeWheelZoomDelta,
   shouldDisablePointerLockOnFailure,
+  shouldPreventInWorldKeyDefault,
 } from "./cameraInput";
 
 describe("cameraInput cross-platform helpers", () => {
@@ -57,5 +58,64 @@ describe("cameraInput cross-platform helpers", () => {
 
     const sec = Object.assign(new Error("Insecure"), { name: "SecurityError" });
     expect(formatMicCaptureError(sec).message).toContain("AudioWorklet");
+  });
+
+  test("shouldPreventInWorldKeyDefault suppresses macOS key beeps safely", () => {
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyW", repeat: true },
+        { inWorld: true, operationActive: false, typingInInput: false }
+      )
+    ).toBe(true);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "Space" },
+        { inWorld: true, operationActive: true, typingInInput: false }
+      )
+    ).toBe(true);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyQ" },
+        { inWorld: true, operationActive: true, typingInInput: false }
+      )
+    ).toBe(true);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyQ" },
+        { inWorld: true, operationActive: false, typingInInput: false }
+      )
+    ).toBe(false);
+
+    // Keep text inputs, IME composition, lobby, and Cmd/Ctrl/Alt shortcuts intact
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyW" },
+        { inWorld: true, operationActive: true, typingInInput: true }
+      )
+    ).toBe(false);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyW", isComposing: true },
+        { inWorld: true, operationActive: true, typingInInput: false }
+      )
+    ).toBe(false);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyW" },
+        { inWorld: false, operationActive: false, typingInInput: false }
+      )
+    ).toBe(false);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "KeyQ", metaKey: true },
+        { inWorld: true, operationActive: true, typingInInput: false }
+      )
+    ).toBe(false);
+    expect(
+      shouldPreventInWorldKeyDefault(
+        { code: "F5" },
+        { inWorld: false, operationActive: false, typingInInput: true }
+      )
+    ).toBe(true);
   });
 });

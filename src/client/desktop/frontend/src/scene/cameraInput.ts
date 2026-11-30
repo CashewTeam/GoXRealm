@@ -14,7 +14,27 @@ export interface CameraKeyEventLike {
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
+  isComposing?: boolean;
 }
+
+const IN_WORLD_GAME_KEY_CODES = new Set([
+  "KeyW",
+  "KeyA",
+  "KeyS",
+  "KeyD",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Space",
+  "KeyC",
+  "KeyZ",
+  "KeyF",
+  "KeyR",
+  "KeyV",
+  "ShiftLeft",
+  "ShiftRight",
+]);
 
 const ESCAPE_COOLDOWN_GUARD_MS = 1500;
 
@@ -72,4 +92,28 @@ export function isCameraToggleKey(e: CameraKeyEventLike, typingInInput: boolean)
     return !typingInInput && !e.ctrlKey && !e.metaKey && !e.altKey;
   }
   return false;
+}
+
+/**
+ * Determines whether keydown should call preventDefault() to suppress macOS WKWebView
+ * system alert beeps (NSBeep) during in-world controls, without blocking text inputs,
+ * IME composition, or system Cmd/Ctrl/Alt shortcuts.
+ */
+export function shouldPreventInWorldKeyDefault(
+  e: CameraKeyEventLike,
+  opts: { inWorld: boolean; operationActive: boolean; typingInInput: boolean }
+): boolean {
+  if (e.code === "F5") {
+    return true;
+  }
+  if (!opts.inWorld || opts.typingInInput || e.isComposing) {
+    return false;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) {
+    return false;
+  }
+  if (opts.operationActive) {
+    return true;
+  }
+  return IN_WORLD_GAME_KEY_CODES.has(e.code);
 }
