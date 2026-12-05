@@ -247,9 +247,9 @@ E:\github\VRMLanGodot\
    - 使用 `ArrayMesh` 渲染语义着色网格（支持线框切换与语义聚类 3D 标签），同时调用 `mesh.create_trimesh_shape()`（`ConcavePolygonShape3D`）挂入 `StaticBody3D`，让 `CharacterBody3D` 直接在 PICO 原生端扫描的实景房屋/桌椅/楼梯上行走与登阶。
 
 - **任务项**
-  - [ ] 实现 `src/audio/VoiceEngine.gd`（16kHz 重采样、VAD/PTT/静音/耳返自测、远端 `AudioStreamPlayer3D` 抖动缓冲播放与 `aa` 口型联动）。
-  - [ ] 实现 `src/world/XrMeshWorld.gd` 与 `tests/test_xr_mesh_codec.gd`（使用与 Go/前端相同的测试向量验证 zlib Mesh 解码与 Jolt 碰撞生成）。
-  - [ ] 联合 PICO 原生客户端开房接管 XR 世界，实测 Godot 客户端接收扫描网格并在其中走动、语音对话。
+  - [x] 实现 `src/audio/VoiceEngine.gd` 与 `tests/test_voice_engine.gd`（16kHz 线性重采样、VAD/PTT/静音/耳返自测、远端 `AudioStreamPlayer3D` 抖动缓冲播放与 `aa` 口型/绿名联动，已在 `project.godot` 开启 `audio/driver/enable_input=true`）。
+  - [x] 实现 `src/world/XrMeshCodec.gd`、`src/world/XrMeshWorld.gd` 与 `tests/test_xr_mesh_codec.gd`（实测 RFC 1950 `0x78` zlib 编解码、语义聚类标签、线框/标签切换与 Jolt `ConcavePolygonShape3D` 碰撞生成，门/开口自动免碰撞）。
+  - [ ] 联合 PICO 原生客户端开房接管 XR 世界，实测 Godot 客户端在真实头显扫描房间内走动与语音对话（真机联调待现场 PICO 设备接入验证）。
 
 ---
 
