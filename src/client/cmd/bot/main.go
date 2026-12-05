@@ -10,8 +10,8 @@ import (
 
 func main() {
 	devURL := flag.String("dev-url", os.Getenv("VRM_CLIENT_DEV_URL"), "optional Vite dev server URL (e.g. http://localhost:5173)")
-	cfgPath := flag.String("config", "bot_client_config.json", "path to isolated Bot client profile config file")
-	botCfgPath := flag.String("bot-config", "bot_config.json", "path to Bot automation & MCP config file")
+	cfgPath := flag.String("config", "", "path to isolated Bot client profile config file (default: bot_client_config.json, or macOS Application Support in .app bundle)")
+	botCfgPath := flag.String("bot-config", "", "path to Bot automation & MCP config file (default: bot_config.json, or macOS Application Support in .app bundle)")
 	apiAddr := flag.String("api-addr", "", "override Bot automation HTTP/WS/MCP listen address")
 	serverAddr := flag.String("server", "", "optional target VRMLanServer address to connect automatically on launch")
 	password := flag.String("password", "", "optional room password for -server")

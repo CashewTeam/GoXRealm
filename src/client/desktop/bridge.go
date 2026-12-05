@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 
 	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/shared/apppath"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -75,10 +77,11 @@ type localBridge struct {
 	embedded   *embeddedServerHost
 	edition    string
 
-	pickerMu   sync.RWMutex
-	filePicker FilePicker
-	listenAddr string
-	authToken  string
+	pickerMu    sync.RWMutex
+	filePicker  FilePicker
+	listenAddr  string
+	authToken   string
+	pointerLock *nativePointerLockManager
 
 	cfgMu      sync.Mutex
 	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
@@ -193,14 +196,8 @@ func (b *bridgeWS) writeLoop(ctx context.Context) {
 }
 
 func newLocalBridge(opts bridgeOptions) *localBridge {
-	configPath := strings.TrimSpace(opts.ConfigPath)
-	if configPath == "" {
-		configPath = "client_config.json"
-	}
-	botConfigPath := strings.TrimSpace(opts.BotConfigPath)
-	if botConfigPath == "" {
-		botConfigPath = "bot_config.json"
-	}
+	configPath := apppath.ConfigPath(opts.ConfigPath, "client_config.json")
+	botConfigPath := apppath.ConfigPath(opts.BotConfigPath, "bot_config.json")
 	store, err := clientcore.LoadOrCreateProfileStore(configPath)
 	if err != nil {
 		store = clientcore.ClientProfileStore{}
@@ -236,6 +233,19 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		authToken:          strings.TrimSpace(opts.AuthToken),
 	}
 	b.botGateway = newBotAPIGateway(b)
+	b.pointerLock = newNativePointerLockManager(
+		func(dx, dy float64) {
+			b.emitEvent("native_pointer_delta", map[string]float64{
+				"dx": dx,
+				"dy": dy,
+			})
+		},
+		func(locked bool) {
+			b.emitEvent("native_pointer_lock", map[string]bool{
+				"locked": locked,
+			})
+		},
+	)
 	b.botASR = newBotASRManager(
 		func(tr botVoiceTranscript) {
 			b.botGateway.RecordTranscript(tr)
@@ -294,7 +304,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		},
 	})
 	b.botVMC = newBotVMCReceiver(b.forwardExternalVMC)
-	b.client = clientcore.NewClient(clientcore.Callbacks{
+	b.client = clientcore.NewClientLazyCache(clientcore.Callbacks{
 		OnConnected: func(welcome protocol.WelcomeData) {
 			b.setLocalTransform(welcome.SpawnTransform)
 			b.botGateway.SetRoomWorld(welcome.Room.RoomID, welcome.Room.WorldType, welcome.Room.WorldOwnerPlayerID, welcome.Room.WorldOwnerName)
@@ -418,6 +428,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			b.broadcastBinary(rawFrame)
 		},
 	})
+	_ = b.client.SetAvatarCacheDir(apppath.CacheDir("client_avatars"))
 	b.botAudio.sendVoiceFn = b.client.SendVoice
 	b.botAudio.lookupPlayerNameFn = func(playerID uint32) string {
 		for _, p := range b.client.Players() {
@@ -435,7 +446,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 	}
 	b.embedded = newEmbeddedServerHost(
 		b.client.AvatarCache(),
-		filepath.Join(".", "cache", "embedded_server_avatars"),
+		apppath.CacheDir("embedded_server_avatars"),
 		embCfg,
 		func() []string {
 			b.cfgMu.Lock()
@@ -492,6 +503,12 @@ func (b *localBridge) SetFilePicker(p FilePicker) {
 	b.pickerMu.Lock()
 	b.filePicker = p
 	b.pickerMu.Unlock()
+}
+
+func (b *localBridge) releaseNativePointerLock(notify bool) {
+	if b.pointerLock != nil {
+		b.pointerLock.Unlock(notify)
+	}
 }
 
 func (b *localBridge) getFilePicker() FilePicker {
@@ -564,6 +581,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
 	mux.HandleFunc("GET /bridge/avatar/local/{hash}", b.handleAvatarLocalGet)
 	mux.HandleFunc("GET /bridge/avatar/{hash}", b.handleAvatarGet)
+	mux.HandleFunc("GET /bridge/pointer-lock", b.handlePointerLockGet)
+	mux.HandleFunc("POST /bridge/pointer-lock", b.handlePointerLockSet)
 	mux.HandleFunc("/bridge/ws", b.handleWS)
 
 	srv := &http.Server{
@@ -610,6 +629,9 @@ func (b *localBridge) Start() (string, error) {
 }
 
 func (b *localBridge) Stop() {
+	if b.pointerLock != nil {
+		b.pointerLock.Close()
+	}
 	if b.botVMC != nil {
 		_ = b.botVMC.Stop()
 	}
@@ -1830,7 +1852,13 @@ func (b *localBridge) handleBotToggle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if b.edition == "desktop" && req.Active {
-		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "当前为普通桌面端，请运行独立 Bot 客户端 vrm-bot.exe"})
+		botBinName := "vrm-bot"
+		if runtime.GOOS == "windows" {
+			botBinName = "vrm-bot.exe"
+		} else if runtime.GOOS == "darwin" {
+			botBinName = "VRMLanBot.app / vrm-bot"
+		}
+		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "当前为普通桌面端，请运行独立 Bot 客户端 " + botBinName})
 		return
 	}
 	if b.edition == "bot" && !req.Active {
@@ -2340,7 +2368,11 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		b.wsMu.Lock()
 		delete(b.wsConns, ws)
+		remaining := len(b.wsConns)
 		b.wsMu.Unlock()
+		if remaining == 0 {
+			b.releaseNativePointerLock(false)
+		}
 		ws.close()
 	}()
 
@@ -2389,6 +2421,8 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var errPointerLockWindowNotReady = errors.New("window not ready")
+
 func (b *localBridge) withAuthToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if b.authToken == "" || r.Method == http.MethodOptions {
@@ -2404,6 +2438,62 @@ func (b *localBridge) withAuthToken(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func (b *localBridge) handlePointerLockGet(w http.ResponseWriter, r *http.Request) {
+	supported := b.pointerLock != nil && b.pointerLock.Supported()
+	locked := b.pointerLock != nil && b.pointerLock.IsLocked()
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{
+		"supported": supported,
+		"locked":    locked,
+	})
+}
+
+func (b *localBridge) handlePointerLockSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Locked bool `json:"locked"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	supported := b.pointerLock != nil && b.pointerLock.Supported()
+	if !supported {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"supported": false,
+			"locked":    false,
+		})
+		return
+	}
+	if req.Locked {
+		locked, err := b.pointerLock.LockBoundWindow()
+		if errors.Is(err, errPointerLockWindowNotReady) {
+			writeBridgeJSON(w, http.StatusConflict, map[string]any{
+				"supported": true,
+				"locked":    false,
+				"error":     err.Error(),
+			})
+			return
+		}
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{
+				"supported": true,
+				"locked":    false,
+				"error":     err.Error(),
+			})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]bool{
+			"supported": true,
+			"locked":    locked,
+		})
+		return
+	}
+	b.pointerLock.Unlock(false)
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{
+		"supported": true,
+		"locked":    false,
 	})
 }
 

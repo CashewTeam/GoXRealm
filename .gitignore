@@ -13,6 +13,8 @@ bot_client_config.json
 *.dll
 *.so
 *.dylib
+*.app/
+*.dmg
 *.aar
 *-sources.jar
 *.test

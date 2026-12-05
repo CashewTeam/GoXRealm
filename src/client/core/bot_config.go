@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -14,13 +15,27 @@ const (
 	VmcBlendModeUpperBody = "upper_body"
 	VmcBlendModeFull      = "full"
 
-	defaultAsrBinPath      = "assets/asr/sherpa-onnx-online-websocket-server.exe"
-	defaultAsrModelDir     = "assets/asr/streaming-zipformer-zh-en"
-	legacyOfflineAsrBin    = "assets/asr/sherpa-onnx-offline-websocket-server.exe"
-	legacyOfflineModelDir  = "assets/asr/sense-voice"
-	defaultAsrVadThreshold = 0.020
-	defaultAsrMinSpeechMs  = 200
+	defaultAsrBinPathWindows = "assets/asr/sherpa-onnx-online-websocket-server.exe"
+	defaultAsrBinPathUnix    = "assets/asr/sherpa-onnx-online-websocket-server"
+	defaultAsrModelDir       = "assets/asr/streaming-zipformer-zh-en"
+	legacyOfflineAsrBinWin   = "assets/asr/sherpa-onnx-offline-websocket-server.exe"
+	legacyOfflineAsrBinUnix  = "assets/asr/sherpa-onnx-offline-websocket-server"
+	legacyOfflineModelDir    = "assets/asr/sense-voice"
+	defaultAsrVadThreshold   = 0.020
+	defaultAsrMinSpeechMs    = 200
 )
+
+// DefaultAsrBinPath returns the platform-appropriate default sherpa-onnx streaming server binary path.
+func DefaultAsrBinPath() string {
+	if runtime.GOOS == "windows" {
+		return defaultAsrBinPathWindows
+	}
+	return defaultAsrBinPathUnix
+}
+
+func normalizeSlashPath(p string) string {
+	return strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+}
 
 // BotConfig stores automation settings for the desktop Bot / AI Agent hosting mode.
 // Persisted in an independent bot_config.json file so normal desktop profiles never collide.
@@ -69,7 +84,7 @@ func DefaultBotConfig() BotConfig {
 		LowPowerRender:  true,
 		AsrEnabled:      false,
 		AsrWsUrl:        "",
-		AsrBinPath:      defaultAsrBinPath,
+		AsrBinPath:      DefaultAsrBinPath(),
 		AsrModelDir:     defaultAsrModelDir,
 		AsrNumThreads:   2,
 		AsrVadSilenceMs: 1000,
@@ -94,11 +109,19 @@ func (c *BotConfig) Normalize() {
 	c.VmcBlendMode = NormalizeVmcBlendMode(c.VmcBlendMode)
 	c.AsrWsUrl = strings.TrimSpace(c.AsrWsUrl)
 	c.AsrBinPath = strings.TrimSpace(c.AsrBinPath)
-	if c.AsrBinPath == "" || strings.EqualFold(filepath.ToSlash(c.AsrBinPath), legacyOfflineAsrBin) {
-		c.AsrBinPath = defaultAsrBinPath
+	slashedBin := normalizeSlashPath(c.AsrBinPath)
+	if slashedBin == "" ||
+		strings.EqualFold(slashedBin, legacyOfflineAsrBinWin) ||
+		strings.EqualFold(slashedBin, legacyOfflineAsrBinUnix) {
+		c.AsrBinPath = DefaultAsrBinPath()
+	} else if runtime.GOOS != "windows" && strings.EqualFold(slashedBin, defaultAsrBinPathWindows) {
+		c.AsrBinPath = defaultAsrBinPathUnix
+	} else if runtime.GOOS == "windows" && strings.EqualFold(slashedBin, defaultAsrBinPathUnix) {
+		c.AsrBinPath = defaultAsrBinPathWindows
 	}
 	c.AsrModelDir = strings.TrimSpace(c.AsrModelDir)
-	if c.AsrModelDir == "" || strings.EqualFold(filepath.ToSlash(c.AsrModelDir), legacyOfflineModelDir) {
+	slashedModelDir := normalizeSlashPath(c.AsrModelDir)
+	if slashedModelDir == "" || strings.EqualFold(slashedModelDir, legacyOfflineModelDir) {
 		c.AsrModelDir = defaultAsrModelDir
 	}
 	if c.AsrNumThreads <= 0 {

@@ -6,14 +6,17 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"vrmlanserver/src/shared/apppath"
 )
 
 func main() {
-	cfgPath := flag.String("config", "config.json", "path to server config file")
+	cfgPath := flag.String("config", "", "path to server config file (default: config.json, or macOS Application Support in .app bundle)")
 	noAutoStart := flag.Bool("no-autostart", false, "do not start server automatically on launch")
 	flag.Parse()
 
-	ctrl, err := NewServerController(*cfgPath)
+	resolvedCfgPath := apppath.ConfigPath(*cfgPath, "config.json")
+	ctrl, err := NewServerController(resolvedCfgPath)
 	if err != nil {
 		log.Fatalf("init server controller failed: %v", err)
 	}
@@ -24,6 +27,8 @@ func main() {
 	if !*noAutoStart {
 		_ = ctrl.Start()
 	}
+
+	mygo.App.SetName("VRMLanServer")
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{

@@ -15,56 +15,37 @@ interface RemoteAudioChannel {
   lastVoiceAt: number;
 }
 
-// Inline AudioWorkletProcessor: downsamples hardware sampleRate -> 16kHz mono,
-// accumulates 320 samples (20ms), computes RMS, and posts Int16 LE frames.
-const CAPTURE_WORKLET_CODE = `
-class VoiceCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.targetRate = ${VOICE_SAMPLE_RATE};
-    this.frameSize = ${VOICE_FRAME_SAMPLES};
-    this.ratio = sampleRate / this.targetRate;
-    this.readPos = 0;
-    this.buffer = new Float32Array(this.frameSize);
-    this.writeIdx = 0;
-  }
+/**
+ * Normalizes browser/WebView microphone & AudioWorklet errors into user-facing Chinese messages.
+ */
+export function formatMicCaptureError(err: unknown): Error {
+  const name =
+    err && typeof err === "object" && "name" in err && typeof (err as { name?: unknown }).name === "string"
+      ? (err as { name: string }).name
+      : "";
+  const message =
+    err instanceof Error
+      ? err.message
+      : err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : String(err ?? "未知音频采集错误");
 
-  process(inputs) {
-    const input = inputs[0];
-    if (!input || input.length === 0) return true;
-    const ch = input[0];
-    if (!ch || ch.length === 0) return true;
-
-    let pos = this.readPos;
-    while (pos < ch.length) {
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = ch[idx];
-      const s1 = idx + 1 < ch.length ? ch[idx + 1] : s0;
-      this.buffer[this.writeIdx++] = s0 + (s1 - s0) * frac;
-
-      if (this.writeIdx >= this.frameSize) {
-        let sumSq = 0;
-        const out = new ArrayBuffer(this.frameSize * 2);
-        const view = new DataView(out);
-        for (let i = 0; i < this.frameSize; i++) {
-          const s = this.buffer[i];
-          sumSq += s * s;
-          const c = Math.max(-1, Math.min(1, s));
-          view.setInt16(i * 2, c < 0 ? Math.round(c * 32768) : Math.round(c * 32767), true);
-        }
-        const rms = Math.sqrt(sumSq / this.frameSize);
-        this.port.postMessage({ pcm: out, rms }, [out]);
-        this.writeIdx = 0;
-      }
-      pos += this.ratio;
-    }
-    this.readPos = pos - ch.length;
-    return true;
+  switch (name) {
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+      return new Error("麦克风权限被拒绝，请在系统隐私设置中允许应用访问麦克风");
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+      return new Error("未检测到可用的麦克风设备");
+    case "NotReadableError":
+    case "TrackStartError":
+      return new Error("麦克风正被其他应用占用或无法打开");
+    case "SecurityError":
+      return new Error("当前运行环境限制了音频采集或 AudioWorklet 加载");
+    default:
+      return err instanceof Error ? err : new Error(message || "打开麦克风失败");
   }
 }
-registerProcessor("vrm-voice-capture", VoiceCaptureProcessor);
-`;
 
 /**
  * VoiceManager owns the Three.js AudioListener, microphone capture via AudioWorklet + VAD/PTT,
@@ -219,43 +200,60 @@ export class VoiceManager {
     };
 
     let stream: MediaStream;
-    if (this.selectedDeviceId) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { ...baseAudioConstraints, deviceId: { exact: this.selectedDeviceId } },
-          video: false,
-        });
-      } catch {
-        // Selected device may have been unplugged; fall back to system default.
-        this.selectedDeviceId = "";
+    try {
+      if (this.selectedDeviceId) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { ...baseAudioConstraints, deviceId: { exact: this.selectedDeviceId } },
+            video: false,
+          });
+        } catch {
+          // Selected device may have been unplugged; fall back to system default.
+          this.selectedDeviceId = "";
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: baseAudioConstraints,
+            video: false,
+          });
+        }
+      } else {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: baseAudioConstraints,
           video: false,
         });
       }
-    } else {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: baseAudioConstraints,
-        video: false,
-      });
+    } catch (err) {
+      throw formatMicCaptureError(err);
     }
 
-    if (!this.workletLoaded) {
-      const blob = new Blob([CAPTURE_WORKLET_CODE], { type: "application/javascript" });
-      const blobUrl = URL.createObjectURL(blob);
-      try {
-        await ctx.audioWorklet.addModule(blobUrl);
-        this.workletLoaded = true;
-      } finally {
-        URL.revokeObjectURL(blobUrl);
+    let source: MediaStreamAudioSourceNode;
+    let worklet: AudioWorkletNode;
+    let sink: GainNode;
+    try {
+      if (!ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== "function") {
+        throw new Error("当前运行环境不支持 AudioWorklet 语音采集");
       }
-    }
+      if (!this.workletLoaded) {
+        const workletUrl = new URL("./voice-capture-worklet.js", window.location.href).href;
+        await ctx.audioWorklet.addModule(workletUrl);
+        this.workletLoaded = true;
+      }
 
-    const source = ctx.createMediaStreamSource(stream);
-    const worklet = new AudioWorkletNode(ctx, "vrm-voice-capture");
-    // Connect worklet through a 0-gain sink so Web Audio keeps pulling frames without echoing locally.
-    const sink = ctx.createGain();
-    sink.gain.value = 0;
+      source = ctx.createMediaStreamSource(stream);
+      worklet = new AudioWorkletNode(ctx, "vrm-voice-capture", {
+        processorOptions: {
+          targetRate: VOICE_SAMPLE_RATE,
+          frameSize: VOICE_FRAME_SAMPLES,
+        },
+      });
+      // Connect worklet through a 0-gain sink so Web Audio keeps pulling frames without echoing locally.
+      sink = ctx.createGain();
+      sink.gain.value = 0;
+    } catch (err) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      throw formatMicCaptureError(err);
+    }
 
     worklet.port.onmessage = (ev: MessageEvent<{ pcm: ArrayBuffer; rms: number }>) => {
       if (!this.micActive) return;

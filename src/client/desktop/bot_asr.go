@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	clientcore "vrmlanserver/src/client/core"
+	"vrmlanserver/src/shared/apppath"
 )
 
 const (
@@ -70,9 +72,18 @@ type botVoicePartial struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
-// resolveRelativeAssetPath resolves a relative path against CWD first, then executable directory ancestors.
+// resolveRelativeAssetPath resolves an asset path using apppath (CWD, macOS bundle Resources,
+// exe dir, AppSupport) and also walks up to 4 executable ancestor directories (for Sidecar layouts).
 func resolveRelativeAssetPath(rawPath string, wantDir bool) (string, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", errors.New("路径不能为空")
+	}
+	normalized := trimmed
+	if runtime.GOOS != "windows" {
+		normalized = strings.ReplaceAll(normalized, "\\", "/")
+	}
+	cleaned := filepath.Clean(normalized)
 	if cleaned == "" || cleaned == "." {
 		return "", errors.New("路径不能为空")
 	}
@@ -87,29 +98,32 @@ func resolveRelativeAssetPath(rawPath string, wantDir bool) (string, error) {
 		return info.Mode().IsRegular()
 	}
 
-	absCwd, err := filepath.Abs(cleaned)
-	if err != nil {
-		return "", err
-	}
-	if filepath.IsAbs(cleaned) || check(absCwd) {
-		return absCwd, nil
+	resolved, apErr := apppath.ResolveAssetPath(trimmed)
+	if apErr == nil && check(resolved) {
+		return resolved, nil
 	}
 
-	if exePath, eErr := os.Executable(); eErr == nil {
-		dir := filepath.Dir(exePath)
-		for i := 0; i < 4; i++ {
-			cand := filepath.Join(dir, cleaned)
-			if check(cand) {
-				return cand, nil
+	if !filepath.IsAbs(cleaned) {
+		if exePath, eErr := os.Executable(); eErr == nil && exePath != "" {
+			dir := filepath.Dir(exePath)
+			for i := 0; i < 4; i++ {
+				cand := filepath.Join(dir, cleaned)
+				if check(cand) {
+					return cand, nil
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
 			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
 		}
 	}
-	return absCwd, nil
+
+	if apErr == nil && resolved != "" {
+		return resolved, nil
+	}
+	return filepath.Abs(cleaned)
 }
 
 // resolveStreamingZipformerModelFiles locates encoder/decoder/joiner ONNX files and tokens.txt.

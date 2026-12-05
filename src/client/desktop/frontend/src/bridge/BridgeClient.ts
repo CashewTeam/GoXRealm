@@ -65,6 +65,8 @@ export interface BridgeHandlers {
   onBotAsrTranscript?: (tr: BotVoiceTranscript) => void;
   onBotAsrPartial?: (p: BotVoicePartial) => void;
   onBotAsrRms?: (ev: BotAsrRmsEvent) => void;
+  onNativePointerDelta?: (dx: number, dy: number) => void;
+  onNativePointerLock?: (locked: boolean) => void;
 }
 
 export type BridgeRpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -262,6 +264,40 @@ export class BridgeClient {
     });
     if (!res.ok) return null;
     return (await res.json()) as ClientProfileStore;
+  }
+
+  public async getNativePointerLockStatus(): Promise<{ supported: boolean; locked: boolean }> {
+    if (!this.bridgeAddr) return { supported: false, locked: false };
+    try {
+      const res = await fetch(`http://${this.bridgeAddr}/bridge/pointer-lock`);
+      if (!res.ok) return { supported: false, locked: false };
+      const body = (await res.json()) as { supported?: unknown; locked?: unknown };
+      return {
+        supported: Boolean(body.supported),
+        locked: Boolean(body.locked),
+      };
+    } catch {
+      return { supported: false, locked: false };
+    }
+  }
+
+  public async setNativePointerLock(locked: boolean): Promise<{ supported: boolean; locked: boolean }> {
+    if (!this.bridgeAddr) return { supported: false, locked: false };
+    try {
+      const res = await fetch(`http://${this.bridgeAddr}/bridge/pointer-lock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ locked }),
+      });
+      if (!res.ok) return { supported: false, locked: false };
+      const body = (await res.json()) as { supported?: unknown; locked?: unknown };
+      return {
+        supported: Boolean(body.supported),
+        locked: Boolean(body.locked),
+      };
+    } catch {
+      return { supported: false, locked: false };
+    }
   }
 
   public async deleteProfile(uuid: string): Promise<ClientProfileStore | null> {
@@ -880,6 +916,14 @@ export class BridgeClient {
             break;
           case "bot_asr_rms":
             this.handlers.onBotAsrRms?.(env.data as BotAsrRmsEvent);
+            break;
+          case "native_pointer_delta":
+            if (typeof env.data?.dx === "number" && typeof env.data?.dy === "number") {
+              this.handlers.onNativePointerDelta?.(env.data.dx, env.data.dy);
+            }
+            break;
+          case "native_pointer_lock":
+            this.handlers.onNativePointerLock?.(Boolean(env.data?.locked));
             break;
         }
       } catch {
