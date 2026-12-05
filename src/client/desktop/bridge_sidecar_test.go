@@ -398,3 +398,96 @@ func TestRunSidecarHandshakeAndStdinEOFExit(t *testing.T) {
 		t.Fatal("RunSidecar did not exit promptly on stdin EOF")
 	}
 }
+
+func TestRunSidecarBotModeAndAutoConnect(t *testing.T) {
+	tmp := t.TempDir()
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunSidecar(ctx, SidecarOptions{
+			ConfigPath:      filepath.Join(tmp, "bot_client_config.json"),
+			BotConfigPath:   filepath.Join(tmp, "bot_config.json"),
+			Edition:         "bot",
+			StartInBotMode:  true,
+			APIAddrOverride: "127.0.0.1:0",
+			AutoConnect: &SidecarAutoConnect{
+				ServerAddr: "127.0.0.1:25545",
+				Password:   "pass123",
+				RoomID:     2,
+			},
+			ExitOnStdinEOF: true,
+			Stdout:         stdoutW,
+			Stdin:          stdinR,
+		})
+	}()
+
+	lineCh := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdoutR).ReadString('\n')
+		lineCh <- line
+	}()
+
+	var line string
+	select {
+	case line = <-lineCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for bot sidecar handshake")
+	}
+
+	var hs SidecarHandshake
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &hs); err != nil {
+		t.Fatalf("invalid handshake JSON %q: %v", line, err)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+hs.Addr+"/bridge/bot/status", nil)
+	req.Header.Set("X-Bridge-Token", hs.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /bridge/bot/status failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/bridge/bot/status = %d, want 200", resp.StatusCode)
+	}
+
+	var st botRuntimeStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Edition != "bot" || !st.Active {
+		t.Fatalf("expected active bot status, got edition=%q active=%v", st.Edition, st.Active)
+	}
+	if st.EffectiveListenAddr == "" || !strings.Contains(st.MCPURL, "/mcp") {
+		t.Fatalf("expected active bot gateway addr/mcpUrl, got addr=%q mcp=%q", st.EffectiveListenAddr, st.MCPURL)
+	}
+	if st.AutoConnect == nil || st.AutoConnect.ServerAddr != "127.0.0.1:25545" || st.AutoConnect.Password != "pass123" || st.AutoConnect.RoomID != 2 {
+		t.Fatalf("unexpected autoConnect: %+v", st.AutoConnect)
+	}
+
+	// Verify bot HTTP API responds using Bearer token from bot_config.json
+	botReq, _ := http.NewRequest(http.MethodGet, "http://"+st.EffectiveListenAddr+"/api/v1/bot/state", nil)
+	botReq.Header.Set("Authorization", "Bearer "+st.Config.AuthToken)
+	botResp, err := http.DefaultClient.Do(botReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/bot/state failed: %v", err)
+	}
+	botResp.Body.Close()
+	if botResp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/v1/bot/state status = %d, want 200", botResp.StatusCode)
+	}
+
+	_ = stdinW.Close()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("RunSidecar returned error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunSidecar did not exit promptly on stdin EOF")
+	}
+}

@@ -70,13 +70,55 @@ type botVoicePartial struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
+// resolveRelativeAssetPath resolves a relative path against CWD first, then executable directory ancestors.
+func resolveRelativeAssetPath(rawPath string, wantDir bool) (string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || cleaned == "." {
+		return "", errors.New("路径不能为空")
+	}
+	check := func(p string) bool {
+		info, err := os.Stat(p)
+		if err != nil {
+			return false
+		}
+		if wantDir {
+			return info.IsDir()
+		}
+		return info.Mode().IsRegular()
+	}
+
+	absCwd, err := filepath.Abs(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(cleaned) || check(absCwd) {
+		return absCwd, nil
+	}
+
+	if exePath, eErr := os.Executable(); eErr == nil {
+		dir := filepath.Dir(exePath)
+		for i := 0; i < 4; i++ {
+			cand := filepath.Join(dir, cleaned)
+			if check(cand) {
+				return cand, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return absCwd, nil
+}
+
 // resolveStreamingZipformerModelFiles locates encoder/decoder/joiner ONNX files and tokens.txt.
 func resolveStreamingZipformerModelFiles(modelDir string) (encoderPath, decoderPath, joinerPath, tokensPath string, err error) {
 	trimmed := strings.TrimSpace(modelDir)
 	if trimmed == "" {
 		return "", "", "", "", errors.New("ASR 模型目录不能为空")
 	}
-	absDir, err := filepath.Abs(filepath.Clean(trimmed))
+	absDir, err := resolveRelativeAssetPath(trimmed, true)
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("无效 ASR 模型目录 %q: %w", modelDir, err)
 	}
@@ -385,7 +427,7 @@ func (m *botASRManager) startLocked(cfg clientcore.BotConfig) error {
 		return nil
 	}
 
-	binAbs, err := filepath.Abs(filepath.Clean(cfg.AsrBinPath))
+	binAbs, err := resolveRelativeAssetPath(cfg.AsrBinPath, false)
 	if err != nil {
 		errMsg := fmt.Sprintf("无效 sherpa-onnx 流式服务端路径 %q: %v", cfg.AsrBinPath, err)
 		m.setErrorState(true, errMsg)

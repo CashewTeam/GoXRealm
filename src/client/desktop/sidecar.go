@@ -11,16 +11,27 @@ import (
 	"strings"
 )
 
+// SidecarAutoConnect defines an optional target VRMLanServer to join automatically after Sidecar boot.
+type SidecarAutoConnect struct {
+	ServerAddr string
+	Password   string
+	RoomID     uint32
+}
+
 // SidecarOptions configures the headless vrm-bridge Sidecar runner for external engines (e.g. Godot 4).
 type SidecarOptions struct {
-	ListenAddr     string
-	ConfigPath     string
-	BotConfigPath  string
-	Token          string
-	DisableAuth    bool
-	ExitOnStdinEOF bool
-	Stdout         io.Writer
-	Stdin          io.Reader
+	ListenAddr      string
+	ConfigPath      string
+	BotConfigPath   string
+	Edition         string
+	StartInBotMode  bool
+	APIAddrOverride string
+	AutoConnect     *SidecarAutoConnect
+	Token           string
+	DisableAuth     bool
+	ExitOnStdinEOF  bool
+	Stdout          io.Writer
+	Stdin           io.Reader
 }
 
 // SidecarHandshake is written as a single JSON line to stdout once the loopback HTTP/WS bridge is listening.
@@ -66,13 +77,28 @@ func RunSidecar(ctx context.Context, opts SidecarOptions) error {
 		token = ""
 	}
 
+	edition := strings.TrimSpace(opts.Edition)
+	if edition == "" {
+		edition = "sidecar"
+	}
+	var autoConn *botAutoConnect
+	if opts.AutoConnect != nil && strings.TrimSpace(opts.AutoConnect.ServerAddr) != "" {
+		autoConn = &botAutoConnect{
+			ServerAddr: strings.TrimSpace(opts.AutoConnect.ServerAddr),
+			Password:   opts.AutoConnect.Password,
+			RoomID:     opts.AutoConnect.RoomID,
+		}
+	}
+
 	bridge := newLocalBridge(bridgeOptions{
-		ConfigPath:     cfgPath,
-		BotConfigPath:  botCfgPath,
-		Edition:        "sidecar",
-		StartInBotMode: false,
-		ListenAddr:     listenAddr,
-		AuthToken:      token,
+		ConfigPath:      cfgPath,
+		BotConfigPath:   botCfgPath,
+		Edition:         edition,
+		StartInBotMode:  opts.StartInBotMode || strings.EqualFold(edition, "bot"),
+		APIAddrOverride: strings.TrimSpace(opts.APIAddrOverride),
+		AutoConnect:     autoConn,
+		ListenAddr:      listenAddr,
+		AuthToken:       token,
 	})
 	addr, err := bridge.Start()
 	if err != nil {
