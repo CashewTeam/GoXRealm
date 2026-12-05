@@ -1,7 +1,9 @@
 # VRM 联机客户端 — Godot 4 跨平台客户端架构与开发计划（VRMLanGodot）
 
-> 配合文档：[项目说明 (README)](../README.md) | [系统架构设计](architecture.md) | [通信协议规范 (v3.0)](protocol.md) | [第四阶段开发计划归档 (v4.0 PICO)](archive/dev-plan-pico.md) | [第五阶段开发计划归档 (v5.0 Web/WebXR)](archive/web-dev-plan.md)
+> 配合文档：[项目说明 (README)](../README.md) | [Godot 客户端说明](../../VRMLanGodot/README.md) | [系统架构设计](architecture.md) | [通信协议规范 (v3.0)](protocol.md) | [第四阶段开发计划归档 (v4.0 PICO)](archive/dev-plan-pico.md) | [第五阶段开发计划归档 (v5.0 Web/WebXR)](archive/web-dev-plan.md)
 > 状态图例：`[ ]` 待开始 · `[/]` 进行中 · `[x]` 已完成
+
+> **最新进度里程碑**：Godot 桌面端已完成 Phase G0 / G1 / G2 / G4 主体功能，并已落地 **MToon FILMIC 抗过曝修复**、**ESC 独立视频设置面板（`VideoSettingsPanel.gd`）** 与 **AI Bot 模式全量迁移（`-- --bot` + 14 MCP 工具 + 寻路/视觉/ASR）**；当前 `VRMLanGodot` + `vrm-bridge` 已正式接替成为活跃桌面与 Bot 客户端，原 MyGo WebUI + Three.js 桌面端已归档。
 
 ---
 
@@ -54,9 +56,9 @@
 | :--- | :---: | :--- | :--- | :---: |
 | **Phase G0** | PoC | Go 无头 Sidecar（`vrm-bridge`）抽离与契约扩展 | 解耦 `bridge.go` 两处 `mygo` 弹窗，新增 `src/client/cmd/bridge`，实现 `stdout` 握手、`X-Bridge-Token`、`stdin` EOF 防僵尸与 `/bridge/models/add` | `[x]` |
 | **Phase G1** | PoC (**门禁**) | Godot 4.7.2 初始化、VRM 运行时加载与跨端 VMC 对齐 | 初始化 `E:\github\VRMLanGodot`，验证 `godot-vrm` 加载 4 个 VRM 样本与 `.vrma` 方案，实现 `OscVmcCodec` 并与桌面端同房对齐 | `[x]` |
-| **Phase G2** | PoC | Sidecar 托管、基础联机循环与远端 VRM 渲染 | 实现 `GoSidecarTransport` + `BridgeClient`，完成进房、座位导引、WASD 移动/蹲趴跳、1P/3P 切换、25Hz VMC 双向同步、聊天气泡与远端 VRM 加载 | `[ ]` |
-| **Phase G3** | PoC | 3D 空间语音与 XR 空间网格 Jolt 碰撞 | 实现 16kHz Mono PCM16 麦克风采集与 `AudioStreamPlayer3D` 空间语音/口型，以及 `xr_world_sync` 网格解压渲染与 Jolt 碰撞漫游 | `[ ]` |
-| **Phase G4** | 正式版 | 完整桌面大厅、内置开服与房内控台对齐 | 对齐现有桌面端全部功能（多角色档案、原生文件框模型库、收藏服测速、LAN 扫描、内置开服、房间/座位/管理员、VRMA 播控与程序化动画） | `[ ]` |
+| **Phase G2** | PoC | Sidecar 托管、基础联机循环与远端 VRM 渲染 | 实现 `GoSidecarTransport` + `BridgeClient`，完成进房、座位导引、WASD 移动/蹲趴跳、1P/3P 切换、25Hz VMC 双向同步、聊天气泡与远端 VRM 加载 | `[x]` |
+| **Phase G3** | PoC | 3D 空间语音与 XR 空间网格 Jolt 碰撞 | 实现 16kHz Mono PCM16 麦克风采集与 `AudioStreamPlayer3D` 空间语音/口型，以及 `xr_world_sync` 网格解压渲染与 Jolt 碰撞漫游（待真机 PICO 联调） | `[/]` |
+| **Phase G4** | 正式版 | 完整桌面大厅、内置开服、视频设置与 Bot 迁移对齐 | 对齐原桌面端与 Bot 端全部功能（多档案/模型库/收藏服/LAN/内置开服/VRMA/程序化动画 + `FILMIC` + 独立视频设置面板 + `--bot` AI Bot 迁移）；原 WebUI 桌面端已归档 | `[x]` |
 | **Phase G5** | 正式版 | OpenXR 跨平台 XR 模式（PCVR / Quest 共用） | 接入 OpenXR（`XROrigin3D`、VR/MR 透视、手柄/手追移动与射线换座、3 点/手追 IK 复用 VMC 同步、`SubViewport` 空间控台） | `[ ]` |
 | **Phase G6** | 正式版 | Android/Quest AAR 桥接与全平台发布流水线 | 封装 Godot Android Plugin 复用 `vrmclient.aar`（`AndroidAarTransport`），产出 Win/macOS/Linux/Android 自动化打包流水线 | `[ ]` |
 
@@ -269,7 +271,9 @@ E:\github\VRMLanGodot\
 - **任务项**
   - [x] 完成大厅全部 `Control` 视图与弹窗（`src/ui/UiTheme.gd` + `src/ui/lobby/LobbyView.gd`），对接 `BridgeClient` 全量配置、档案 CRUD、模型库（多选/重命名/重定位/移除）、收藏服务器 Ping、LAN 扫描与内置服务端启停/配置 API。
   - [x] 完成房内 HUD（`src/ui/hud/InWorldHud.gd`，含 `ESC`/`Tab`/`T` 状态机、房间/座位/布局半径/世界切换/成员管理员授撤/表情滑块与 `.vrma` 播控/VAD&PTT 语音面板）。
-  - [x] 实现 `CharacterAnimator.gd`（加载 `characterAnimations.json` 驱动 10 态全身循环与 4 套手型 Smoothstep 过渡）与 `VrmaPlayer.gd`（3 个 VRMA 样本于 VRM 0.x/1.0 重定向通过），全套 8 个 Godot Headless 测试与 Go/WebUI 构建全绿通过。
+  - [x] 实现 `CharacterAnimator.gd`（加载 `characterAnimations.json` 驱动 10 态全身循环与 4 套手型 Smoothstep 过渡）与 `VrmaPlayer.gd`（3 个 VRMA 样本于 VRM 0.x/1.0 重定向通过），全套测试跑通。
+  - [x] **MToon 抗过曝与独立视频设置面板**：将默认色调映射升级为 `TONE_MAPPER_FILMIC` 修复亮部过曝；在 ESC 菜单新增独立「视频设置」弹窗（`VideoSettings.gd` + `VideoSettingsPanel.gd`），支持渲染分辨率 `50%~200%`、抗锯齿、各向异性过滤、独占全屏/无边窗口/自由窗口及全屏分辨率预设并持久化至 `user://video_settings.cfg`。
+  - [x] **AI Bot 端功能完整迁移至 Godot 端**：扩展 `vrm-bridge` CLI 参数（`--bot`、`--bot-config`、`--api-addr`、`--server`、`--password`、`--room`）与 ASR 查找，在 `VRMLanGodot` 实现 11 项前端 RPC、`BotController.gd`、`BotPathfinder.gd`（2.5D A* + Jolt 射线）、`VisionCapture.gd`（离屏 `SubViewport` JPEG + 视锥玩家）、`BotSettingsModal.gd`（含 14 工具 MCP JSON 一键复制）、`BotExpressionMixer`、顶栏人工接管条、右下角可折叠流式 ASR 监视器、输出静音与非破坏性低功耗渲染，全部 12 项 Godot Headless 测试（含 `test_bot_core.gd`、`test_bot_e2e.gd`、`test_video_settings.gd`）与 Go 单测全绿通过；原 MyGo WebUI + Three.js 桌面端与旧 `vrm-bot.exe` 正式标记为已归档。
 
 ---
 

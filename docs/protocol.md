@@ -27,9 +27,9 @@
 ### 2.1 玩家类型（`clientType`）
 | 值 | 名称 | 说明 |
 | :---: | :--- | :--- |
-| `0` | `Headless` | 无头 AI 玩家 / 自动化压测客户端（`vrm-bot`） |
+| `0` | `Headless` | 无头 AI 玩家 / Bot 客户端（当前 `VRMLanGodot -- --bot`；原 `vrm-bot` 已归档） |
 | `1` | `XR` | XR 设备客户端（如 Android / PICO） |
-| `2` | `Desktop` | 桌面 MyGo WebUI 客户端（`vrm-client-desktop`） |
+| `2` | `Desktop` | 桌面 Godot 4.7.2 客户端（`VRMLanGodot` + `vrm-bridge`；原 MyGo WebUI 客户端 `vrm-client-desktop` 已归档） |
 
 ### 2.2 玩家身份与管理员（`uuid`、`playerId`、`isAdmin`）
 * `uuid`：客户端持久化保存的标准 UUIDv4（小写连字符格式），作为服务端跨会话唯一玩家标识；若同一 `uuid` 重复登录，服务端自动踢出旧连接（原因 `duplicate_login`）并接管会话。
@@ -39,7 +39,7 @@
 ### 2.3 房间 ID（`roomId`）与坐标系约定
 * `roomId = 0`：系统内置的**公共大厅（Public Lobby）**，常驻且不可销毁。
 * `roomId >= 1`：用户动态创建的自定义房间，每个房间拥有独立的 32 字节 AES-256 房间密钥，房间清空后自动回收。
-* 统一采用 **右手坐标系（Y 轴向上，+Z 向前，单位：米）**，与 Three.js 和 VRM 1.0 保持一致；VRM 0.x 与未来左手坐标系端在客户端边界统一做轴系转换。
+* 统一采用 **右手坐标系（Y 轴向上，+Z 向前，单位：米）**，与 VRM 1.0（及原 Three.js 端）保持一致；Godot（默认 `-Z` 前向）、VRM 0.x 与其余坐标系端在客户端边界统一做轴系转换。
 
 ### 2.4 房间座位布局（`layoutType` & `seatIndex`）
 * **`layoutType = 0` (`Round`，默认)**：
@@ -391,7 +391,7 @@ Payload 为 **标准 OSC 1.0 `#bundle`** 二进制包（桌面端 25 Hz 打包�
 * `/VMC/Ext/Blend/Apply`：无参数，提交当前帧表情权重。
 
 ### 4.3 `0x03 VOICE`（语音帧）
-* **桌面端**：通过 `AudioWorklet` 将麦克风音频重采样为 **16kHz 单声道 20ms PCM16**（`Flags = FLAG_VOICE_PCM16 | FLAG_ENCRYPTED`），经 Three.js HRTF `PositionalAudio` 渲染 3D 空间语音。
+* **桌面端（`VRMLanGodot`）**：通过 `AudioEffectCapture` 将麦克风音频线性重采样为 **16kHz 单声道 20ms PCM16**（`Flags = FLAG_VOICE_PCM16 | FLAG_ENCRYPTED`），经 `AudioStreamPlayer3D` + `AudioStreamGenerator` 渲染 3D 空间语音并驱动口型（原 WebUI `AudioWorklet` / Three.js HRTF 实现已归档）。
 * **PICO XR 端**：通过 Android `AudioRecord` 采集并重采样为同规格 **16kHz 单声道 20ms PCM16**，经 Go 核心加密收发后由 PICO 原生空间音频（`AudioComponent` + `AudioSource.fromStream` + 抖动缓冲）绑定至远端玩家头部 3D 实体播放。
 * 全平台启用 VAD（自由麦）或 PTT（按住发言）时仅在说话期间发送，服务端零解码转发（可选按 `VoiceMaxDistance` 做距离裁剪）。
 
