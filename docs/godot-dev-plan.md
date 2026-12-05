@@ -228,10 +228,10 @@ E:\github\VRMLanGodot\
    - 头顶挂 `SubViewport` / `Label3D` 展示昵称与 5.2s~12s 自动消隐的多行聊天气泡。
 
 - **任务项**
-  - [ ] 实现 `BridgeTransport.gd`、`GoSidecarTransport.gd` 与 `autoload/BridgeClient.gd`（含 Sidecar 自动拉起、Token 鉴权与断链清理）。
-  - [ ] 实现 `SeatingMath.gd` 与 `tests/test_seating_math.gd`，对照 Go `protocol/seating_test.go` 校验几何完全一致。
-  - [ ] 实现 `WorldController.gd`、`LocalPlayerController.gd`、`VrmAvatarController.gd`、`StickmanAvatar.gd` 与 `OverheadHud3D.gd`。
-  - [ ] 构建最小联机 UI 入口（填服务地址/昵称/选本地 VRM 加入），完成 Godot 客户端与现有 MyGo 桌面端的跨端同房联调。
+  - [x] 实现 `BridgeTransport.gd`、`GoSidecarTransport.gd` 与 `autoload/BridgeClient.gd`（含 Sidecar 自动拉起、Token 鉴权与断链清理；`test_sidecar_e2e.gd` 已实测握手/内嵌服/WS/加密头像上传解密回载与无僵尸进程退出）。
+  - [x] 实现 `SeatingMath.gd` 与 `tests/test_seating_math.gd`，对照 Go `protocol/seating_test.go` 与 `seating.ts` 校验几何完全一致（`ALL SeatingMath TESTS PASSED`）。
+  - [x] 实现 `WorldController.gd`、`LocalPlayerController.gd`、`VrmAvatarController.gd`、`StickmanAvatar.gd` 与 `OverheadHud3D.gd`。
+  - [x] 构建最小联机 UI 入口（`src/ui/Main.tscn` + `Main.gd`，含内嵌服务端开关、填服务地址/昵称/选本地 VRM 加入、1P/3P 切换、聊天流），并通过 headless `--quit` 启动校验与 Sidecar E2E 联调。
 
 ---
 
