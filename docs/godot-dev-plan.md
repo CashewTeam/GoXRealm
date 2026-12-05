@@ -267,9 +267,9 @@ E:\github\VRMLanGodot\
    - 读取 [`characterAnimations.json`](../src/client/desktop/frontend/src/vrm/animations/characterAnimations.json)，完整移植待机/走/跑/跳/滞空/落地缓冲/蹲下/趴下全身循环与 4 套手型微曲姿态，叠加 Smoothstep 状态平滑过渡与 60Hz SpringBone 插值。
 
 - **任务项**
-  - [ ] 完成大厅全部 `Control` 视图与弹窗，对接 `BridgeClient` 全量配置、模型库与内置服务端 REST API。
-  - [ ] 完成房内 HUD（`ESC`/`Tab`/`T` 状态机、房间/座位/世界/角色授权/表情调试与 `.vrma` 播控面板）。
-  - [ ] 实现 `CharacterAnimator.gd` 加载 `characterAnimations.json` 驱动全身与手指动画，完成与原 MyGo 桌面端的体验对齐验收。
+  - [x] 完成大厅全部 `Control` 视图与弹窗（`src/ui/UiTheme.gd` + `src/ui/lobby/LobbyView.gd`），对接 `BridgeClient` 全量配置、档案 CRUD、模型库（多选/重命名/重定位/移除）、收藏服务器 Ping、LAN 扫描与内置服务端启停/配置 API。
+  - [x] 完成房内 HUD（`src/ui/hud/InWorldHud.gd`，含 `ESC`/`Tab`/`T` 状态机、房间/座位/布局半径/世界切换/成员管理员授撤/表情滑块与 `.vrma` 播控/VAD&PTT 语音面板）。
+  - [x] 实现 `CharacterAnimator.gd`（加载 `characterAnimations.json` 驱动 10 态全身循环与 4 套手型 Smoothstep 过渡）与 `VrmaPlayer.gd`（3 个 VRMA 样本于 VRM 0.x/1.0 重定向通过），全套 8 个 Godot Headless 测试与 Go/WebUI 构建全绿通过。
 
 ---
 
