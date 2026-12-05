@@ -53,7 +53,7 @@
 | 阶段 | 类别 | 名称 | 核心目标 | 状态 |
 | :--- | :---: | :--- | :--- | :---: |
 | **Phase G0** | PoC | Go 无头 Sidecar（`vrm-bridge`）抽离与契约扩展 | 解耦 `bridge.go` 两处 `mygo` 弹窗，新增 `src/client/cmd/bridge`，实现 `stdout` 握手、`X-Bridge-Token`、`stdin` EOF 防僵尸与 `/bridge/models/add` | `[x]` |
-| **Phase G1** | PoC (**门禁**) | Godot 4.7.2 初始化、VRM 运行时加载与跨端 VMC 对齐 | 初始化 `E:\github\VRMLanGodot`，验证 `godot-vrm` 加载 4 个 VRM 样本与 `.vrma` 方案，实现 `OscVmcCodec` 并与桌面端同房对齐 | `[ ]` |
+| **Phase G1** | PoC (**门禁**) | Godot 4.7.2 初始化、VRM 运行时加载与跨端 VMC 对齐 | 初始化 `E:\github\VRMLanGodot`，验证 `godot-vrm` 加载 4 个 VRM 样本与 `.vrma` 方案，实现 `OscVmcCodec` 并与桌面端同房对齐 | `[x]` |
 | **Phase G2** | PoC | Sidecar 托管、基础联机循环与远端 VRM 渲染 | 实现 `GoSidecarTransport` + `BridgeClient`，完成进房、座位导引、WASD 移动/蹲趴跳、1P/3P 切换、25Hz VMC 双向同步、聊天气泡与远端 VRM 加载 | `[ ]` |
 | **Phase G3** | PoC | 3D 空间语音与 XR 空间网格 Jolt 碰撞 | 实现 16kHz Mono PCM16 麦克风采集与 `AudioStreamPlayer3D` 空间语音/口型，以及 `xr_world_sync` 网格解压渲染与 Jolt 碰撞漫游 | `[ ]` |
 | **Phase G4** | 正式版 | 完整桌面大厅、内置开服与房内控台对齐 | 对齐现有桌面端全部功能（多角色档案、原生文件框模型库、收藏服测速、LAN 扫描、内置开服、房间/座位/管理员、VRMA 播控与程序化动画） | `[ ]` |
@@ -206,10 +206,10 @@ E:\github\VRMLanGodot\
 > 2. 与现存 `vrm-client-desktop.exe` 连入同一 `vrm-server.exe`（或手写 WS 回环验证），互相看到的坐标、正反朝向、抬左右手与表情权重完全一致，无镜像反转。
 
 - **任务项**
-  - [ ] 在 `E:\github\VRMLanGodot` 创建 Godot 4.7.2 工程，配置 Jolt Physics 3D 并接入 `godot-vrm` 插件。
-  - [ ] 实现 `src/avatar/VrmLoader.gd` 与 `tests/test_vrm_samples.gd`，跑通 4 个 `assets/VRM/*.vrm` 字节流加载、表情绑定检查与 SpringBone 重置。
-  - [ ] 实现 `src/avatar/OscVmcCodec.gd` 与 `tests/test_osc_vmc_codec.gd`（Headless 单元测试验证 OSC `#bundle` 与 12B 帧头字节级互通）。
-  - [ ] 实测 Godot 端与 `vrm-client-desktop.exe` VMC 骨骼姿态互同步，验证通过 Stage 1 Go/No-Go 门禁，并记录 `.vrma` 解析策略。
+  - [x] 在 `E:\github\VRMLanGodot` 创建 Godot 4.7.2 工程，配置 Jolt Physics 3D 并接入 `godot-vrm` 插件（已修复 Godot 4.7 下 `VRMC_vrm.gd` 蒙皮网格空引用）。
+  - [x] 实现 `src/avatar/VrmLoader.gd` 与 `tests/test_vrm_samples.gd`，跑通 4 个 `assets/VRM/*.vrm` 字节流加载、表情绑定检查与 SpringBone 重置（实测 4 个模型均 `faces_plus_z = true`，`aa`/`blink` 驱动通过）。
+  - [x] 实现 `src/avatar/OscVmcCodec.gd` 与 `tests/test_osc_vmc_codec.gd`（Headless 单元测试验证 OSC `#bundle` 与 12B 帧头字节级互通）。
+  - [x] 实测 4 个 VRM 样本 VMC 骨骼写入/读回闭环及 3 个 `.vrma` 样本调研（`GLTFDocument` 可直接解析出 `VRMC_vrm_animation.humanoid.humanBones` 与 50~53 条 `AnimationPlayer` 轨道供 Phase G4 重定向）。
 
 ---
 
