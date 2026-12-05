@@ -1,3 +1,5 @@
+//go:build !headless_bridge
+
 package desktop
 
 import (
@@ -110,7 +112,7 @@ func Run(opts LaunchOptions) error {
 			},
 		})
 		if win != nil {
-			bridge.SetWindow(win)
+			bridge.SetFilePicker(&mygoFilePicker{win: win})
 			if page := win.Page(); page != nil {
 				page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
 					for _, perm := range req.Permissions {
@@ -127,4 +129,19 @@ func Run(opts LaunchOptions) error {
 	})
 
 	return mygo.App.Run()
+}
+
+type mygoFilePicker struct {
+	win *mygo.Window
+}
+
+func (p *mygoFilePicker) PickVRMFiles(title string, multiple bool) ([]string, error) {
+	return mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:   p.win,
+		Title:    title,
+		Multiple: multiple,
+		Filters: []mygo.FileFilter{
+			{Name: "VRM 模型 (*.vrm)", Extensions: []string{"vrm"}},
+		},
+	})
 }

@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,11 +20,16 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/egoist/mygo"
 
 	clientcore "vrmlanserver/src/client/core"
 	"vrmlanserver/src/shared/protocol"
 )
+
+// FilePicker abstracts native file dialog selection so localBridge can run both
+// inside the MyGo desktop UI shell and inside the headless vrm-bridge Sidecar.
+type FilePicker interface {
+	PickVRMFiles(title string, multiple bool) ([]string, error)
+}
 
 type botAutoConnect struct {
 	ServerAddr string `json:"serverAddr"`
@@ -34,10 +40,13 @@ type botAutoConnect struct {
 type bridgeOptions struct {
 	ConfigPath      string
 	BotConfigPath   string
-	Edition         string // "", "desktop", or "bot"
+	Edition         string // "", "desktop", "bot", or "sidecar"
 	StartInBotMode  bool
 	APIAddrOverride string
 	AutoConnect     *botAutoConnect
+	ListenAddr      string
+	AuthToken       string
+	FilePicker      FilePicker
 }
 
 type rpcResponse struct {
@@ -66,8 +75,10 @@ type localBridge struct {
 	embedded   *embeddedServerHost
 	edition    string
 
-	winMu sync.Mutex
-	win   *mygo.Window
+	pickerMu   sync.RWMutex
+	filePicker FilePicker
+	listenAddr string
+	authToken  string
 
 	cfgMu      sync.Mutex
 	activeUUID string // per-window selected profile UUID (allows dual-window testing with 2 profiles!)
@@ -220,6 +231,9 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		rpcPending:         make(map[string]chan rpcResponse),
 		activeUUID:         store.ActiveUUID,
 		wsConns:            make(map[*bridgeWS]struct{}),
+		filePicker:         opts.FilePicker,
+		listenAddr:         strings.TrimSpace(opts.ListenAddr),
+		authToken:          strings.TrimSpace(opts.AuthToken),
 	}
 	b.botGateway = newBotAPIGateway(b)
 	b.botASR = newBotASRManager(
@@ -474,20 +488,24 @@ func (b *localBridge) localTransform() (protocol.Transform, bool) {
 	return protocol.DefaultTransform(), false
 }
 
-func (b *localBridge) SetWindow(w *mygo.Window) {
-	b.winMu.Lock()
-	b.win = w
-	b.winMu.Unlock()
+func (b *localBridge) SetFilePicker(p FilePicker) {
+	b.pickerMu.Lock()
+	b.filePicker = p
+	b.pickerMu.Unlock()
 }
 
-func (b *localBridge) getWindow() *mygo.Window {
-	b.winMu.Lock()
-	defer b.winMu.Unlock()
-	return b.win
+func (b *localBridge) getFilePicker() FilePicker {
+	b.pickerMu.RLock()
+	defer b.pickerMu.RUnlock()
+	return b.filePicker
 }
 
 func (b *localBridge) Start() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	listenAddr := b.listenAddr
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return "", err
 	}
@@ -504,6 +522,7 @@ func (b *localBridge) Start() (string, error) {
 
 	mux.HandleFunc("GET /bridge/models", b.handleModelsGet)
 	mux.HandleFunc("POST /bridge/models/pick", b.handleModelsPick)
+	mux.HandleFunc("POST /bridge/models/add", b.handleModelsAdd)
 	mux.HandleFunc("POST /bridge/models/import", b.handleModelImport)
 	mux.HandleFunc("PUT /bridge/models/{id}", b.handleModelRename)
 	mux.HandleFunc("POST /bridge/models/{id}/relocate", b.handleModelRelocate)
@@ -537,6 +556,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
 	mux.HandleFunc("POST /bridge/rooms/layout", b.handleRoomLayoutUpdate)
 	mux.HandleFunc("POST /bridge/rooms/world", b.handleRoomWorldUpdate)
+	mux.HandleFunc("POST /bridge/xr/world-sync", b.handleXRWorldSync)
 	mux.HandleFunc("POST /bridge/world/subscribe", b.handleWorldSubscribe)
 	mux.HandleFunc("POST /bridge/players/role", b.handlePlayerRoleUpdate)
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
@@ -547,7 +567,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("/bridge/ws", b.handleWS)
 
 	srv := &http.Server{
-		Handler:           withLoopbackCORS(mux),
+		Handler:           withLoopbackCORS(b.withAuthToken(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -559,7 +579,7 @@ func (b *localBridge) Start() (string, error) {
 
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Printf("local bridge stopped: %v\n", err)
+			fmt.Fprintf(os.Stderr, "local bridge stopped: %v\n", err)
 		}
 	}()
 
@@ -965,15 +985,14 @@ func (b *localBridge) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *localBridge) handleModelsPick(w http.ResponseWriter, r *http.Request) {
-	const maxModelBytes = 100 * 1024 * 1024
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:   b.getWindow(),
-		Title:    "选择 VRM 模型添加到模型库（保留原位置不复制）",
-		Multiple: true,
-		Filters: []mygo.FileFilter{
-			{Name: "VRM 模型 (*.vrm)", Extensions: []string{"vrm"}},
-		},
-	})
+	picker := b.getFilePicker()
+	if picker == nil {
+		writeBridgeJSON(w, http.StatusNotImplemented, map[string]string{
+			"error": "native file picker unavailable in headless bridge mode",
+		})
+		return
+	}
+	paths, err := picker.PickVRMFiles("选择 VRM 模型添加到模型库（保留原位置不复制）", true)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -989,13 +1008,36 @@ func (b *localBridge) handleModelsPick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resp := b.addModelPaths(paths)
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleModelsAdd(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Paths) == 0 {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "paths is required"})
+		return
+	}
+	resp := b.addModelPaths(req.Paths)
+	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) addModelPaths(paths []string) map[string]any {
+	const maxModelBytes = 100 * 1024 * 1024
+
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
 	addedCount := 0
 	var skipped []string
 	cache := b.client.AvatarCache()
 
-	for _, p := range paths {
+	for _, rawPath := range paths {
+		p := strings.TrimSpace(rawPath)
+		if p == "" {
+			continue
+		}
 		info, statErr := os.Stat(p)
 		if statErr != nil || info.IsDir() {
 			skipped = append(skipped, filepath.Base(p)+": 无法读取文件")
@@ -1033,7 +1075,7 @@ func (b *localBridge) handleModelsPick(w http.ResponseWriter, r *http.Request) {
 	if len(skipped) > 0 {
 		resp["skipped"] = skipped
 	}
-	writeBridgeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 func (b *localBridge) handleModelImport(w http.ResponseWriter, r *http.Request) {
@@ -1099,29 +1141,42 @@ func (b *localBridge) handleModelRename(w http.ResponseWriter, r *http.Request) 
 func (b *localBridge) handleModelRelocate(w http.ResponseWriter, r *http.Request) {
 	const maxModelBytes = 100 * 1024 * 1024
 	id := protocol.NormalizeUUID(r.PathValue("id"))
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:   b.getWindow(),
-		Title:    "重新定位本地 VRM 模型文件",
-		Multiple: false,
-		Filters: []mygo.FileFilter{
-			{Name: "VRM 模型 (*.vrm)", Extensions: []string{"vrm"}},
-		},
-	})
-	if err != nil {
-		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+
+	var req struct {
+		Path string `json:"path"`
 	}
-	if len(paths) == 0 {
-		b.cfgMu.Lock()
-		store := b.loadStoreLocked()
-		resp := b.buildStoreResponseLocked(store)
-		b.cfgMu.Unlock()
-		resp["canceled"] = true
-		writeBridgeJSON(w, http.StatusOK, resp)
-		return
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
 	}
 
-	p := paths[0]
+	p := strings.TrimSpace(req.Path)
+	if p == "" {
+		picker := b.getFilePicker()
+		if picker == nil {
+			writeBridgeJSON(w, http.StatusNotImplemented, map[string]string{
+				"error": "path is required in headless bridge mode",
+			})
+			return
+		}
+		paths, err := picker.PickVRMFiles("重新定位本地 VRM 模型文件", false)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(paths) == 0 {
+			b.cfgMu.Lock()
+			store := b.loadStoreLocked()
+			resp := b.buildStoreResponseLocked(store)
+			b.cfgMu.Unlock()
+			resp["canceled"] = true
+			writeBridgeJSON(w, http.StatusOK, resp)
+			return
+		}
+		p = paths[0]
+	}
 	info, statErr := os.Stat(p)
 	if statErr != nil || info.IsDir() {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法读取所选文件"})
@@ -1489,6 +1544,7 @@ type connectRequest struct {
 	UUID       string  `json:"uuid,omitempty"`
 	Password   string  `json:"password,omitempty"`
 	RoomID     *uint32 `json:"roomId,omitempty"`
+	ClientType *int    `json:"clientType,omitempty"`
 }
 
 func (b *localBridge) isBotActive() bool {
@@ -1957,6 +2013,12 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		roomID = *req.RoomID
 	}
 	clientType := b.effectiveClientType()
+	if req.ClientType != nil && !b.isBotActive() {
+		ct := protocol.ClientType(*req.ClientType)
+		if ct == protocol.ClientTypeXR || ct == protocol.ClientTypeDesktop {
+			clientType = ct
+		}
+	}
 
 	welcome, err := b.client.Connect(r.Context(), clientcore.ConnectOptions{
 		ServerAddr: profile.LastServerAddr,
@@ -2070,6 +2132,19 @@ func (b *localBridge) handleRoomWorldUpdate(w http.ResponseWriter, r *http.Reque
 	}
 	if err := b.client.UpdateRoomWorld(req.Action, req.WorldType, req.WorldAssetHash); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleXRWorldSync(w http.ResponseWriter, r *http.Request) {
+	var req protocol.XRWorldSyncData
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid xr_world_sync body"})
+		return
+	}
+	if err := b.client.SendXRWorldSync(req); err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -2314,11 +2389,29 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (b *localBridge) withAuthToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b.authToken == "" || r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+		provided := strings.TrimSpace(r.Header.Get("X-Bridge-Token"))
+		if provided == "" {
+			provided = strings.TrimSpace(r.URL.Query().Get("token"))
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(b.authToken)) != 1 {
+			writeBridgeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func withLoopbackCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
