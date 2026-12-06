@@ -26,15 +26,15 @@
 | **系统默认 `JAVA_HOME`** | `C:\Program Files\Microsoft\jdk-25.0.3.9-hotspot` | **JDK 25 与 PICO Gradle 8.10.2 / AGP 8.8.0 及 `gomobile`（`-source/-target 1.8`）不兼容**，构建前需切换为 JDK 21 |
 | **可用 JDK 21（推荐）** | `C:\Program Files\Microsoft\jdk-21.0.11.10-hotspot` | Microsoft OpenJDK `21.0.11+10-LTS`（Android 构建与 `gomobile bind` 均推荐） |
 | **Android Studio 自带 JBR** | `D:\Program Files\Android\Android Studio\jbr` | OpenJDK `21.0.8`（Android Studio 内置 Gradle JDK 可直接使用） |
-| **Android SDK (`ANDROID_HOME`)** | `E:\AndroidSDK` | 已装 `platforms/android-34`、`android-35`、`android-36`，`build-tools/35.0.0`、`36.1.0` 等 |
+| **Android SDK (`ANDROID_HOME`)** | `E:\AndroidSDK` | 已装 `platforms/android-34`、`android-35`、`android-36`、`android-37.0`，`build-tools/35.0.0`、`36.1.0`、`37.0.0` 等 |
 | **Android NDK** | `E:\AndroidSDK\ndk\28.0.13004108`、`E:\AndroidSDK\ndk\28.2.13676358` | `scripts\build-android.ps1` 会自动选取最新版本用于 `gomobile bind` |
-| **PICO SDK 根目录 (`PICO_HOME`)** | `E:\AndroidSDK\PICO` | 包含 `6.0` / `6.1` / `6.2` |
-| **PICO OS 6 v6.2 工具链** | `E:\AndroidSDK\PICO\6.2` | Spatial Editor `6.2.7`、`PICO Emulator 6.2.1`、`PICO Agent Vault 6.2.1`、`PICO Spatial SDK Templates 6.2.0` |
-| **Spatial Editor 6.2.7** | `E:\AndroidSDK\PICO\6.2\editor\SpatialEditor\Spatial Editor.exe` | PICO 3D 资产工程位于 `E:\github\VRMLanPICO\editor-asset\src\main\res3d\SpatialPackContent` |
-| **PICO 模拟器 6.2.1** | `E:\AndroidSDK\PICO\6.2\emulator\emulator.exe` | AVD 目录：`C:\Users\Con11\.pico\avd`（若尚未创建 AVD，需先新建） |
+| **PICO SDK 根目录 (`PICO_HOME`)** | `E:\AndroidSDK\PICO` | 包含 `6.0` / `6.1` / `6.2` / `6.3`（当前工具链、知识库与工程均已迁移至 `6.3`；`6.2` 仅保留历史 `agent-vault` 与 `templates`） |
+| **PICO OS 6 v6.3 工具链** | `E:\AndroidSDK\PICO\6.3` | Spatial Editor `6.3.8`、PICO Emulator `6.3.0`、PICO Agent Vault `6.3.0`（`agent-vault/spatial`） |
+| **Spatial Editor 6.3.8** | `E:\AndroidSDK\PICO\6.3\editor\Spatial Editor.exe` | 相比 6.2 取消了 `SpatialEditor\` 子目录；PICO 3D 资产工程位于 `E:\github\VRMLanPICO\editor-asset\src\main\res3d\SpatialPackContent` |
+| **PICO 模拟器 6.3.0** | `E:\AndroidSDK\PICO\6.3\emulator\swan_rls_spaceos_K_pico_emulator_win64_20261130\emulator.exe` | 已创建托管 AVD `Pico_Emulator_6_3`（`C:\Users\Con11\.pico\avd`），另自带内置 `Pico` AVD 与 `start-emulator.bat` |
 | **Android Studio** | `D:\Program Files\Android\Android Studio` | — |
 | **VS Code** | `C:\Users\Con11\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd` | 建议从带对应环境变量的终端启动 |
-| **`pico-cli`** | `C:\Users\Con11\AppData\Roaming\npm\pico-cli.ps1` | 版本 `0.6.1`（Node `v24.15.0`），配置：`C:\Users\Con11\.pico\.pico-env.json` |
+| **`pico-cli`** | `C:\Users\Con11\AppData\Roaming\npm\pico-cli.ps1` | 版本 `0.6.1`（Node `v24.15.0`），配置：`C:\Users\Con11\.pico\.pico-env.json`（已同步为 `"version": "6.3"`、`"agentVaultWorkspace": "6.3/agent-vault/spatial"`） |
 | **ADB 工具** | `D:\AI\ADB\adb.exe`（v36.0.0） / `E:\AndroidSDK\platform-tools\adb.exe`（v37.0.1） | **注意版本混用**：`PATH` 中前者优先，若提示 `adb server version doesn't match`，先 `adb kill-server` 或统一使用 `E:\AndroidSDK\platform-tools\adb.exe` |
 | **Git / Git LFS** | `D:\Program Files\Git\cmd\git.exe`（`2.54.0.windows.1`） / `git-lfs/3.7.1` | 仓库版本管理 |
 | **Python / Node / Bun** | Python `3.12.10` · Node `v24.15.0` · Bun `1.4.5` | Python 见 `examples\bot_agent_demo.py`；Bun 仅用于已归档的旧 WebUI 前端维护 |
@@ -115,7 +115,7 @@ Set-Location E:\github\VRMLanGodot
 # 4. 主场景无头加载冒烟验证
 & $godotCon --headless --path . res://src/ui/Main.tscn --quit
 
-# 5. 运行全部 12 个 Godot Headless 测试脚本
+# 5. 运行全部 15 个 Godot Headless 测试脚本
 Get-ChildItem "tests\test_*.gd" | ForEach-Object {
     Write-Host "==> Running $($_.Name)" -ForegroundColor Cyan
     & $godotCon --headless --path . --script ("res://tests/" + $_.Name)
@@ -138,6 +138,8 @@ Set-Location E:\github\VRMLanPICO
 ```
 
 > 若使用 Android Studio 打开 `E:\github\VRMLanPICO`：请在 `Settings -> Build, Execution, Deployment -> Build Tools -> Gradle -> Gradle JDK` 中选择 `jbr-21` 或 `Microsoft OpenJDK 21.0.11`。
+>
+> **6.3 SDK 与扁平编辑器目录说明**：`VRMLanPICO` 已升级至 Spatial SDK `6.3.4`（`gradle\libs.versions.toml` `spatialBom = "6.3.4"`，`editor-asset\build.gradle` `com.pico.spatial.tools` `6.3.0` / `spatialToolsVersion = 6.3`）。由于 `com.pico.spatial.tools:6.3.0` 通过 `PICO_HOME` 查找时仍默认拼接 `6.3/editor/SpatialEditor`，而 Windows 版 Spatial Editor `6.3.8` 将 `Spatial Editor.exe` 与 `spatialbundle.exe` 直接放在 `6.3\editor\` 下，已在 `editor-asset\build.gradle` 中通过 `spatialEditorDirectory` 自动回退到扁平目录，无需手动新建符号链接。
 
 ### 4.2 代码格式化、单元测试与编译 APK（PowerShell）
 
@@ -184,15 +186,20 @@ adb logcat -s VRMLanPICO:I AndroidRuntime:E
 adb shell pm grant com.cashewteam.vrmlanpico com.picovr.permission.SPATIAL_DATA
 ```
 
-### 4.5 PICO 6.2 模拟器与真机连接
+### 4.5 PICO 6.3 模拟器与真机连接
 
-1. **模拟器（PICO Emulator 6.2.1）**：可通过 Android Studio PICO 插件 Device Manager 创建基于 `E:\AndroidSDK\PICO\6.2` 的 PICO OS 6 模拟器并启动，或使用 CLI：
+1. **模拟器（PICO Emulator 6.3.0）**：已创建托管 AVD `Pico_Emulator_6_3`（`C:\Users\Con11\.pico\avd`），且工程根目录 `VRMLanPICO\start-emulator.bat` 已同步迁移至 `6.3`，支持以下启动方式：
    ```powershell
-   pico-cli emulator --help
-   & "E:\AndroidSDK\PICO\6.2\emulator\emulator.exe" -list-avds
-   & "E:\AndroidSDK\PICO\6.2\emulator\emulator.exe" -avd <AVD名称>
+   # 方式 A：使用工程脚本启动（自动优先选用 Pico_Emulator_6_3，缺失时回退内置 Pico）
+   E:\github\VRMLanPICO\start-emulator.bat
+   E:\github\VRMLanPICO\start-emulator.bat --run   # 启动后自动安装 APK、授权并启动
+
+   # 方式 B：使用 pico-cli 检查与启动托管 AVD
+   pico-cli emulator doctor
+   pico-cli emulator list
+   pico-cli emulator start --avd Pico_Emulator_6_3
    ```
-   > 提示：若在模拟器画面中遇到渲染或黑屏问题，可尝试追加 `-gpu angle_indirect` 参数；此外，`adb screencap` 仅截取普通 2D 视图，空间 3D 效果请直接在模拟器窗口观察。
+   > **环境变量避坑**：当系统已设置 `ANDROID_HOME` / `ANDROID_SDK_ROOT` 为 `E:\AndroidSDK` 时，直接运行 `6.3\emulator\...\emulator.exe` 会触发 `PANIC: Broken AVD system path. Check your ANDROID_SDK_ROOT value [E:\AndroidSDK]!`。`VRMLanPICO\start-emulator.bat`（以及官方 `6.3` 包自带 `start-emulator.bat`）会在解析完 `adb.exe` 后自动清空宿主 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、`ANDROID_SDK_HOME`、`USER_HOME`（托管 AVD 仅保留 `ANDROID_AVD_HOME`），并设置 `ANGLE_DEFAULT_PLATFORM=vulkan` 与 `VULKAN_SEQ_NO_CHECK=1`；若遇到渲染或黑屏问题可调整 `-gpu angle_indirect`。此外，`adb screencap` 仅截取普通 2D 视图，空间 3D 效果请直接在模拟器窗口观察。
 
 2. **真机 USB / 无线 ADB 连接**：
    ```powershell
@@ -205,11 +212,11 @@ adb shell pm grant com.cashewteam.vrmlanpico com.picovr.permission.SPATIAL_DATA
    adb connect <头显IP>:5555
    ```
 
-### 4.6 修改 3D 资产（Spatial Editor 6.2.7）
+### 4.6 修改 3D 资产（Spatial Editor 6.3.8）
 
 如果需要调整 PICO 端特效或 3D 资源，用 Windows 版 Spatial Editor 打开：
 
-- 启动程序：`E:\AndroidSDK\PICO\6.2\editor\SpatialEditor\Spatial Editor.exe`
+- 启动程序：`E:\AndroidSDK\PICO\6.3\editor\Spatial Editor.exe`（6.3 起不再置于 `SpatialEditor\` 子目录下）
 - 打开工程：`E:\github\VRMLanPICO\editor-asset\src\main\res3d\SpatialPackContent`
 
 保存后再执行 `.\gradlew.bat :app:assembleDebug --no-daemon` 重新打包即可。
@@ -220,6 +227,6 @@ adb shell pm grant com.cashewteam.vrmlanpico com.picovr.permission.SPATIAL_DATA
 |---|---|---|
 | Shell 与包装脚本 | `zsh` + `./gradlew` + `Agent/scripts/*.sh` | `pwsh` + `.\gradlew.bat` |
 | JDK 位置 | `/Volumes/Wine/Android/PICO/jdk/current` | 系统默认 JDK 25，PICO/AAR 构建需切换 `C:\Program Files\Microsoft\jdk-21.0.11.10-hotspot` |
-| Android / PICO SDK | `/Volumes/Wine/Android/PICO/sdk/6.2` | `E:\AndroidSDK` 与 `E:\AndroidSDK\PICO\6.2` |
-| Spatial Editor / Emulator | `.app` 包与 Mac `.sh` 启动脚本 | `Spatial Editor.exe` 与 `emulator.exe` |
+| Android / PICO SDK | `/Volumes/Wine/Android/PICO/sdk/6.2` | `E:\AndroidSDK` 与 `E:\AndroidSDK\PICO\6.3`（`6.2` 仅保留 `agent-vault`/`templates`） |
+| Spatial Editor / Emulator | `.app` 包与 Mac `.sh` 启动脚本 | `Spatial Editor.exe` 与 `start-emulator.bat` / `emulator.exe` |
 | 平台差异注意事项 | 大小写不敏感的 Wine 卷 | 路径分隔符 `\`、PowerShell `$env:` 语法、`PATH` 中双 `adb.exe` 版本注意 |
