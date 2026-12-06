@@ -489,6 +489,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		return protocol.RoomSwitchedData{}, err
 	}
 	player.SetRoomID(targetRoomID)
+	player.SetWorldSubscribed(false)
 
 	if oldRoom != nil {
 		_, _, worldEv := oldRoom.RemoveAndCheckWorldOwner(playerID)
@@ -917,6 +918,20 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.events.Publish(LevelWarn, "world", fmt.Sprintf("room #%d xr_world_sync dropped chunks (invalid=%d, capacity=%d, cached=%d/%d)",
 				room.ID, stats.DroppedInvalid, stats.DroppedCapacity, stats.CachedCount, protocol.MaxXRMeshChunksPerRoom))
 		}
+		if stats.BroadcastFullSnapshot {
+			_, rev, epoch, meshes := room.SnapshotXRWorldWithEpoch()
+			batches := protocol.BuildXRMeshSyncBatches(room.ID, rev, meshes, protocol.MaxXRWorldSyncBatchBytes)
+			targets := room.SubscribedTargets(player.ID)
+			for i := range batches {
+				batches[i].WorldEpoch = epoch
+				if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batches[i]); err == nil {
+					for _, target := range targets {
+						s.sendText(target, out)
+					}
+				}
+			}
+			return
+		}
 		if len(normalized.MeshUpserts) == 0 && len(normalized.MeshRemoved) == 0 && !normalized.Reset {
 			return
 		}
@@ -941,11 +956,12 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		room.worldSyncMu.Lock()
 		defer room.worldSyncMu.Unlock()
 		player.SetWorldSubscribed(true)
-		wt, rev, meshes := room.SnapshotXRWorld()
+		wt, rev, epoch, meshes := room.SnapshotXRWorldWithEpoch()
 		if wt == protocol.WorldTypeXR && len(meshes) > 0 {
 			batches := protocol.BuildXRMeshSyncBatches(room.ID, rev, meshes, protocol.MaxXRWorldSyncBatchBytes)
-			for _, batch := range batches {
-				if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batch); err == nil {
+			for i := range batches {
+				batches[i].WorldEpoch = epoch
+				if out, err := protocol.MarshalEnvelope(protocol.TypeXRWorldSync, 0, batches[i]); err == nil {
 					s.sendText(player, out)
 				}
 			}

@@ -197,6 +197,9 @@ func TestBuildXRMeshSyncBatches(t *testing.T) {
 		if b.RoomID != 5 || b.Revision != 11 {
 			t.Fatalf("batch %d metadata mismatch: %+v", i, b)
 		}
+		if b.BatchIndex != i || b.BatchCount != len(batches) || b.TotalChunks != len(chunks) {
+			t.Fatalf("batch %d staging metadata mismatch: %+v", i, b)
+		}
 		if (i == 0 && !b.Reset) || (i > 0 && b.Reset) {
 			t.Fatalf("unexpected Reset=%v at batch %d", b.Reset, i)
 		}

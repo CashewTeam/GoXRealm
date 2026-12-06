@@ -25,18 +25,23 @@ type Room struct {
 	MaxPlayers int
 	Key        []byte
 
-	mu             sync.RWMutex
-	layoutType     protocol.RoomLayoutType
-	roundRadius    float32
-	worldType      protocol.RoomWorldType
-	worldOwnerID   uint32
-	worldOwnerName string
-	worldAssetHash string
-	worldRevision  uint64
-	xrMeshes       map[string]protocol.XRMeshChunkData
-	worldSyncMu    sync.Mutex // serializes XR mesh mutations, snapshots, and outbound batch ordering
-	players        map[uint32]*Player
-	seats          map[int]uint32 // 1-based SeatIndex -> PlayerID
+	mu                     sync.RWMutex
+	layoutType             protocol.RoomLayoutType
+	roundRadius            float32
+	worldType              protocol.RoomWorldType
+	worldEpoch             uint64
+	worldOwnerID           uint32
+	worldOwnerName         string
+	worldAssetHash         string
+	worldRevision          uint64
+	xrMeshes               map[string]protocol.XRMeshChunkData
+	pendingResetRevision   uint64
+	pendingResetBatchCount int
+	pendingResetReceived   map[int]bool
+	pendingResetMeshes     map[string]protocol.XRMeshChunkData
+	worldSyncMu            sync.Mutex // serializes XR mesh mutations, snapshots, and outbound batch ordering
+	players                map[uint32]*Player
+	seats                  map[int]uint32 // 1-based SeatIndex -> PlayerID
 }
 
 func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType ...protocol.RoomWorldType) *Room {
@@ -228,6 +233,7 @@ func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) prot
 	return protocol.RoomWorldUpdatedData{
 		RoomID:             r.ID,
 		WorldType:          r.worldType,
+		WorldEpoch:         r.worldEpoch,
 		WorldOwnerPlayerID: r.worldOwnerID,
 		WorldOwnerName:     r.worldOwnerName,
 		WorldAssetHash:     r.worldAssetHash,
@@ -235,14 +241,23 @@ func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) prot
 	}
 }
 
+func (r *Room) clearPendingResetLocked() {
+	r.pendingResetRevision = 0
+	r.pendingResetBatchCount = 0
+	r.pendingResetReceived = nil
+	r.pendingResetMeshes = nil
+}
+
 func (r *Room) SetWorldType(wt protocol.RoomWorldType, assetHash string) protocol.RoomWorldUpdatedData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	normalized := protocol.NormalizeRoomWorldType(wt)
 	r.worldType = normalized
+	r.worldEpoch++
 	r.worldOwnerID = 0
 	r.worldOwnerName = ""
 	r.worldRevision = 0
+	r.clearPendingResetLocked()
 	if normalized == protocol.WorldTypeUSD {
 		r.worldAssetHash = strings.TrimSpace(assetHash)
 	} else {
@@ -258,10 +273,13 @@ func (r *Room) TakeoverXRWorld(p *Player) protocol.RoomWorldUpdatedData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.worldType = protocol.WorldTypeXR
+	r.worldEpoch++
 	r.worldOwnerID = p.ID
 	r.worldOwnerName = p.Name
 	r.worldAssetHash = ""
 	r.worldRevision = 0
+	r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
+	r.clearPendingResetLocked()
 	return r.worldStateEventLocked(nil)
 }
 
@@ -277,6 +295,7 @@ func (r *Room) ReleaseXRWorld(playerID uint32, force bool) (protocol.RoomWorldUp
 	}
 	r.worldOwnerID = 0
 	r.worldOwnerName = ""
+	r.clearPendingResetLocked()
 	return r.worldStateEventLocked(nil), true
 }
 
@@ -284,11 +303,13 @@ func (r *Room) ResetWorldState() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.worldType = protocol.WorldTypeDefault
+	r.worldEpoch++
 	r.worldOwnerID = 0
 	r.worldOwnerName = ""
 	r.worldAssetHash = ""
 	r.worldRevision = 0
 	r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
+	r.clearPendingResetLocked()
 }
 
 func cleanTrimmedIDs[V any](ids []string, target map[string]V) []string {
@@ -308,14 +329,36 @@ func cleanTrimmedIDs[V any](ids []string, target map[string]V) []string {
 }
 
 type XRWorldSyncApplyStats struct {
-	DroppedInvalid  int
-	DroppedCapacity int
-	CachedCount     int
+	DroppedInvalid        int
+	DroppedCapacity       int
+	CachedCount           int
+	BroadcastFullSnapshot bool
 }
 
 func (r *Room) ApplyXRWorldSync(ownerID uint32, sync protocol.XRWorldSyncData) (protocol.XRWorldSyncData, bool) {
 	out, accepted, _ := r.ApplyXRWorldSyncWithStats(ownerID, sync)
 	return out, accepted
+}
+
+func sanitizeIntoMeshMap(upserts []protocol.XRMeshChunkData, target map[string]protocol.XRMeshChunkData, stats *XRWorldSyncApplyStats) []protocol.XRMeshChunkData {
+	if len(upserts) == 0 {
+		return nil
+	}
+	cleaned := make([]protocol.XRMeshChunkData, 0, len(upserts))
+	for _, raw := range upserts {
+		chunk, ok := protocol.SanitizeXRMeshChunk(raw)
+		if !ok {
+			stats.DroppedInvalid++
+			continue
+		}
+		if _, exists := target[chunk.ID]; !exists && len(target) >= protocol.MaxXRMeshChunksPerRoom {
+			stats.DroppedCapacity++
+			continue
+		}
+		target[chunk.ID] = chunk
+		cleaned = append(cleaned, chunk)
+	}
+	return cleaned
 }
 
 func (r *Room) ApplyXRWorldSyncWithStats(ownerID uint32, sync protocol.XRWorldSyncData) (protocol.XRWorldSyncData, bool, XRWorldSyncApplyStats) {
@@ -325,9 +368,58 @@ func (r *Room) ApplyXRWorldSyncWithStats(ownerID uint32, sync protocol.XRWorldSy
 	if r.worldType != protocol.WorldTypeXR || r.worldOwnerID == 0 || r.worldOwnerID != ownerID {
 		return protocol.XRWorldSyncData{}, false, stats
 	}
+
+	// Stage multi-batch reset uploads off to the side until every batch arrives so subscribers
+	// never observe a partial snapshot mid-upload.
+	if sync.BatchCount > 1 {
+		if sync.Reset && sync.BatchIndex == 0 {
+			if sync.Revision > 0 && sync.Revision < r.worldRevision {
+				return protocol.XRWorldSyncData{}, false, stats
+			}
+			rev := sync.Revision
+			if rev == 0 {
+				rev = r.worldRevision + 1
+			}
+			r.pendingResetRevision = rev
+			r.pendingResetBatchCount = sync.BatchCount
+			r.pendingResetReceived = make(map[int]bool, sync.BatchCount)
+			r.pendingResetMeshes = make(map[string]protocol.XRMeshChunkData, len(sync.MeshUpserts))
+			cleanTrimmedIDs(sync.MeshRemoved, r.pendingResetMeshes)
+			sanitizeIntoMeshMap(sync.MeshUpserts, r.pendingResetMeshes, &stats)
+			r.pendingResetReceived[0] = true
+			stats.CachedCount = len(r.xrMeshes)
+			return protocol.XRWorldSyncData{}, true, stats
+		}
+		if r.pendingResetBatchCount > 1 &&
+			sync.BatchIndex >= 0 &&
+			sync.BatchIndex < r.pendingResetBatchCount &&
+			(sync.Revision == 0 || sync.Revision == r.pendingResetRevision) {
+			cleanTrimmedIDs(sync.MeshRemoved, r.pendingResetMeshes)
+			sanitizeIntoMeshMap(sync.MeshUpserts, r.pendingResetMeshes, &stats)
+			r.pendingResetReceived[sync.BatchIndex] = true
+			if len(r.pendingResetReceived) < r.pendingResetBatchCount {
+				stats.CachedCount = len(r.xrMeshes)
+				return protocol.XRWorldSyncData{}, true, stats
+			}
+			r.xrMeshes = r.pendingResetMeshes
+			r.worldRevision = r.pendingResetRevision
+			r.clearPendingResetLocked()
+			stats.CachedCount = len(r.xrMeshes)
+			stats.BroadcastFullSnapshot = true
+			return protocol.XRWorldSyncData{
+				RoomID:      r.ID,
+				Revision:    r.worldRevision,
+				WorldEpoch:  r.worldEpoch,
+				Reset:       true,
+				TotalChunks: len(r.xrMeshes),
+			}, true, stats
+		}
+	}
+
 	if sync.Revision > 0 && sync.Revision < r.worldRevision {
 		return protocol.XRWorldSyncData{}, false, stats
 	}
+	r.clearPendingResetLocked()
 	if sync.Revision > 0 {
 		r.worldRevision = sync.Revision
 	} else {
@@ -339,41 +431,34 @@ func (r *Room) ApplyXRWorldSyncWithStats(ownerID uint32, sync protocol.XRWorldSy
 		r.xrMeshes = make(map[string]protocol.XRMeshChunkData, len(sync.MeshUpserts))
 	}
 	cleanedRemoved := cleanTrimmedIDs(sync.MeshRemoved, r.xrMeshes)
-	var cleanedUpserts []protocol.XRMeshChunkData
-	if len(sync.MeshUpserts) > 0 {
-		cleanedUpserts = make([]protocol.XRMeshChunkData, 0, len(sync.MeshUpserts))
-		for _, raw := range sync.MeshUpserts {
-			chunk, ok := protocol.SanitizeXRMeshChunk(raw)
-			if !ok {
-				stats.DroppedInvalid++
-				continue
-			}
-			if _, exists := r.xrMeshes[chunk.ID]; !exists && len(r.xrMeshes) >= protocol.MaxXRMeshChunksPerRoom {
-				stats.DroppedCapacity++
-				continue
-			}
-			r.xrMeshes[chunk.ID] = chunk
-			cleanedUpserts = append(cleanedUpserts, chunk)
-		}
-	}
+	cleanedUpserts := sanitizeIntoMeshMap(sync.MeshUpserts, r.xrMeshes, &stats)
 	stats.CachedCount = len(r.xrMeshes)
 	return protocol.XRWorldSyncData{
 		RoomID:      r.ID,
 		Revision:    sync.Revision,
+		WorldEpoch:  r.worldEpoch,
 		Reset:       sync.Reset,
+		BatchIndex:  0,
+		BatchCount:  1,
+		TotalChunks: len(r.xrMeshes),
 		MeshUpserts: cleanedUpserts,
 		MeshRemoved: cleanedRemoved,
 	}, true, stats
 }
 
 func (r *Room) SnapshotXRWorld() (protocol.RoomWorldType, uint64, []protocol.XRMeshChunkData) {
+	wt, rev, _, meshes := r.SnapshotXRWorldWithEpoch()
+	return wt, rev, meshes
+}
+
+func (r *Room) SnapshotXRWorldWithEpoch() (protocol.RoomWorldType, uint64, uint64, []protocol.XRMeshChunkData) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	meshes := make([]protocol.XRMeshChunkData, 0, len(r.xrMeshes))
 	for _, m := range r.xrMeshes {
 		meshes = append(meshes, m)
 	}
-	return r.worldType, r.worldRevision, meshes
+	return r.worldType, r.worldRevision, r.worldEpoch, meshes
 }
 
 func (r *Room) SubscribedTargets(excludeID uint32) []*Player {

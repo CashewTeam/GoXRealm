@@ -320,7 +320,7 @@ func buildSyncBatches[T any](
 // BuildXRMeshSyncBatches splits XR mesh chunks into envelope batches within maxBatchBytes.
 // Batch 0 carries Reset=true and subsequent batches carry Reset=false.
 func BuildXRMeshSyncBatches(roomID uint32, revision uint64, chunks []XRMeshChunkData, maxBatchBytes int) []XRWorldSyncData {
-	return buildSyncBatches(
+	batches := buildSyncBatches(
 		chunks,
 		func(c XRMeshChunkData) string { return c.ID },
 		func(reset bool, slice []XRMeshChunkData) XRWorldSyncData {
@@ -338,4 +338,12 @@ func BuildXRMeshSyncBatches(roomID uint32, revision uint64, chunks []XRMeshChunk
 		},
 		maxBatchBytes,
 	)
+	totalChunks := len(chunks)
+	batchCount := len(batches)
+	for i := range batches {
+		batches[i].BatchIndex = i
+		batches[i].BatchCount = batchCount
+		batches[i].TotalChunks = totalChunks
+	}
+	return batches
 }

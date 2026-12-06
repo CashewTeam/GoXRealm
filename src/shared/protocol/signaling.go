@@ -256,6 +256,7 @@ type RoomWorldUpdateRequest struct {
 type RoomWorldUpdatedData struct {
 	RoomID             uint32                 `json:"roomId"`
 	WorldType          RoomWorldType          `json:"worldType"`
+	WorldEpoch         uint64                 `json:"worldEpoch,omitempty"`
 	WorldOwnerPlayerID uint32                 `json:"worldOwnerPlayerId,omitempty"`
 	WorldOwnerName     string                 `json:"worldOwnerName,omitempty"`
 	WorldAssetHash     string                 `json:"worldAssetHash,omitempty"`
@@ -265,7 +266,11 @@ type RoomWorldUpdatedData struct {
 type XRWorldSyncData struct {
 	RoomID      uint32            `json:"roomId"`
 	Revision    uint64            `json:"revision"`
+	WorldEpoch  uint64            `json:"worldEpoch,omitempty"`
 	Reset       bool              `json:"reset"`
+	BatchIndex  int               `json:"batchIndex,omitempty"`
+	BatchCount  int               `json:"batchCount,omitempty"`
+	TotalChunks int               `json:"totalChunks,omitempty"`
 	MeshUpserts []XRMeshChunkData `json:"meshUpserts,omitempty"`
 	MeshRemoved []string          `json:"meshRemoved,omitempty"`
 }
