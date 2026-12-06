@@ -1,0 +1,254 @@
+package mobile_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"vrmlanserver/src/client/mobile"
+	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/server/transport"
+)
+
+type testHubListener struct {
+	connsCh    chan string
+	roomsCh    chan string
+	presenceCh chan string
+	dmCh       chan string
+	dmAckCh    chan string
+	joinedCh   chan string
+	leftCh     chan string
+}
+
+func newTestHubListener() *testHubListener {
+	return &testHubListener{
+		connsCh:    make(chan string, 16),
+		roomsCh:    make(chan string, 16),
+		presenceCh: make(chan string, 16),
+		dmCh:       make(chan string, 8),
+		dmAckCh:    make(chan string, 8),
+		joinedCh:   make(chan string, 8),
+		leftCh:     make(chan string, 8),
+	}
+}
+
+func (l *testHubListener) OnConnectionsChanged(s string) {
+	select {
+	case l.connsCh <- s:
+	default:
+	}
+}
+func (l *testHubListener) OnServerRoomsUpdated(_ string, r string) {
+	select {
+	case l.roomsCh <- r:
+	default:
+	}
+}
+func (l *testHubListener) OnPresenceUpdated(p string) {
+	select {
+	case l.presenceCh <- p:
+	default:
+	}
+}
+func (l *testHubListener) OnDirectMessage(p string) {
+	l.dmCh <- p
+}
+func (l *testHubListener) OnDirectMessageAck(p string) {
+	l.dmAckCh <- p
+}
+func (l *testHubListener) OnRoomJoined(_ string, p string) {
+	l.joinedCh <- p
+}
+func (l *testHubListener) OnRoomLeft(_ string, reason string) {
+	l.leftCh <- reason
+}
+func (l *testHubListener) OnPlayerJoin(string)          {}
+func (l *testHubListener) OnPlayerLeave(int64, string)  {}
+func (l *testHubListener) OnAvatarUpdated(string)       {}
+func (l *testHubListener) OnSeatUpdated(string)         {}
+func (l *testHubListener) OnRoomSwitched(string)        {}
+func (l *testHubListener) OnRoomLayoutUpdated(string)   {}
+func (l *testHubListener) OnRoomWorldUpdated(string)    {}
+func (l *testHubListener) OnXRWorldSync(string)         {}
+func (l *testHubListener) OnPlayerRoleUpdated(string)   {}
+func (l *testHubListener) OnChat(string)                {}
+func (l *testHubListener) OnPlayerStatus(string)        {}
+func (l *testHubListener) OnServerError(string, string) {}
+func (l *testHubListener) OnDisconnected(string)        {}
+
+func startHubTestServer(t *testing.T, name string) (string, func()) {
+	t.Helper()
+	cfg := servercore.DefaultConfig()
+	cfg.ServerName = name
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.EnableLANDiscovery = false
+	cfg.AvatarCacheDir = t.TempDir()
+	srv := servercore.NewServer(cfg)
+	gw := transport.NewServer(srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := gw.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("start test server %s failed: %v", name, err)
+	}
+	return gw.Addr(), func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = gw.Stop(stopCtx)
+		stopCancel()
+		cancel()
+	}
+}
+
+func TestMobileHubMultiServerSocialRoomAndDM(t *testing.T) {
+	addrA, stopA := startHubTestServer(t, "HubSrvA")
+	defer stopA()
+	addrB, stopB := startHubTestServer(t, "HubSrvB")
+	defer stopB()
+
+	tmpA := t.TempDir()
+	tmpB := t.TempDir()
+	cacheA := filepath.Join(tmpA, "cache")
+	cacheB := filepath.Join(tmpB, "cache")
+	_ = os.MkdirAll(cacheA, 0o755)
+	_ = os.MkdirAll(cacheB, 0o755)
+
+	hub1 := mobile.NewMobileHub()
+	defer hub1.Close()
+	l1 := newTestHubListener()
+	hub1.SetListener(l1)
+	if err := hub1.SetDataDir(tmpA, cacheA); err != nil {
+		t.Fatalf("SetDataDir hub1: %v", err)
+	}
+	uuid1 := "11111111-1111-4111-8111-111111111111"
+	uuid2 := "22222222-2222-4222-8222-222222222222"
+	hub1.SetIdentity(uuid1, "PicoAlice", "")
+	if err := hub1.SetFriendUUIDsJSON(`["` + uuid2 + `"]`); err != nil {
+		t.Fatalf("SetFriendUUIDsJSON: %v", err)
+	}
+
+	srvJSON, _ := json.Marshal([]map[string]any{
+		{"id": "srv-a", "name": "Alpha", "address": addrA, "password": "", "autoConnect": true},
+		{"id": "srv-b", "name": "Beta", "address": addrB, "password": "", "autoConnect": true},
+	})
+	if err := hub1.SyncServersJSON(string(srvJSON), false, "", "", ""); err != nil {
+		t.Fatalf("SyncServersJSON hub1: %v", err)
+	}
+
+	// Wait until hub1 connects to both servers in social mode
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var snap struct {
+			Connections []struct {
+				ID    string `json:"id"`
+				State string `json:"state"`
+			} `json:"connections"`
+		}
+		if json.Unmarshal([]byte(hub1.GetConnectionsJSON()), &snap) == nil && len(snap.Connections) == 2 {
+			if snap.Connections[0].State == "connected" && snap.Connections[1].State == "connected" {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// Create room on Server B
+	createdRaw, err := hub1.CreateServerRoomJSON("srv-b", `{"name":"LoungeB","maxPlayers":6}`, 4000)
+	if err != nil {
+		t.Fatalf("CreateServerRoomJSON failed: %v", err)
+	}
+	var createdRoom struct {
+		RoomID int    `json:"roomId"`
+		Name   string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(createdRaw), &createdRoom); err != nil || createdRoom.Name != "LoungeB" {
+		t.Fatalf("unexpected created room JSON: %s (%v)", createdRaw, err)
+	}
+
+	// Setup hub2 connected to Server B and inside LoungeB
+	hub2 := mobile.NewMobileHub()
+	defer hub2.Close()
+	l2 := newTestHubListener()
+	hub2.SetListener(l2)
+	_ = hub2.SetDataDir(tmpB, cacheB)
+	hub2.SetIdentity(uuid2, "PicoBob", "")
+	srv2JSON, _ := json.Marshal([]map[string]any{
+		{"id": "srv-b", "name": "Beta", "address": addrB, "password": "", "autoConnect": true},
+	})
+	_ = hub2.SyncServersJSON(string(srv2JSON), false, "", "", "")
+	if _, err := hub2.JoinServerRoomJSON("srv-b", createdRoom.RoomID, addrB, "", 5000); err != nil {
+		t.Fatalf("hub2 JoinServerRoomJSON: %v", err)
+	}
+	if !hub2.IsInRoom() || hub2.ActiveServerID() != "srv-b" {
+		t.Fatalf("hub2 should be in room on srv-b, got inRoom=%v srv=%s", hub2.IsInRoom(), hub2.ActiveServerID())
+	}
+
+	// Hub1 queries friend presence across all connected servers -> should report Hub2 inside LoungeB on srv-b
+	presRaw, err := hub1.QueryPresenceJSON(`["`+uuid2+`"]`, 4000)
+	if err != nil {
+		t.Fatalf("QueryPresenceJSON: %v", err)
+	}
+	var presMap map[string]struct {
+		Online   bool   `json:"online"`
+		InRoom   bool   `json:"inRoom"`
+		ServerID string `json:"serverId"`
+		RoomName string `json:"roomName"`
+	}
+	if err := json.Unmarshal([]byte(presRaw), &presMap); err != nil {
+		t.Fatalf("unmarshal presence: %v", err)
+	}
+	p2 := presMap[uuid2]
+	if !p2.Online || !p2.InRoom || p2.ServerID != "srv-b" || p2.RoomName != "LoungeB" {
+		t.Fatalf("unexpected hub2 presence: %+v (raw=%s)", p2, presRaw)
+	}
+
+	// Hub1 sends DM to Hub2
+	if _, err := hub1.SendDirectMessageJSON(uuid2, "hello pico dm", "", "PicoBob"); err != nil {
+		t.Fatalf("SendDirectMessageJSON: %v", err)
+	}
+	select {
+	case dmRaw := <-l2.dmCh:
+		var ev struct {
+			Record struct {
+				Text string `json:"text"`
+			} `json:"record"`
+		}
+		if err := json.Unmarshal([]byte(dmRaw), &ev); err != nil || ev.Record.Text != "hello pico dm" {
+			t.Fatalf("unexpected incoming DM on hub2: %s (%v)", dmRaw, err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for DM on hub2")
+	}
+
+	// Check DM conversations & MarkDMRead
+	convsRaw := hub2.GetDMConversationsJSON()
+	var convs struct {
+		TotalUnread int `json:"totalUnread"`
+	}
+	if err := json.Unmarshal([]byte(convsRaw), &convs); err != nil || convs.TotalUnread != 1 {
+		t.Fatalf("expected 1 unread DM on hub2, got: %s", convsRaw)
+	}
+	afterRead := hub2.MarkDMRead(uuid1)
+	if err := json.Unmarshal([]byte(afterRead), &convs); err != nil || convs.TotalUnread != 0 {
+		t.Fatalf("expected 0 unread DM after MarkDMRead, got: %s", afterRead)
+	}
+
+	// Leave room on hub2 -> keeps social connection online
+	if err := hub2.LeaveRoom(4000); err != nil {
+		t.Fatalf("LeaveRoom failed: %v", err)
+	}
+	if hub2.IsInRoom() {
+		t.Fatalf("hub2 should no longer be inRoom after LeaveRoom")
+	}
+	time.Sleep(100 * time.Millisecond)
+	var snap2 struct {
+		Connections []struct {
+			State  string `json:"state"`
+			InRoom bool   `json:"inRoom"`
+		} `json:"connections"`
+	}
+	if err := json.Unmarshal([]byte(hub2.GetConnectionsJSON()), &snap2); err != nil || len(snap2.Connections) != 1 || snap2.Connections[0].State != "connected" || snap2.Connections[0].InRoom {
+		t.Fatalf("hub2 should remain connected in social mode after LeaveRoom, got: %s", hub2.GetConnectionsJSON())
+	}
+}
