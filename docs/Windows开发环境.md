@@ -165,12 +165,12 @@ Set-Location E:\github\VRMLanPICO
 # 查看已连接设备（真机或模拟器）
 adb devices -l
 
-# 安装并启动（本工程 applicationId 为 com.pico.spatial.sample.spatialplane）
+# 安装并启动（本工程 applicationId 为 com.cashewteam.vrmlanpico）
 .\gradlew.bat installDebug
-adb shell monkey -p com.pico.spatial.sample.spatialplane -c android.intent.category.LAUNCHER 1
+adb shell monkey -p com.cashewteam.vrmlanpico -c android.intent.category.LAUNCHER 1
 
 # 仅看本工程关键日志与崩溃栈
-adb logcat -s SpatialPlaneDemo:I AndroidRuntime:E
+adb logcat -s VRMLanPICO:I AndroidRuntime:E
 ```
 
 ### 4.4 `SPATIAL_DATA` 权限说明（重要）
@@ -181,7 +181,7 @@ adb logcat -s SpatialPlaneDemo:I AndroidRuntime:E
 - 若在自动化测试、模拟器或被拒绝后需要手动授权，可执行：
 
 ```powershell
-adb shell pm grant com.pico.spatial.sample.spatialplane com.picovr.permission.SPATIAL_DATA
+adb shell pm grant com.cashewteam.vrmlanpico com.picovr.permission.SPATIAL_DATA
 ```
 
 ### 4.5 PICO 6.2 模拟器与真机连接
