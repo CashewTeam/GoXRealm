@@ -1,0 +1,281 @@
+package desktop
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"time"
+
+	clientcore "vrmlanserver/src/client/core"
+	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/server/transport"
+	"vrmlanserver/src/shared/protocol"
+)
+
+func startTestServer(t *testing.T, name string) (*servercore.Server, *transport.Server, string) {
+	t.Helper()
+	cfg := servercore.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.ServerName = name
+	cfg.EnableLANDiscovery = false
+	cfg.AvatarCacheDir = filepath.Join(t.TempDir(), "srv_avatars")
+	coreSrv := servercore.NewServer(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := coreSrv.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("core start: %v", err)
+	}
+	trSrv := transport.NewServer(coreSrv)
+	if err := trSrv.Start(ctx); err != nil {
+		_ = coreSrv.Stop()
+		cancel()
+		t.Fatalf("transport start: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = trSrv.Stop(context.Background())
+		_ = coreSrv.Stop()
+		cancel()
+	})
+	return coreSrv, trSrv, trSrv.Addr()
+}
+
+func bridgeJSONReq(t *testing.T, method, url string, body any) (int, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode req: %v", err)
+		}
+	}
+	req, err := http.NewRequest(method, url, &buf)
+	if err != nil {
+		t.Fatalf("new req: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestMultiServerSocialRoomLifecycleFriendsAndDM(t *testing.T) {
+	coreA, _, addrA := startTestServer(t, "ServerA")
+	coreB, _, addrB := startTestServer(t, "ServerB")
+	_, _ = coreA.CreateRoom("AlphaRoom", 8)
+	_, _ = coreB.CreateRoom("BetaLounge", 8)
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "client_config.json")
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:    cfgPath,
+		BotConfigPath: filepath.Join(tmp, "bot_config.json"),
+		Edition:       "sidecar",
+	})
+	bridgeAddr, err := b.Start()
+	if err != nil {
+		t.Fatalf("bridge start: %v", err)
+	}
+	defer b.Stop()
+	baseURL := "http://" + bridgeAddr
+
+	// Add ServerA and ServerB with AutoConnect enabled (default true)
+	_, respA := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/servers", map[string]any{
+		"name": "SrvA",
+		"host": "127.0.0.1",
+		"port": corePortFromAddr(t, addrA),
+	})
+	srvAID := respA["server"].(map[string]any)["id"].(string)
+
+	_, respB := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/servers", map[string]any{
+		"name": "SrvB",
+		"host": "127.0.0.1",
+		"port": corePortFromAddr(t, addrB),
+	})
+	srvBID := respB["server"].(map[string]any)["id"].(string)
+
+	// Wait for both servers to auto-connect in social mode (no room joined yet!)
+	waitUntil(t, 5*time.Second, "dual auto-connect in social mode", func() bool {
+		_, st := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/connections", nil)
+		conns, _ := st["connections"].([]any)
+		var aReady, bReady bool
+		for _, cAny := range conns {
+			c := cAny.(map[string]any)
+			if c["id"] == srvAID && c["state"] == "connected" && c["inRoom"] == false {
+				aReady = true
+			}
+			if c["id"] == srvBID && c["state"] == "connected" && c["inRoom"] == false {
+				bReady = true
+			}
+		}
+		return aReady && bReady
+	})
+
+	// Neither ServerA nor ServerB lobby should show our bridge client while in social mode
+	if roomsA := coreA.GetRoomsResponse().Rooms; roomsA[0].PlayerCount != 0 {
+		t.Fatalf("expected 0 players in ServerA lobby during social mode, got %d", roomsA[0].PlayerCount)
+	}
+
+	// Create room on ServerB via bridge endpoint and browse it
+	code, created := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/servers/"+srvBID+"/rooms", map[string]any{
+		"name":       "StudioB",
+		"maxPlayers": 6,
+	})
+	if code != http.StatusOK || created["ok"] != true {
+		t.Fatalf("create server B room failed: code=%d %+v", code, created)
+	}
+	createdRoom := created["room"].(map[string]any)
+	studioRoomID := uint32(createdRoom["roomId"].(float64))
+
+	// Connect a friend client directly to ServerB and move them into StudioB
+	friendUUID := "77777777-7777-4777-8777-777777777777"
+	friendInbox := make(chan protocol.DMMessageData, 4)
+	friendClient := clientcore.NewClient(clientcore.Callbacks{
+		OnDirectMessage: func(dm protocol.DMMessageData) {
+			friendInbox <- dm
+		},
+	})
+	cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cCancel()
+	if _, err := friendClient.Connect(cCtx, clientcore.ConnectOptions{
+		ServerAddr: addrB,
+		UUID:       friendUUID,
+		Name:       "FriendB",
+		ClientType: protocol.ClientTypeDesktop,
+		RoomID:     studioRoomID,
+	}); err != nil {
+		t.Fatalf("friendClient connect: %v", err)
+	}
+	defer friendClient.Disconnect()
+
+	// Favorite FriendB via bridge & refresh presence
+	code, fResp := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/friends", map[string]any{
+		"uuid":           friendUUID,
+		"nickname":       "FriendB",
+		"lastServerAddr": addrB,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("add friend failed: %d %+v", code, fResp)
+	}
+	_, fRefreshed := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/friends/refresh", nil)
+	friendsList := fRefreshed["friends"].([]any)
+	if len(friendsList) != 1 {
+		t.Fatalf("expected 1 friend, got %+v", friendsList)
+	}
+	fEntry := friendsList[0].(map[string]any)
+	if fEntry["online"] != true || fEntry["inRoom"] != true || fEntry["roomName"] != "StudioB" || fEntry["serverId"] != srvBID {
+		t.Fatalf("unexpected friend aggregated presence: %+v", fEntry)
+	}
+
+	// Send encrypted DM from bridge (while in social mode) -> FriendB on ServerB
+	code, dmSent := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/dm/"+friendUUID, map[string]any{
+		"text":     "Hey from social mode!",
+		"peerName": "FriendB",
+	})
+	if code != http.StatusOK || dmSent["record"] == nil {
+		t.Fatalf("send DM failed: %d %+v", code, dmSent)
+	}
+	select {
+	case rx := <-friendInbox:
+		if rx.Text != "Hey from social mode!" {
+			t.Fatalf("friend received unexpected DM text: %q", rx.Text)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for FriendB to receive DM")
+	}
+
+	// FriendB replies to bridge user via ServerB
+	if err := friendClient.SendDirectMessage(b.activeProfileUUID(), "Got it! Come join StudioB!", "f-msg-1"); err != nil {
+		t.Fatalf("friend SendDirectMessage: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "bridge persists incoming DM", func() bool {
+		_, hist := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/dm/"+friendUUID, nil)
+		msgs, _ := hist["messages"].([]any)
+		return len(msgs) >= 2
+	})
+
+	// Verify DM persistence survives DMStore reload from disk
+	reloadedDM := clientcore.NewDMStore(clientcore.DMStorePathForConfig(cfgPath))
+	if len(reloadedDM.History(b.activeProfileUUID(), friendUUID)) < 2 {
+		t.Fatalf("expected >=2 DMs persisted on disk")
+	}
+
+	// Join Lobby on ServerA, then switch to StudioB on ServerB; verify ServerA stays connected in social mode!
+	code, joinA := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/rooms/join", map[string]any{
+		"serverId": srvAID,
+		"roomId":   0,
+	})
+	if code != http.StatusOK || joinA["inRoom"] != true {
+		t.Fatalf("join room on ServerA failed: %d %+v", code, joinA)
+	}
+
+	code, joinB := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/rooms/join", map[string]any{
+		"serverId": srvBID,
+		"roomId":   studioRoomID,
+	})
+	if code != http.StatusOK || joinB["inRoom"] != true {
+		t.Fatalf("join StudioB on ServerB failed: %d %+v", code, joinB)
+	}
+
+	// ServerA must still be connected in social mode (inRoom=false) and lobby PlayerCount==0
+	_, connsResp := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/connections", nil)
+	if connsResp["activeRoomServerId"] != srvBID {
+		t.Fatalf("expected activeRoomServerId=%s, got %v", srvBID, connsResp["activeRoomServerId"])
+	}
+	for _, cAny := range connsResp["connections"].([]any) {
+		c := cAny.(map[string]any)
+		if c["id"] == srvAID && (c["state"] != "connected" || c["inRoom"] != false) {
+			t.Fatalf("ServerA should remain connected in social mode, got %+v", c)
+		}
+	}
+	if coreA.GetRoomsResponse().Rooms[0].PlayerCount != 0 {
+		t.Fatalf("expected ServerA lobby empty after joining ServerB")
+	}
+
+	// Leave room -> returns to social mode while keeping both servers connected
+	code, _ = bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/rooms/leave", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("leave room failed: %d", code)
+	}
+	_, connsAfterLeave := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/connections", nil)
+	if connsAfterLeave["activeRoomServerId"] != "" {
+		t.Fatalf("expected activeRoomServerId empty after leave, got %v", connsAfterLeave["activeRoomServerId"])
+	}
+	_, statusAfterLeave := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/status", nil)
+	if statusAfterLeave["inRoom"] != false || statusAfterLeave["connected"] != false {
+		t.Fatalf("expected bridge status inRoom=false after leave, got %+v", statusAfterLeave)
+	}
+}
+
+func corePortFromAddr(t *testing.T, addr string) int {
+	t.Helper()
+	var port int
+	for i := len(addr) - 1; i >= 0; i-- {
+		if addr[i] == ':' {
+			for j := i + 1; j < len(addr); j++ {
+				port = port*10 + int(addr[j]-'0')
+			}
+			return port
+		}
+	}
+	t.Fatalf("invalid addr %q", addr)
+	return 0
+}

@@ -31,6 +31,8 @@ type ServerStatus struct {
 	ListenAddr    string    `json:"listenAddr"`
 	StartedAt     time.Time `json:"startedAt"`
 	OnlinePlayers int       `json:"onlinePlayers"`
+	InRoomPlayers int       `json:"inRoomPlayers"`
+	SocialPlayers int       `json:"socialPlayers"`
 	RoomCount     int       `json:"roomCount"`
 	RxPackets     uint64    `json:"rxPackets"`
 	TxPackets     uint64    `json:"txPackets"`

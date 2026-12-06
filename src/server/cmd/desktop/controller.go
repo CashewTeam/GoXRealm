@@ -24,6 +24,7 @@ type DashboardSnapshot struct {
 	LANAddresses   []string
 	Status         core.ServerStatus
 	Rooms          []core.RoomSnapshot
+	SocialPlayers  []core.PlayerSnapshot
 	AvatarCount    int
 	AvatarBytes    int64
 	RxPktsPerSec   float64
@@ -404,6 +405,7 @@ func (c *ServerController) Snapshot() DashboardSnapshot {
 	if coreSrv != nil {
 		snap.Status = coreSrv.GetStatus()
 		snap.Rooms = coreSrv.ListRooms()
+		snap.SocialPlayers = coreSrv.ListSocialPlayers()
 		if store := coreSrv.AvatarStore(); store != nil {
 			snap.AvatarCount, snap.AvatarBytes = store.Stats()
 		}

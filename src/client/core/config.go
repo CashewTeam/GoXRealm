@@ -77,14 +77,38 @@ func (m *SavedModel) Normalize() {
 	}
 }
 
-// SavedServer represents a bookmarked server entry in the Minecraft-style server manager.
+// SavedServer represents a bookmarked server entry in the server manager.
 type SavedServer struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Host      string `json:"host"`
-	Port      int    `json:"port"`
-	LastSeen  int64  `json:"lastSeen,omitempty"`
-	CreatedAt int64  `json:"createdAt,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Password    string `json:"password,omitempty"`
+	AutoConnect bool   `json:"autoConnect"`
+	LastSeen    int64  `json:"lastSeen,omitempty"`
+	CreatedAt   int64  `json:"createdAt,omitempty"`
+}
+
+// FriendEntry stores a favorited friend UUID, nickname, and last known metadata locally.
+type FriendEntry struct {
+	UUID           string `json:"uuid"`
+	Nickname       string `json:"nickname"`
+	Note           string `json:"note,omitempty"`
+	LastServerAddr string `json:"lastServerAddr,omitempty"`
+	AddedAt        int64  `json:"addedAt,omitempty"`
+}
+
+func (f *FriendEntry) Normalize() {
+	f.UUID = protocol.NormalizeUUID(f.UUID)
+	f.Nickname = strings.TrimSpace(f.Nickname)
+	if f.Nickname == "" {
+		f.Nickname = "Player"
+	}
+	f.Note = strings.TrimSpace(f.Note)
+	f.LastServerAddr = strings.TrimSpace(f.LastServerAddr)
+	if f.AddedAt == 0 {
+		f.AddedAt = time.Now().UnixMilli()
+	}
 }
 
 func (s *SavedServer) Normalize() {
@@ -163,10 +187,12 @@ func NormalizeCameraMode(mode string) string {
 // ClientProfileStore holds multiple saved player profiles, tracks the last selected active UUID,
 // manages the registered VRM model library and saved servers, and persists optional embedded server configuration.
 type ClientProfileStore struct {
+	ConfigVersion  int                   `json:"configVersion,omitempty"`
 	ActiveUUID     string                `json:"activeUuid"`
 	Profiles       []ClientProfile       `json:"profiles"`
 	Models         []SavedModel          `json:"models,omitempty"`
 	Servers        []SavedServer         `json:"servers,omitempty"`
+	Friends        []FriendEntry         `json:"friends,omitempty"`
 	EmbeddedServer *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
 	CameraMode     string                `json:"cameraMode,omitempty"`
 }
@@ -297,7 +323,80 @@ func (s *ClientProfileStore) Normalize() {
 		cleanedServers = append(cleanedServers, srv)
 	}
 	s.Servers = cleanedServers
+
+	seenFriends := make(map[string]struct{}, len(s.Friends))
+	cleanedFriends := make([]FriendEntry, 0, len(s.Friends))
+	for _, fr := range s.Friends {
+		fr.Normalize()
+		if fr.UUID == "" {
+			continue
+		}
+		if _, dup := seenFriends[fr.UUID]; dup {
+			continue
+		}
+		seenFriends[fr.UUID] = struct{}{}
+		cleanedFriends = append(cleanedFriends, fr)
+	}
+	s.Friends = cleanedFriends
 	s.CameraMode = NormalizeCameraMode(s.CameraMode)
+}
+
+func (s *ClientProfileStore) FindFriendIndex(uuid string) int {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return -1
+	}
+	for i := range s.Friends {
+		if s.Friends[i].UUID == norm {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *ClientProfileStore) UpsertFriend(f FriendEntry) (FriendEntry, bool) {
+	f.Normalize()
+	if f.UUID == "" {
+		return FriendEntry{}, false
+	}
+	if idx := s.FindFriendIndex(f.UUID); idx >= 0 {
+		existing := s.Friends[idx]
+		if existing.AddedAt > 0 {
+			f.AddedAt = existing.AddedAt
+		}
+		if f.Nickname == "Player" && existing.Nickname != "" {
+			f.Nickname = existing.Nickname
+		}
+		if f.Note == "" {
+			f.Note = existing.Note
+		}
+		if f.LastServerAddr == "" {
+			f.LastServerAddr = existing.LastServerAddr
+		}
+		s.Friends[idx] = f
+		return f, true
+	}
+	s.Friends = append(s.Friends, f)
+	return f, true
+}
+
+func (s *ClientProfileStore) RemoveFriend(uuid string) bool {
+	idx := s.FindFriendIndex(uuid)
+	if idx < 0 {
+		return false
+	}
+	s.Friends = append(s.Friends[:idx], s.Friends[idx+1:]...)
+	return true
+}
+
+func (s *ClientProfileStore) FriendUUIDs() []string {
+	out := make([]string, 0, len(s.Friends))
+	for _, fr := range s.Friends {
+		if fr.UUID != "" {
+			out = append(out, fr.UUID)
+		}
+	}
+	return out
 }
 
 func (s *ClientProfileStore) FindServerIndex(id string) int {
@@ -542,10 +641,12 @@ func LoadOrCreateProfileStore(path string) (ClientProfileStore, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			store := ClientProfileStore{
+				ConfigVersion: 2,
 				Servers: []SavedServer{{
-					Name: "本地服务器",
-					Host: "127.0.0.1",
-					Port: 25545,
+					Name:        "本地服务器",
+					Host:        "127.0.0.1",
+					Port:        25545,
+					AutoConnect: true,
 				}},
 			}
 			store.Normalize()
@@ -573,6 +674,13 @@ func LoadOrCreateProfileStore(path string) (ClientProfileStore, error) {
 			_ = SaveProfileStore(path, store)
 			return store, nil
 		}
+	}
+
+	if store.ConfigVersion < 2 {
+		for i := range store.Servers {
+			store.Servers[i].AutoConnect = true
+		}
+		store.ConfigVersion = 2
 	}
 
 	store.Normalize()

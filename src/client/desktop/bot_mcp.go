@@ -623,7 +623,7 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		res, err := g.queryWorldSemantics(ctx, req)
 		if err != nil {
 			hint := ""
-			if !g.bridge.client.IsConnected() {
+			if !g.bridge.activeClient().IsConnected() {
 				hint = " Bot is not connected yet; call vrm_bot_session(action='connect', serverAddr=...) first."
 			}
 			return mcpToolError(err.Error() + hint)
@@ -643,7 +643,7 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		})
 		if err != nil {
 			hint := ""
-			if !g.bridge.client.IsConnected() {
+			if !g.bridge.activeClient().IsConnected() {
 				hint = " Bot is not connected yet; call vrm_bot_session(action='connect', serverAddr=...) first."
 			}
 			return mcpToolError(err.Error() + hint)
@@ -822,18 +822,18 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 					return mcpTextResult(out)
 				}
 			}
-			g.bridge.client.Disconnect()
+			g.bridge.activeClient().Disconnect()
 			return mcpTextResult(map[string]any{"disconnected": true})
 
 		case "switch_room":
-			if !g.bridge.client.IsConnected() {
+			if !g.bridge.activeClient().IsConnected() {
 				return mcpToolError("Bot is not connected to any server. Call vrm_bot_session(action='connect', serverAddr=...) first.")
 			}
 			if _, ok := args["roomId"]; !ok {
 				return mcpToolError("vrm_bot_session(action='switch_room') requires 'roomId'.")
 			}
 			roomID := uint32(max(0, argInt(args, "roomId", 0)))
-			if err := g.bridge.client.SwitchRoom(roomID); err != nil {
+			if err := g.bridge.activeClient().SwitchRoom(roomID); err != nil {
 				return mcpToolError(fmt.Sprintf("Failed switching to room #%d: %v", roomID, err))
 			}
 			return mcpTextResult(map[string]any{"ok": true, "roomId": roomID})
@@ -843,14 +843,14 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		}
 
 	case "vrm_bot_seat":
-		if !g.bridge.client.IsConnected() {
+		if !g.bridge.activeClient().IsConnected() {
 			return mcpToolError("Bot is not connected to a room. Call vrm_bot_session(action='connect', serverAddr=...) first.")
 		}
 		action := strings.ToLower(argString(args, "action"))
 		switch action {
 		case "select":
 			seatIndex := argInt(args, "seatIndex", 0)
-			room := g.bridge.client.Room()
+			room := g.bridge.activeClient().Room()
 			maxSeats := max(7, room.MaxPlayers)
 			if room.MaxPlayers > 0 {
 				maxSeats = room.MaxPlayers
@@ -859,15 +859,15 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 				return mcpToolError(fmt.Sprintf("Invalid seatIndex %d: must be between 1 and %d. Call vrm_bot_get_state to inspect room.freeSeats.", seatIndex, maxSeats))
 			}
 			occupied := make(map[int]uint32)
-			selfID := g.bridge.client.PlayerID()
-			for _, p := range g.bridge.client.Players() {
+			selfID := g.bridge.activeClient().PlayerID()
+			for _, p := range g.bridge.activeClient().Players() {
 				if p.PlayerID != selfID && p.SeatIndex > 0 {
 					occupied[p.SeatIndex] = p.PlayerID
 				}
 			}
 			if occID, taken := occupied[seatIndex]; taken {
 				freeSeats := make([]int, 0, maxSeats)
-				selfSeat := g.bridge.client.SeatIndex()
+				selfSeat := g.bridge.activeClient().SeatIndex()
 				for s := 1; s <= maxSeats; s++ {
 					if occupied[s] == 0 && s != selfSeat {
 						freeSeats = append(freeSeats, s)
@@ -875,7 +875,7 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 				}
 				return mcpToolError(fmt.Sprintf("Seat #%d is already occupied by player #%d. Available free seats: %v", seatIndex, occID, freeSeats))
 			}
-			if err := g.bridge.client.SelectSeat(seatIndex); err != nil {
+			if err := g.bridge.activeClient().SelectSeat(seatIndex); err != nil {
 				return mcpToolError(err.Error())
 			}
 			return mcpTextResult(map[string]any{"ok": true, "seatIndex": seatIndex})
@@ -1015,10 +1015,10 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		if utf8.RuneCountInString(text) > 500 {
 			return mcpToolError("Chat text exceeds 500 characters limit.")
 		}
-		if !g.bridge.client.IsConnected() {
+		if !g.bridge.activeClient().IsConnected() {
 			return mcpToolError("Bot is not connected to a server. Call vrm_bot_session(action='connect', serverAddr=...) first.")
 		}
-		if err := g.bridge.client.SendChat(text); err != nil {
+		if err := g.bridge.activeClient().SendChat(text); err != nil {
 			return mcpToolError(err.Error())
 		}
 		g.clearThinkingIfActive()
@@ -1036,7 +1036,7 @@ func (g *botAPIGateway) callMCPTool(ctx context.Context, name string, args map[s
 		if action != "speak" {
 			return mcpToolError("Invalid action for vrm_bot_voice: use 'speak' or 'stop'.")
 		}
-		if !g.bridge.client.IsConnected() {
+		if !g.bridge.activeClient().IsConnected() {
 			return mcpToolError("Bot is not connected to a server. Call vrm_bot_session(action='connect', serverAddr=...) first.")
 		}
 		interrupt := argBool(args, "interrupt", false)

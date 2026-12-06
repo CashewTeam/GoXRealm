@@ -75,6 +75,24 @@ const (
 	TypeWorldSubscribe    = "world_subscribe"
 	TypePlayerPhoto       = "player_photo"
 	TypePlayerStatus      = "player_status"
+	TypeRoomJoin          = "room_join"
+	TypeRoomLeave         = "room_leave"
+	TypeRoomLeft          = "room_left"
+	TypeDMSend            = "dm_send"
+	TypeDMMessage         = "dm_message"
+	TypeDMAck             = "dm_ack"
+	TypePresenceQuery     = "presence_query"
+	TypePresenceResult    = "presence_result"
+	TypePresenceSubscribe = "presence_subscribe"
+	TypePresenceUpdate    = "presence_update"
+)
+
+const (
+	SessionModeRoom   = "room"
+	SessionModeSocial = "social"
+
+	MaxDirectMessageRunes = 2000
+	MaxPresenceQueryUUIDs = 128
 )
 
 const (

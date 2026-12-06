@@ -53,18 +53,36 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 		t.Fatalf("connect test client: %v", err)
 	}
 
-	snap = ctrl.Snapshot()
-	if snap.Status.OnlinePlayers != 1 || len(snap.Rooms) != 1 || len(snap.Rooms[0].Players) != 1 {
-		t.Fatalf("expected 1 player in lobby snapshot, got online=%d rooms=%+v", snap.Status.OnlinePlayers, snap.Rooms)
+	// Connect a second client in SocialOnly mode (online, not in any room)
+	cliSocial := clientcore.NewClient(clientcore.Callbacks{})
+	_ = cliSocial.SetAvatarCacheDir(filepath.Join(tmp, "client_avatars"))
+	defer cliSocial.Disconnect()
+	if _, err := cliSocial.Connect(ctx, clientcore.ConnectOptions{
+		ServerAddr: snap.BoundAddr,
+		Name:       "SocialWatcher",
+		ClientType: protocol.ClientTypeDesktop,
+		SocialOnly: true,
+	}); err != nil {
+		t.Fatalf("connect social client: %v", err)
 	}
 
-	// Standalone server UI can promote/revoke player as admin live and persist adminUuids
+	snap = ctrl.Snapshot()
+	if snap.Status.OnlinePlayers != 2 || snap.Status.InRoomPlayers != 1 || snap.Status.SocialPlayers != 1 || len(snap.Rooms) != 1 || len(snap.Rooms[0].Players) != 1 || len(snap.SocialPlayers) != 1 {
+		t.Fatalf("expected 1 room player + 1 social player, got online=%d inRoom=%d social=%d rooms=%+v socialList=%+v",
+			snap.Status.OnlinePlayers, snap.Status.InRoomPlayers, snap.Status.SocialPlayers, snap.Rooms, snap.SocialPlayers)
+	}
+
+	// Standalone server UI can promote/revoke player as admin live (both in-room and social) and persist adminUuids
 	if err := ctrl.SetPlayerAdmin(cli.PlayerUUID(), true); err != nil {
 		t.Fatalf("set player admin: %v", err)
 	}
+	if err := ctrl.SetPlayerAdmin(cliSocial.PlayerUUID(), true); err != nil {
+		t.Fatalf("set social player admin: %v", err)
+	}
 	snap = ctrl.Snapshot()
-	if !snap.Rooms[0].Players[0].IsAdmin || len(snap.Config.AdminUUIDs) != 1 {
-		t.Fatalf("expected promoted player admin in snapshot & config, got player=%+v admins=%+v", snap.Rooms[0].Players[0], snap.Config.AdminUUIDs)
+	if !snap.Rooms[0].Players[0].IsAdmin || !snap.SocialPlayers[0].IsAdmin || len(snap.Config.AdminUUIDs) != 2 {
+		t.Fatalf("expected promoted admins in snapshot & config, got roomPlayer=%+v socialPlayer=%+v admins=%+v",
+			snap.Rooms[0].Players[0], snap.SocialPlayers[0], snap.Config.AdminUUIDs)
 	}
 
 	// Render all 3 MyGo Native UI tabs headlessly via ui.NewTester to verify zero layout/runtime panics
@@ -84,8 +102,11 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 	if err := ctrl.SetPlayerAdmin(cli.PlayerUUID(), false); err != nil {
 		t.Fatalf("revoke player admin: %v", err)
 	}
-	if ctrl.Snapshot().Rooms[0].Players[0].IsAdmin || len(ctrl.Snapshot().Config.AdminUUIDs) != 0 {
-		t.Fatal("expected admin permission revoked")
+	if err := ctrl.SetPlayerAdmin(cliSocial.PlayerUUID(), false); err != nil {
+		t.Fatalf("revoke social player admin: %v", err)
+	}
+	if ctrl.Snapshot().Rooms[0].Players[0].IsAdmin || ctrl.Snapshot().SocialPlayers[0].IsAdmin || len(ctrl.Snapshot().Config.AdminUUIDs) != 0 {
+		t.Fatal("expected admin permissions revoked")
 	}
 
 	// Verify restart cleanly applies updated config

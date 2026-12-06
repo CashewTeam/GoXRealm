@@ -26,6 +26,7 @@ type Player struct {
 
 	mu              sync.RWMutex
 	roomID          uint32
+	inRoom          bool
 	isAdmin         bool
 	worldSubscribed bool
 	seatIndex       int
@@ -35,6 +36,7 @@ type Player struct {
 	transform       protocol.Transform
 	lastActiveAt    time.Time
 	sessionKey      []byte
+	watchedUUIDs    map[string]struct{}
 
 	sender Sender
 }
@@ -72,6 +74,57 @@ func (p *Player) SetRoomID(id uint32) {
 	p.roomID = id
 	p.lastActiveAt = time.Now()
 	p.mu.Unlock()
+}
+
+func (p *Player) InRoom() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.inRoom
+}
+
+func (p *Player) SetInRoom(inRoom bool) {
+	p.mu.Lock()
+	p.inRoom = inRoom
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Player) SetWatchedUUIDs(uuids []string) []string {
+	cleaned := make([]string, 0, len(uuids))
+	watched := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		norm := protocol.NormalizeUUID(raw)
+		if norm == "" {
+			continue
+		}
+		if _, dup := watched[norm]; dup {
+			continue
+		}
+		watched[norm] = struct{}{}
+		cleaned = append(cleaned, norm)
+		if len(cleaned) >= protocol.MaxPresenceQueryUUIDs {
+			break
+		}
+	}
+	p.mu.Lock()
+	p.watchedUUIDs = watched
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+	return cleaned
+}
+
+func (p *Player) WatchesUUID(uuid string) bool {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.watchedUUIDs == nil {
+		return false
+	}
+	_, ok := p.watchedUUIDs[norm]
+	return ok
 }
 
 func (p *Player) IsAdmin() bool {

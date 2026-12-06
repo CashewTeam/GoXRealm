@@ -72,10 +72,15 @@ type botRuntimeStatus struct {
 // localBridge runs on 127.0.0.1:<ephemeralPort> so the Three.js WebView talks
 // directly to the shared Go client/core for profiles, models, signaling, VRM cache, and realtime binary frames.
 type localBridge struct {
-	client     *clientcore.Client
-	configPath string
-	embedded   *embeddedServerHost
-	edition    string
+	client           *clientcore.Client
+	activeClientMu   sync.RWMutex
+	activeRoomClient *clientcore.Client
+	activeRoomSrvID  string
+	multiMgr         *multiServerManager
+	dmStore          *clientcore.DMStore
+	configPath       string
+	embedded         *embeddedServerHost
+	edition          string
 
 	pickerMu    sync.RWMutex
 	filePicker  FilePicker
@@ -272,10 +277,11 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		OnVoicePCMFn: func(playerID uint32, seq uint32, pcm []byte, rms float64) {
 			b.botGateway.PublishVoicePCM(playerID, seq, pcm, rms)
 			if b.botASR != nil && b.botASR.IsRunning() {
-				roomID := b.client.Room().RoomID
+				cl := b.activeClient()
+				roomID := cl.Room().RoomID
 				name := fmt.Sprintf("Player #%d", playerID)
 				seatIndex := 0
-				for _, p := range b.client.Players() {
+				for _, p := range cl.Players() {
 					if p.PlayerID == playerID {
 						if p.Name != "" {
 							name = p.Name
@@ -304,134 +310,16 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		},
 	})
 	b.botVMC = newBotVMCReceiver(b.forwardExternalVMC)
-	b.client = clientcore.NewClientLazyCache(clientcore.Callbacks{
-		OnConnected: func(welcome protocol.WelcomeData) {
-			b.setLocalTransform(welcome.SpawnTransform)
-			b.botGateway.SetRoomWorld(welcome.Room.RoomID, welcome.Room.WorldType, welcome.Room.WorldOwnerPlayerID, welcome.Room.WorldOwnerName)
-			if b.isBotActive() {
-				go func() {
-					_ = b.client.SetWorldSubscribed(true)
-				}()
-			}
-			b.botGateway.PublishEvent("lifecycle", "connected", map[string]any{
-				"playerId":  welcome.PlayerID,
-				"room":      welcome.Room,
-				"seatIndex": welcome.SeatIndex,
-			})
-		},
-		OnPlayerJoin: func(p protocol.PlayerState) {
-			b.emitEvent("player_join", p)
-			b.botGateway.PublishEvent("players", "player_join", p)
-		},
-		OnPlayerLeave: func(ev protocol.PlayerLeaveData) {
-			b.emitEvent("player_leave", ev)
-			b.botGateway.PublishEvent("players", "player_leave", ev)
-		},
-		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
-			b.emitEvent("avatar_updated", ev)
-			b.botGateway.PublishEvent("players", "avatar_updated", ev)
-		},
-		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
-			b.setLocalTransform(ev.SpawnTransform)
-			b.botGateway.SetRoomWorld(ev.Room.RoomID, ev.Room.WorldType, ev.Room.WorldOwnerPlayerID, ev.Room.WorldOwnerName)
-			if b.isBotActive() {
-				go func() {
-					_ = b.client.SetWorldSubscribed(true)
-				}()
-			}
-			b.emitEvent("room_switched", ev)
-			b.botGateway.PublishEvent("lifecycle", "room_switched", ev)
-		},
-		OnSeatUpdated: func(ev protocol.SeatUpdatedData) {
-			if ev.PlayerID != 0 && ev.PlayerID == b.client.PlayerID() {
-				b.setLocalTransform(ev.Transform)
-			}
-			b.emitEvent("seat_updated", ev)
-			b.botGateway.PublishEvent("players", "seat_updated", ev)
-		},
-		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) {
-			selfID := b.client.PlayerID()
-			if selfID != 0 {
-				for _, s := range ev.Seats {
-					if s.PlayerID == selfID {
-						b.setLocalTransform(s.Transform)
-						break
-					}
-				}
-			}
-			b.emitEvent("room_layout_updated", ev)
-			b.botGateway.PublishEvent("lifecycle", "room_layout_updated", ev)
-		},
-		OnRoomWorldUpdated: func(ev protocol.RoomWorldUpdatedData) {
-			b.botGateway.SetRoomWorld(ev.RoomID, ev.WorldType, ev.WorldOwnerPlayerID, ev.WorldOwnerName)
-			selfID := b.client.PlayerID()
-			if selfID != 0 {
-				for _, s := range ev.Seats {
-					if s.PlayerID == selfID {
-						b.setLocalTransform(s.Transform)
-						break
-					}
-				}
-			}
-			if b.isBotActive() && ev.WorldType == protocol.WorldTypeXR {
-				go func() {
-					_ = b.client.SetWorldSubscribed(true)
-				}()
-			}
-			b.emitEvent("room_world_updated", ev)
-			b.botGateway.PublishEvent("lifecycle", "room_world_updated", ev)
-		},
-		OnXRWorldSync: func(ev protocol.XRWorldSyncData) {
-			b.botGateway.ApplyXRWorldSync(ev)
-			b.emitEvent("xr_world_sync", ev)
-		},
-		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
-			b.emitEvent("player_role_updated", ev)
-		},
-		OnChat: func(msg protocol.ChatBroadcastData) {
-			b.emitEvent("chat", msg)
-			b.botGateway.RecordChat(msg)
-		},
-		OnPlayerPhoto: func(photo protocol.PlayerPhotoBroadcastData) {
-			b.emitEvent("player_photo", photo)
-			b.botGateway.RecordPhoto(photo)
-		},
-		OnPlayerStatus: func(ev protocol.PlayerStatusBroadcastData) {
-			b.emitEvent("player_status", ev)
-		},
-		OnPong: func(rttMs int64) {
-			b.emitEvent("pong", map[string]int64{"rttMs": rttMs})
-		},
-		OnServerError: func(ev protocol.ErrorData) {
-			b.emitEvent("server_error", ev)
-			b.botGateway.PublishEvent("lifecycle", "server_error", ev)
-		},
-		OnDisconnected: func(err error) {
-			b.botAudio.StopSpeaking()
-			b.clearLocalTransform()
-			b.botGateway.ClearWorldSemantics()
-			b.botGateway.thinkingActive.Store(false)
-			msg := ""
-			if err != nil {
-				msg = err.Error()
-			}
-			b.emitEvent("disconnected", map[string]string{"reason": msg})
-			b.botGateway.PublishEvent("lifecycle", "disconnected", map[string]string{"reason": msg})
-		},
-		OnBinaryFrame: func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte) {
-			if hdr.MsgType == protocol.MsgVoice {
-				b.botGateway.MarkPlayerSpeaking(hdr.PlayerID)
-				if b.isBotActive() {
-					b.botAudio.IngestRemoteVoice(hdr.PlayerID, hdr.SeqNum, hdr.Flags, payload)
-				}
-			}
-			b.broadcastBinary(rawFrame)
-		},
-	})
+	b.dmStore = clientcore.NewDMStore(clientcore.DMStorePathForConfig(configPath))
+	b.client = clientcore.NewClientLazyCache(b.makeClientCallbacks("", func() *clientcore.Client {
+		return b.client
+	}))
 	_ = b.client.SetAvatarCacheDir(apppath.CacheDir("client_avatars"))
-	b.botAudio.sendVoiceFn = b.client.SendVoice
+	b.botAudio.sendVoiceFn = func(flags uint16, audioPayload []byte) error {
+		return b.activeClient().SendVoice(flags, audioPayload)
+	}
 	b.botAudio.lookupPlayerNameFn = func(playerID uint32) string {
-		for _, p := range b.client.Players() {
+		for _, p := range b.activeClient().Players() {
 			if p.PlayerID == playerID {
 				return p.Name
 			}
@@ -468,7 +356,218 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 			}
 		}
 	}
+	b.multiMgr = newMultiServerManager(b)
 	return b
+}
+
+func (b *localBridge) activeClient() *clientcore.Client {
+	b.activeClientMu.RLock()
+	cl := b.activeRoomClient
+	b.activeClientMu.RUnlock()
+	if cl != nil {
+		return cl
+	}
+	return b.client
+}
+
+func (b *localBridge) setActiveRoomClient(cl *clientcore.Client, serverID string) {
+	b.activeClientMu.Lock()
+	b.activeRoomClient = cl
+	b.activeRoomSrvID = serverID
+	b.activeClientMu.Unlock()
+}
+
+func (b *localBridge) makeClientCallbacks(serverID string, ownerFn func() *clientcore.Client) clientcore.Callbacks {
+	isActive := func() bool {
+		if ownerFn == nil {
+			return false
+		}
+		cl := ownerFn()
+		return cl != nil && cl == b.activeClient()
+	}
+	return clientcore.Callbacks{
+		OnConnected: func(welcome protocol.WelcomeData) {
+			if cl := ownerFn(); cl == nil || !cl.InRoom() || !isActive() {
+				return
+			}
+			b.setLocalTransform(welcome.SpawnTransform)
+			b.botGateway.SetRoomWorld(welcome.Room.RoomID, welcome.Room.WorldType, welcome.Room.WorldOwnerPlayerID, welcome.Room.WorldOwnerName)
+			if b.isBotActive() {
+				cl := ownerFn()
+				go func() {
+					_ = cl.SetWorldSubscribed(true)
+				}()
+			}
+			b.botGateway.PublishEvent("lifecycle", "connected", map[string]any{
+				"playerId":  welcome.PlayerID,
+				"room":      welcome.Room,
+				"seatIndex": welcome.SeatIndex,
+			})
+		},
+		OnPlayerJoin: func(p protocol.PlayerState) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("player_join", p)
+			b.botGateway.PublishEvent("players", "player_join", p)
+		},
+		OnPlayerLeave: func(ev protocol.PlayerLeaveData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("player_leave", ev)
+			b.botGateway.PublishEvent("players", "player_leave", ev)
+		},
+		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("avatar_updated", ev)
+			b.botGateway.PublishEvent("players", "avatar_updated", ev)
+		},
+		OnRoomSwitched: func(ev protocol.RoomSwitchedData) {
+			if !isActive() {
+				return
+			}
+			b.setLocalTransform(ev.SpawnTransform)
+			b.botGateway.SetRoomWorld(ev.Room.RoomID, ev.Room.WorldType, ev.Room.WorldOwnerPlayerID, ev.Room.WorldOwnerName)
+			if b.isBotActive() {
+				cl := ownerFn()
+				go func() {
+					_ = cl.SetWorldSubscribed(true)
+				}()
+			}
+			b.emitEvent("room_switched", ev)
+			b.botGateway.PublishEvent("lifecycle", "room_switched", ev)
+		},
+		OnSeatUpdated: func(ev protocol.SeatUpdatedData) {
+			if !isActive() {
+				return
+			}
+			if cl := ownerFn(); cl != nil && ev.PlayerID != 0 && ev.PlayerID == cl.PlayerID() {
+				b.setLocalTransform(ev.Transform)
+			}
+			b.emitEvent("seat_updated", ev)
+			b.botGateway.PublishEvent("players", "seat_updated", ev)
+		},
+		OnRoomLayoutUpdated: func(ev protocol.RoomLayoutUpdatedData) {
+			if !isActive() {
+				return
+			}
+			if cl := ownerFn(); cl != nil {
+				selfID := cl.PlayerID()
+				if selfID != 0 {
+					for _, s := range ev.Seats {
+						if s.PlayerID == selfID {
+							b.setLocalTransform(s.Transform)
+							break
+						}
+					}
+				}
+			}
+			b.emitEvent("room_layout_updated", ev)
+			b.botGateway.PublishEvent("lifecycle", "room_layout_updated", ev)
+		},
+		OnRoomWorldUpdated: func(ev protocol.RoomWorldUpdatedData) {
+			if !isActive() {
+				return
+			}
+			b.botGateway.SetRoomWorld(ev.RoomID, ev.WorldType, ev.WorldOwnerPlayerID, ev.WorldOwnerName)
+			if cl := ownerFn(); cl != nil {
+				selfID := cl.PlayerID()
+				if selfID != 0 {
+					for _, s := range ev.Seats {
+						if s.PlayerID == selfID {
+							b.setLocalTransform(s.Transform)
+							break
+						}
+					}
+				}
+				if b.isBotActive() && ev.WorldType == protocol.WorldTypeXR {
+					go func() {
+						_ = cl.SetWorldSubscribed(true)
+					}()
+				}
+			}
+			b.emitEvent("room_world_updated", ev)
+			b.botGateway.PublishEvent("lifecycle", "room_world_updated", ev)
+		},
+		OnXRWorldSync: func(ev protocol.XRWorldSyncData) {
+			if !isActive() {
+				return
+			}
+			b.botGateway.ApplyXRWorldSync(ev)
+			b.emitEvent("xr_world_sync", ev)
+		},
+		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("player_role_updated", ev)
+		},
+		OnChat: func(msg protocol.ChatBroadcastData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("chat", msg)
+			b.botGateway.RecordChat(msg)
+		},
+		OnPlayerPhoto: func(photo protocol.PlayerPhotoBroadcastData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("player_photo", photo)
+			b.botGateway.RecordPhoto(photo)
+		},
+		OnPlayerStatus: func(ev protocol.PlayerStatusBroadcastData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("player_status", ev)
+		},
+		OnPong: func(rttMs int64) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("pong", map[string]int64{"rttMs": rttMs})
+		},
+		OnServerError: func(ev protocol.ErrorData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("server_error", ev)
+			b.botGateway.PublishEvent("lifecycle", "server_error", ev)
+		},
+		OnDisconnected: func(err error) {
+			if !isActive() {
+				return
+			}
+			b.botAudio.StopSpeaking()
+			b.clearLocalTransform()
+			b.botGateway.ClearWorldSemantics()
+			b.botGateway.thinkingActive.Store(false)
+			if serverID == "" {
+				msg := ""
+				if err != nil {
+					msg = err.Error()
+				}
+				b.emitEvent("disconnected", map[string]string{"reason": msg})
+				b.botGateway.PublishEvent("lifecycle", "disconnected", map[string]string{"reason": msg})
+			}
+		},
+		OnBinaryFrame: func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte) {
+			if !isActive() {
+				return
+			}
+			if hdr.MsgType == protocol.MsgVoice {
+				b.botGateway.MarkPlayerSpeaking(hdr.PlayerID)
+				if b.isBotActive() {
+					b.botAudio.IngestRemoteVoice(hdr.PlayerID, hdr.SeqNum, hdr.Flags, payload)
+				}
+			}
+			b.broadcastBinary(rawFrame)
+		},
+	}
 }
 
 func (b *localBridge) setLocalTransform(tf protocol.Transform) {
@@ -493,8 +592,8 @@ func (b *localBridge) localTransform() (protocol.Transform, bool) {
 	if has {
 		return tf, true
 	}
-	if b.client != nil && b.client.IsConnected() {
-		return b.client.SpawnTransform(), true
+	if cl := b.activeClient(); cl != nil && cl.IsConnected() {
+		return cl.SpawnTransform(), true
 	}
 	return protocol.DefaultTransform(), false
 }
@@ -551,6 +650,22 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("PUT /bridge/servers/{id}", b.handleServerUpdate)
 	mux.HandleFunc("DELETE /bridge/servers/{id}", b.handleServerDelete)
 	mux.HandleFunc("POST /bridge/servers/ping", b.handleServersPing)
+	mux.HandleFunc("GET /bridge/servers/{id}/rooms", b.handleServerRoomsGet)
+	mux.HandleFunc("POST /bridge/servers/{id}/rooms", b.handleServerRoomCreate)
+
+	mux.HandleFunc("GET /bridge/connections", b.handleConnectionsGet)
+	mux.HandleFunc("POST /bridge/connections/{id}/connect", b.handleConnectionConnect)
+	mux.HandleFunc("POST /bridge/connections/{id}/disconnect", b.handleConnectionDisconnect)
+
+	mux.HandleFunc("GET /bridge/friends", b.handleFriendsGet)
+	mux.HandleFunc("POST /bridge/friends", b.handleFriendAdd)
+	mux.HandleFunc("DELETE /bridge/friends/{uuid}", b.handleFriendDelete)
+	mux.HandleFunc("POST /bridge/friends/refresh", b.handleFriendsRefresh)
+
+	mux.HandleFunc("GET /bridge/dm/conversations", b.handleDMConversationsGet)
+	mux.HandleFunc("GET /bridge/dm/{peerUuid}", b.handleDMHistoryGet)
+	mux.HandleFunc("POST /bridge/dm/{peerUuid}", b.handleDMSend)
+	mux.HandleFunc("POST /bridge/dm/{peerUuid}/read", b.handleDMReadMark)
 
 	mux.HandleFunc("GET /bridge/embedded-server/status", b.handleEmbeddedServerStatus)
 	mux.HandleFunc("PUT /bridge/embedded-server/config", b.handleEmbeddedServerConfig)
@@ -570,6 +685,8 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("GET /bridge/discover", b.handleDiscover)
 	mux.HandleFunc("GET /bridge/rooms", b.handleRooms)
 	mux.HandleFunc("POST /bridge/rooms/create", b.handleRoomCreate)
+	mux.HandleFunc("POST /bridge/rooms/join", b.handleRoomJoin)
+	mux.HandleFunc("POST /bridge/rooms/leave", b.handleRoomLeave)
 	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
 	mux.HandleFunc("POST /bridge/rooms/layout", b.handleRoomLayoutUpdate)
 	mux.HandleFunc("POST /bridge/rooms/world", b.handleRoomWorldUpdate)
@@ -625,6 +742,10 @@ func (b *localBridge) Start() (string, error) {
 		}
 	}
 
+	if b.multiMgr != nil {
+		b.multiMgr.Start()
+	}
+
 	return b.addr, nil
 }
 
@@ -643,6 +764,9 @@ func (b *localBridge) Stop() {
 	}
 	if b.botGateway != nil {
 		_ = b.botGateway.Stop()
+	}
+	if b.multiMgr != nil {
+		b.multiMgr.Stop()
 	}
 	b.client.Disconnect()
 	if b.embedded != nil {
@@ -802,11 +926,16 @@ func (b *localBridge) buildStoreResponseLocked(store clientcore.ClientProfileSto
 	if servers == nil {
 		servers = []clientcore.SavedServer{}
 	}
+	friends := store.Friends
+	if friends == nil {
+		friends = []clientcore.FriendEntry{}
+	}
 	return map[string]any{
 		"activeUuid": b.activeUUID,
 		"profiles":   views,
 		"models":     modelViews,
 		"servers":    servers,
+		"friends":    friends,
 		"cameraMode": clientcore.NormalizeCameraMode(store.CameraMode),
 	}
 }
@@ -839,6 +968,9 @@ func (b *localBridge) handleProfileSelect(w http.ResponseWriter, r *http.Request
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.OnProfileChanged()
+	}
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
@@ -855,6 +987,9 @@ func (b *localBridge) handleProfileCreate(w http.ResponseWriter, r *http.Request
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.OnProfileChanged()
+	}
 	writeBridgeJSON(w, http.StatusCreated, resp)
 }
 
@@ -888,6 +1023,9 @@ func (b *localBridge) handleProfileUpdate(w http.ResponseWriter, r *http.Request
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.OnProfileChanged()
+	}
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
@@ -926,6 +1064,9 @@ func (b *localBridge) handleProfileDelete(w http.ResponseWriter, r *http.Request
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.OnProfileChanged()
+	}
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
@@ -1290,8 +1431,8 @@ func (b *localBridge) handleModelSelect(w http.ResponseWriter, r *http.Request) 
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
 
-	if wearNow && b.client.IsConnected() {
-		hash, uploaded, upErr := b.client.UploadAndAnnounceAvatar(r.Context(), data, m.FileName)
+	if cl := b.activeClient(); wearNow && cl != nil && cl.IsConnected() && cl.InRoom() {
+		hash, uploaded, upErr := cl.UploadAndAnnounceAvatar(r.Context(), data, m.FileName)
 		if upErr != nil {
 			writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": upErr.Error()})
 			return
@@ -1316,9 +1457,11 @@ func (b *localBridge) handleServersGet(w http.ResponseWriter, r *http.Request) {
 
 func (b *localBridge) handleServerCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
-		Host string `json:"host"`
-		Port int    `json:"port"`
+		Name        string `json:"name"`
+		Host        string `json:"host"`
+		Port        int    `json:"port"`
+		Password    string `json:"password"`
+		AutoConnect *bool  `json:"autoConnect"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
@@ -1329,16 +1472,26 @@ func (b *localBridge) handleServerCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	autoConn := true
+	if req.AutoConnect != nil {
+		autoConn = *req.AutoConnect
+	}
+
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
 	saved := store.UpsertServer(clientcore.SavedServer{
-		Name: req.Name,
-		Host: req.Host,
-		Port: req.Port,
+		Name:        req.Name,
+		Host:        req.Host,
+		Port:        req.Port,
+		Password:    req.Password,
+		AutoConnect: autoConn,
 	})
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.SyncFromStore()
+	}
 	resp["server"] = saved
 	writeBridgeJSON(w, http.StatusCreated, resp)
 }
@@ -1346,9 +1499,11 @@ func (b *localBridge) handleServerCreate(w http.ResponseWriter, r *http.Request)
 func (b *localBridge) handleServerUpdate(w http.ResponseWriter, r *http.Request) {
 	id := protocol.NormalizeUUID(r.PathValue("id"))
 	var req struct {
-		Name string `json:"name"`
-		Host string `json:"host"`
-		Port int    `json:"port"`
+		Name        string  `json:"name"`
+		Host        string  `json:"host"`
+		Port        int     `json:"port"`
+		Password    *string `json:"password"`
+		AutoConnect *bool   `json:"autoConnect"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
@@ -1361,20 +1516,35 @@ func (b *localBridge) handleServerUpdate(w http.ResponseWriter, r *http.Request)
 
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
-	if store.FindServerIndex(id) < 0 {
+	idx := store.FindServerIndex(id)
+	if idx < 0 {
 		b.cfgMu.Unlock()
 		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "server not found"})
 		return
 	}
+	existing := store.Servers[idx]
+	pwd := existing.Password
+	if req.Password != nil {
+		pwd = *req.Password
+	}
+	autoConn := existing.AutoConnect
+	if req.AutoConnect != nil {
+		autoConn = *req.AutoConnect
+	}
 	saved := store.UpsertServer(clientcore.SavedServer{
-		ID:   id,
-		Name: req.Name,
-		Host: req.Host,
-		Port: req.Port,
+		ID:          id,
+		Name:        req.Name,
+		Host:        req.Host,
+		Port:        req.Port,
+		Password:    pwd,
+		AutoConnect: autoConn,
 	})
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.SyncFromStore()
+	}
 	resp["server"] = saved
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
@@ -1391,6 +1561,9 @@ func (b *localBridge) handleServerDelete(w http.ResponseWriter, r *http.Request)
 	_ = clientcore.SaveProfileStore(b.configPath, store)
 	resp := b.buildStoreResponseLocked(store)
 	b.cfgMu.Unlock()
+	if b.multiMgr != nil {
+		b.multiMgr.SyncFromStore()
+	}
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
@@ -1549,6 +1722,9 @@ func (b *localBridge) handleEmbeddedServerStart(w http.ResponseWriter, r *http.R
 		})
 		return
 	}
+	if b.multiMgr != nil {
+		b.multiMgr.SyncFromStore()
+	}
 	writeBridgeJSON(w, http.StatusOK, status)
 }
 
@@ -1556,6 +1732,9 @@ func (b *localBridge) handleEmbeddedServerStop(w http.ResponseWriter, r *http.Re
 	if err := b.embedded.Stop(); err != nil {
 		writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if b.multiMgr != nil {
+		b.multiMgr.SyncFromStore()
 	}
 	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
 }
@@ -2035,6 +2214,10 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if b.embedded != nil {
 		b.embedded.EnsureHostAdminForTarget(profile.LastServerAddr, profile.UUID)
 	}
+	if b.multiMgr != nil {
+		b.multiMgr.DisconnectMatchingAddr(profile.LastServerAddr)
+	}
+	b.setActiveRoomClient(nil, "")
 
 	roomID := protocol.LobbyRoomID
 	if req.RoomID != nil {
@@ -2092,7 +2275,7 @@ func (b *localBridge) handleDiscover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *localBridge) handleRooms(w http.ResponseWriter, r *http.Request) {
-	rooms, err := b.client.FetchRooms(r.Context())
+	rooms, err := b.activeClient().FetchRooms(r.Context())
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -2106,7 +2289,7 @@ func (b *localBridge) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius); err != nil {
+	if err := b.activeClient().CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2119,7 +2302,7 @@ func (b *localBridge) handleRoomSwitch(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.SwitchRoom(req.RoomID); err != nil {
+	if err := b.activeClient().SwitchRoom(req.RoomID); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2132,7 +2315,7 @@ func (b *localBridge) handleSeatSelect(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.SelectSeat(req.SeatIndex); err != nil {
+	if err := b.activeClient().SelectSeat(req.SeatIndex); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2145,7 +2328,7 @@ func (b *localBridge) handleRoomLayoutUpdate(w http.ResponseWriter, r *http.Requ
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.UpdateRoomLayoutWithRadius(req.LayoutType, req.RoundRadius); err != nil {
+	if err := b.activeClient().UpdateRoomLayoutWithRadius(req.LayoutType, req.RoundRadius); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2158,7 +2341,7 @@ func (b *localBridge) handleRoomWorldUpdate(w http.ResponseWriter, r *http.Reque
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.UpdateRoomWorld(req.Action, req.WorldType, req.WorldAssetHash); err != nil {
+	if err := b.activeClient().UpdateRoomWorld(req.Action, req.WorldType, req.WorldAssetHash); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2171,7 +2354,7 @@ func (b *localBridge) handleXRWorldSync(w http.ResponseWriter, r *http.Request) 
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid xr_world_sync body"})
 		return
 	}
-	if err := b.client.SendXRWorldSync(req); err != nil {
+	if err := b.activeClient().SendXRWorldSync(req); err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2184,7 +2367,7 @@ func (b *localBridge) handleWorldSubscribe(w http.ResponseWriter, r *http.Reques
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.SetWorldSubscribed(req.Subscribed); err != nil {
+	if err := b.activeClient().SetWorldSubscribed(req.Subscribed); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2197,7 +2380,7 @@ func (b *localBridge) handlePlayerRoleUpdate(w http.ResponseWriter, r *http.Requ
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if err := b.client.UpdatePlayerRole(req.PlayerID, req.UUID, req.IsAdmin); err != nil {
+	if err := b.activeClient().UpdatePlayerRole(req.PlayerID, req.UUID, req.IsAdmin); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2205,6 +2388,14 @@ func (b *localBridge) handlePlayerRoleUpdate(w http.ResponseWriter, r *http.Requ
 }
 
 func (b *localBridge) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	if b.multiMgr != nil && b.multiMgr.ActiveRoomServerID() != "" {
+		if err := b.multiMgr.LeaveRoom(r.Context()); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	b.client.Disconnect()
 	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -2217,7 +2408,7 @@ func (b *localBridge) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
 		return
 	}
-	if err := b.client.SendChat(req.Text); err != nil {
+	if err := b.activeClient().SendChat(req.Text); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2225,12 +2416,21 @@ func (b *localBridge) handleChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
+	cl := b.activeClient()
+	srvID := ""
+	if b.multiMgr != nil {
+		srvID = b.multiMgr.ActiveRoomServerID()
+	}
+	inRoom := cl != nil && cl.IsConnected() && cl.InRoom()
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
-		"connected": b.client.IsConnected(),
-		"playerId":  b.client.PlayerID(),
-		"uuid":      b.client.PlayerUUID(),
-		"rttMs":     b.client.RTTMs(),
-		"players":   b.client.Players(),
+		"connected": inRoom,
+		"inRoom":    inRoom,
+		"serverId":  srvID,
+		"room":      cl.Room(),
+		"playerId":  cl.PlayerID(),
+		"uuid":      cl.PlayerUUID(),
+		"rttMs":     cl.RTTMs(),
+		"players":   cl.Players(),
 	})
 }
 
@@ -2250,7 +2450,8 @@ func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request)
 		fileName = "avatar.vrm"
 	}
 
-	plainHash, saveErr := b.client.SaveLocalPlainAvatar(data)
+	cl := b.activeClient()
+	plainHash, saveErr := cl.SaveLocalPlainAvatar(data)
 	if saveErr == nil && plainHash != "" {
 		b.cfgMu.Lock()
 		store := b.loadStoreLocked()
@@ -2270,7 +2471,7 @@ func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request)
 		b.cfgMu.Unlock()
 	}
 
-	hash, uploaded, err := b.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
+	hash, uploaded, err := cl.UploadAndAnnounceAvatar(r.Context(), data, fileName)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -2310,7 +2511,7 @@ func (b *localBridge) handleAvatarRestore(w http.ResponseWriter, r *http.Request
 	if fileName == "" {
 		fileName = "saved_avatar.vrm"
 	}
-	hash, uploaded, err := b.client.UploadAndAnnounceAvatar(r.Context(), data, fileName)
+	hash, uploaded, err := b.activeClient().UploadAndAnnounceAvatar(r.Context(), data, fileName)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -2343,7 +2544,7 @@ func (b *localBridge) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 	hash := strings.ToLower(r.PathValue("hash"))
 	encrypted := r.URL.Query().Get("encrypted") == "1" || r.URL.Query().Get("encrypted") == "true"
 	iv := r.URL.Query().Get("iv")
-	data, _, err := b.client.GetAvatarBytes(r.Context(), hash, encrypted, iv)
+	data, _, err := b.activeClient().GetAvatarBytes(r.Context(), hash, encrypted, iv)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -2385,13 +2586,15 @@ func (b *localBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		if mt == websocket.MessageBinary && b.client.IsConnected() {
-			if hdr, payload, decErr := protocol.DecodeBinaryFrame(data); decErr == nil && hdr.MsgType == protocol.MsgTransform {
-				if tf, tfErr := protocol.DecodeTransformPayload(payload); tfErr == nil {
-					b.setLocalTransform(tf)
+		if mt == websocket.MessageBinary {
+			if cl := b.activeClient(); cl != nil && cl.IsConnected() && cl.InRoom() {
+				if hdr, payload, decErr := protocol.DecodeBinaryFrame(data); decErr == nil && hdr.MsgType == protocol.MsgTransform {
+					if tf, tfErr := protocol.DecodeTransformPayload(payload); tfErr == nil {
+						b.setLocalTransform(tf)
+					}
 				}
+				_ = cl.SendRawBinary(data)
 			}
-			_ = b.client.SendRawBinary(data)
 			continue
 		}
 		if mt == websocket.MessageText {
@@ -2508,6 +2711,287 @@ func withLoopbackCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (b *localBridge) activeProfileUUID() string {
+	b.cfgMu.Lock()
+	defer b.cfgMu.Unlock()
+	if b.activeUUID != "" {
+		return b.activeUUID
+	}
+	return b.loadStoreLocked().ActiveUUID
+}
+
+func (b *localBridge) handleConnectionsGet(w http.ResponseWriter, r *http.Request) {
+	if b.multiMgr == nil {
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"connections":        []serverConnView{},
+			"activeRoomServerId": "",
+		})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"connections":        b.multiMgr.SnapshotConnections(),
+		"activeRoomServerId": b.multiMgr.ActiveRoomServerID(),
+	})
+}
+
+func (b *localBridge) handleConnectionConnect(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if norm := protocol.NormalizeUUID(id); norm != "" {
+		id = norm
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := b.multiMgr.ConnectServer(r.Context(), id, req.Password); err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":       err.Error(),
+			"connections": b.multiMgr.SnapshotConnections(),
+		})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"connections":        b.multiMgr.SnapshotConnections(),
+		"activeRoomServerId": b.multiMgr.ActiveRoomServerID(),
+	})
+}
+
+func (b *localBridge) handleConnectionDisconnect(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if norm := protocol.NormalizeUUID(id); norm != "" {
+		id = norm
+	}
+	if err := b.multiMgr.DisconnectServer(id); err != nil {
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"connections":        b.multiMgr.SnapshotConnections(),
+		"activeRoomServerId": b.multiMgr.ActiveRoomServerID(),
+	})
+}
+
+func (b *localBridge) handleServerRoomsGet(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if norm := protocol.NormalizeUUID(id); norm != "" {
+		id = norm
+	}
+	rooms, err := b.multiMgr.RefreshServerRooms(r.Context(), id)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if rooms == nil {
+		rooms = []protocol.RoomInfo{}
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"serverId": id,
+		"rooms":    rooms,
+	})
+}
+
+func (b *localBridge) handleServerRoomCreate(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if norm := protocol.NormalizeUUID(id); norm != "" {
+		id = norm
+	}
+	var req protocol.RoomCreateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	created, err := b.multiMgr.CreateServerRoom(r.Context(), id, req)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	rooms := []protocol.RoomInfo{}
+	for _, c := range b.multiMgr.SnapshotConnections() {
+		if c.ID == id {
+			rooms = c.Rooms
+			break
+		}
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"serverId": id,
+		"room":     created,
+		"rooms":    rooms,
+	})
+}
+
+func (b *localBridge) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ServerID   string `json:"serverId"`
+		RoomID     uint32 `json:"roomId"`
+		ServerAddr string `json:"serverAddr"`
+		Password   string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	res, err := b.multiMgr.JoinRoom(r.Context(), req.ServerID, req.RoomID, req.ServerAddr, req.Password)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, res)
+}
+
+func (b *localBridge) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
+	if err := b.multiMgr.LeaveRoom(r.Context()); err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleFriendsGet(w http.ResponseWriter, r *http.Request) {
+	writeBridgeJSON(w, http.StatusOK, b.multiMgr.BuildFriendsPayload())
+}
+
+func (b *localBridge) handleFriendAdd(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UUID           string `json:"uuid"`
+		Nickname       string `json:"nickname"`
+		Note           string `json:"note"`
+		LastServerAddr string `json:"lastServerAddr"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	normUUID := protocol.NormalizeUUID(req.UUID)
+	if normUUID == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "uuid is required"})
+		return
+	}
+
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	store.UpsertFriend(clientcore.FriendEntry{
+		UUID:           normUUID,
+		Nickname:       req.Nickname,
+		Note:           req.Note,
+		LastServerAddr: req.LastServerAddr,
+	})
+	_ = clientcore.SaveProfileStore(b.configPath, store)
+	b.cfgMu.Unlock()
+
+	if b.multiMgr != nil {
+		b.multiMgr.OnFriendsChanged()
+	}
+	payload := b.multiMgr.BuildFriendsPayload()
+	b.emitEvent("friends_updated", payload)
+	writeBridgeJSON(w, http.StatusOK, payload)
+}
+
+func (b *localBridge) handleFriendDelete(w http.ResponseWriter, r *http.Request) {
+	targetUUID := protocol.NormalizeUUID(r.PathValue("uuid"))
+	if targetUUID == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "uuid is required"})
+		return
+	}
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	removed := store.RemoveFriend(targetUUID)
+	if removed {
+		_ = clientcore.SaveProfileStore(b.configPath, store)
+	}
+	b.cfgMu.Unlock()
+	if !removed {
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "friend not found"})
+		return
+	}
+
+	if b.multiMgr != nil {
+		b.multiMgr.OnFriendsChanged()
+	}
+	payload := b.multiMgr.BuildFriendsPayload()
+	b.emitEvent("friends_updated", payload)
+	writeBridgeJSON(w, http.StatusOK, payload)
+}
+
+func (b *localBridge) handleFriendsRefresh(w http.ResponseWriter, r *http.Request) {
+	if b.multiMgr != nil {
+		b.multiMgr.RefreshAllPresence(r.Context())
+	}
+	writeBridgeJSON(w, http.StatusOK, b.multiMgr.BuildFriendsPayload())
+}
+
+func (b *localBridge) handleDMConversationsGet(w http.ResponseWriter, r *http.Request) {
+	ownerUUID := b.activeProfileUUID()
+	list := b.dmStore.Conversations(ownerUUID)
+	if list == nil {
+		list = []clientcore.DMConversationSummary{}
+	}
+	totalUnread := 0
+	for _, c := range list {
+		totalUnread += c.UnreadCount
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"conversations": list,
+		"totalUnread":   totalUnread,
+	})
+}
+
+func (b *localBridge) handleDMHistoryGet(w http.ResponseWriter, r *http.Request) {
+	peerUUID := protocol.NormalizeUUID(r.PathValue("peerUuid"))
+	if peerUUID == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "peerUuid is required"})
+		return
+	}
+	ownerUUID := b.activeProfileUUID()
+	msgs := b.dmStore.History(ownerUUID, peerUUID)
+	if msgs == nil {
+		msgs = []clientcore.DMRecord{}
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"peerUuid": peerUUID,
+		"messages": msgs,
+	})
+}
+
+func (b *localBridge) handleDMSend(w http.ResponseWriter, r *http.Request) {
+	peerUUID := protocol.NormalizeUUID(r.PathValue("peerUuid"))
+	if peerUUID == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "peerUuid is required"})
+		return
+	}
+	var req struct {
+		Text     string `json:"text"`
+		ServerID string `json:"serverId"`
+		PeerName string `json:"peerName"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	rec, err := b.multiMgr.SendDirectMessage(r.Context(), peerUUID, req.Text, req.ServerID, req.PeerName)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"record": rec,
+	})
+}
+
+func (b *localBridge) handleDMReadMark(w http.ResponseWriter, r *http.Request) {
+	peerUUID := protocol.NormalizeUUID(r.PathValue("peerUuid"))
+	if peerUUID == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "peerUuid is required"})
+		return
+	}
+	ownerUUID := b.activeProfileUUID()
+	b.dmStore.MarkRead(ownerUUID, peerUUID)
+	b.emitEvent("dm_read", map[string]string{"peerUuid": peerUUID})
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func writeBridgeJSON(w http.ResponseWriter, status int, v any) {

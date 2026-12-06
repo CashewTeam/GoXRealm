@@ -269,7 +269,7 @@ func (a *ServerApp) renderMetricsStrip(c *ui.Context, snap DashboardSnapshot) {
 			c,
 			"在线玩家",
 			fmt.Sprintf("%d / %d", snap.Status.OnlinePlayers, snap.Config.MaxPlayers),
-			fmt.Sprintf("活跃房间: %d (公共大厅 #0)", maxInt(1, snap.Status.RoomCount)),
+			fmt.Sprintf("房间内 %d · 社交在线 %d · 房间 %d", snap.Status.InRoomPlayers, snap.Status.SocialPlayers, maxInt(1, snap.Status.RoomCount)),
 		)
 		a.metricCard(
 			c,
@@ -315,6 +315,11 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Text(c, fmt.Sprintf("房间 #%d · %s", room.RoomID, room.Name)).FontSize(15).Bold().TextColor(colText)
 						ui.Badge(c, room.LayoutType.String())
+						if room.WorldType == protocol.WorldTypeXR {
+							ui.Badge(c, "XR 空间")
+						} else if room.WorldType == protocol.WorldTypeUSD {
+							ui.Badge(c, "USD 预留")
+						}
 						ui.Badge(c, fmt.Sprintf("%d / %d 人", len(room.Players), room.MaxPlayers))
 					})
 
@@ -325,60 +330,87 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 						if len(snap.LANAddresses) > 0 {
 							addr = snap.LANAddresses[0]
 						}
-						ui.Text(c, fmt.Sprintf("当前大厅暂无在线玩家。请在客户端输入 %s 加入联机。", addr)).FontSize(13).TextColor(colMuted)
+						ui.Text(c, fmt.Sprintf("当前房间暂无在房玩家。请在客户端输入 %s 加入联机。", addr)).FontSize(13).TextColor(colMuted)
 						return
 					}
 
-					// Table header
-					ui.Row(c).FillWidth().Padding(6, 10).Radius(6).Background(colCardAlt).Gap(8).Children(func() {
-						ui.Text(c, "座位").Width(52).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "UUID").Width(105).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "昵称").Grow(1).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "类型").Width(72).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "VRM Hash").Width(110).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "加入时间").Width(70).FontSize(12).Bold().TextColor(colMuted)
-						ui.Text(c, "权限管理").Width(112).FontSize(12).Bold().TextColor(colMuted)
-					})
+					a.renderPlayerTable(c, room.Players, true)
+				})
+			}
 
-					for _, p := range room.Players {
-						hashLabel := "默认占位体"
-						if len(p.AvatarHash) >= 12 {
-							hashLabel = p.AvatarHash[:12] + "..."
-						}
-						uuidLabel := p.UUID
-						if len(uuidLabel) > 12 {
-							uuidLabel = uuidLabel[:12] + "..."
-						}
-						seatLabel := fmt.Sprintf("#%d", p.SeatIndex)
-						nameLabel := fmt.Sprintf("%s (#%d)", p.Name, p.PlayerID)
-						if p.IsAdmin {
-							nameLabel += " [管理员]"
-						}
-						ui.Row(c).FillWidth().Padding(7, 10).Radius(6).Border(1, colBorder).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, seatLabel).Width(52).FontSize(12).Bold().TextColor(colAmber)
-							ui.Text(c, uuidLabel).Width(105).FontSize(12).Bold().TextColor(colInfoLog)
-							ui.Text(c, nameLabel).Grow(1).FontSize(13).TextColor(colText)
-							ui.Text(c, p.ClientType.String()).Width(72).FontSize(12).TextColor(colGreen)
-							ui.Text(c, hashLabel).Width(110).FontSize(12).TextColor(colMuted)
-							ui.Text(c, p.JoinedAt.Format("15:04:05")).Width(70).FontSize(12).TextColor(colMuted)
-							ui.Row(c).Width(112).AlignItems(ui.Center).Children(func() {
-								playerUUID := p.UUID
-								if p.IsAdmin {
-									if ui.Button(c, "取消管理员").Clicked() {
-										go func(u string) { _ = a.ctrl.SetPlayerAdmin(u, false) }(playerUUID)
-									}
-								} else {
-									if ui.Button(c, "设为管理员").Clicked() {
-										go func(u string) { _ = a.ctrl.SetPlayerAdmin(u, true) }(playerUUID)
-									}
-								}
-							})
-						})
-					}
+			if len(snap.SocialPlayers) > 0 {
+				ui.Column(c).FillWidth().Padding(14, 16).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "在线大厅 / 社交连接（未进房）").FontSize(15).Bold().TextColor(colText)
+						ui.Badge(c, fmt.Sprintf("%d 人在线", len(snap.SocialPlayers)))
+					})
+					ui.Divider(c)
+					a.renderPlayerTable(c, snap.SocialPlayers, false)
 				})
 			}
 		})
 	})
+}
+
+func (a *ServerApp) renderPlayerTable(c *ui.Context, players []core.PlayerSnapshot, inRoom bool) {
+	ui.Row(c).FillWidth().Padding(6, 10).Radius(6).Background(colCardAlt).Gap(8).Children(func() {
+		if inRoom {
+			ui.Text(c, "座位").Width(52).FontSize(12).Bold().TextColor(colMuted)
+		} else {
+			ui.Text(c, "状态").Width(52).FontSize(12).Bold().TextColor(colMuted)
+		}
+		ui.Text(c, "UUID").Width(105).FontSize(12).Bold().TextColor(colMuted)
+		ui.Text(c, "昵称").Grow(1).FontSize(12).Bold().TextColor(colMuted)
+		ui.Text(c, "类型").Width(72).FontSize(12).Bold().TextColor(colMuted)
+		if inRoom {
+			ui.Text(c, "VRM Hash").Width(110).FontSize(12).Bold().TextColor(colMuted)
+		}
+		ui.Text(c, "上线时间").Width(70).FontSize(12).Bold().TextColor(colMuted)
+		ui.Text(c, "权限管理").Width(112).FontSize(12).Bold().TextColor(colMuted)
+	})
+
+	for _, p := range players {
+		hashLabel := "默认占位体"
+		if len(p.AvatarHash) >= 12 {
+			hashLabel = p.AvatarHash[:12] + "..."
+		}
+		uuidLabel := p.UUID
+		if len(uuidLabel) > 12 {
+			uuidLabel = uuidLabel[:12] + "..."
+		}
+		leadLabel := "社交"
+		leadColor := colInfoLog
+		if inRoom {
+			leadLabel = fmt.Sprintf("#%d", p.SeatIndex)
+			leadColor = colAmber
+		}
+		nameLabel := fmt.Sprintf("%s (#%d)", p.Name, p.PlayerID)
+		if p.IsAdmin {
+			nameLabel += " [管理员]"
+		}
+		ui.Row(c).FillWidth().Padding(7, 10).Radius(6).Border(1, colBorder).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, leadLabel).Width(52).FontSize(12).Bold().TextColor(leadColor)
+			ui.Text(c, uuidLabel).Width(105).FontSize(12).Bold().TextColor(colInfoLog)
+			ui.Text(c, nameLabel).Grow(1).FontSize(13).TextColor(colText)
+			ui.Text(c, p.ClientType.String()).Width(72).FontSize(12).TextColor(colGreen)
+			if inRoom {
+				ui.Text(c, hashLabel).Width(110).FontSize(12).TextColor(colMuted)
+			}
+			ui.Text(c, p.JoinedAt.Format("15:04:05")).Width(70).FontSize(12).TextColor(colMuted)
+			ui.Row(c).Width(112).AlignItems(ui.Center).Children(func() {
+				playerUUID := p.UUID
+				if p.IsAdmin {
+					if ui.Button(c, "取消管理员").Clicked() {
+						go func(u string) { _ = a.ctrl.SetPlayerAdmin(u, false) }(playerUUID)
+					}
+				} else {
+					if ui.Button(c, "设为管理员").Clicked() {
+						go func(u string) { _ = a.ctrl.SetPlayerAdmin(u, true) }(playerUUID)
+					}
+				}
+			})
+		})
+	}
 }
 
 func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -33,6 +34,7 @@ type Server struct {
 
 	nextPlayerID  atomic.Uint32
 	nextRoomID    atomic.Uint32
+	nextDMSeq     atomic.Uint64
 	rxPackets     atomic.Uint64
 	txPackets     atomic.Uint64
 	rxBytes       atomic.Uint64
@@ -161,7 +163,9 @@ func (s *Server) SetAdmin(uuid string, isAdmin bool) bool {
 	var room *Room
 	if player != nil {
 		player.SetAdmin(isAdmin)
-		room = s.rooms[player.RoomID()]
+		if player.InRoom() {
+			room = s.rooms[player.RoomID()]
+		}
 	}
 	s.mu.Unlock()
 
@@ -254,13 +258,23 @@ func (s *Server) UnsubscribeEvents(id uint64) {
 
 func (s *Server) GetStatus() ServerStatus {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return ServerStatus{
+	inRoomCount := 0
+	socialCount := 0
+	for _, p := range s.players {
+		if p != nil && p.InRoom() {
+			inRoomCount++
+		} else if p != nil {
+			socialCount++
+		}
+	}
+	st := ServerStatus{
 		Running:       s.running,
 		ServerName:    s.cfg.ServerName,
 		ListenAddr:    s.cfg.ListenAddr,
 		StartedAt:     s.startedAt,
 		OnlinePlayers: len(s.players),
+		InRoomPlayers: inRoomCount,
+		SocialPlayers: socialCount,
 		RoomCount:     len(s.rooms),
 		RxPackets:     s.rxPackets.Load(),
 		TxPackets:     s.txPackets.Load(),
@@ -268,6 +282,22 @@ func (s *Server) GetStatus() ServerStatus {
 		TxBytes:       s.txBytes.Load(),
 		DroppedFrames: s.droppedFrames.Load(),
 	}
+	s.mu.RUnlock()
+	return st
+}
+
+// ListSocialPlayers returns snapshots of all connected players currently in social-only mode (not in any room).
+func (s *Server) ListSocialPlayers() []PlayerSnapshot {
+	s.mu.RLock()
+	list := make([]PlayerSnapshot, 0, len(s.players))
+	for _, p := range s.players {
+		if p != nil && !p.InRoom() {
+			list = append(list, p.Snapshot())
+		}
+	}
+	s.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].PlayerID < list[j].PlayerID })
+	return list
 }
 
 func (s *Server) GetHealth() protocol.HealthResponse {
@@ -354,7 +384,7 @@ func (s *Server) CreateRoomWithOptions(
 }
 
 // RegisterPlayer validates protocol version, password auth, performs X25519 key derivation
-// if clientPubKey is supplied, joins the requested room (default Lobby 0), and broadcasts join.
+// if clientPubKey is supplied, joins the requested room (or social-only online mode), and notifies peers.
 func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Player, protocol.WelcomeData, error) {
 	if hello.ProtocolVersion != 0 && hello.ProtocolVersion != protocol.ProtocolVersion {
 		return nil, protocol.WelcomeData{}, fmt.Errorf("unsupported protocol version: %d", hello.ProtocolVersion)
@@ -367,14 +397,20 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		}
 	}
 
-	s.mu.RLock()
-	room, ok := s.rooms[hello.RoomID]
-	if !ok {
-		room = s.rooms[protocol.LobbyRoomID]
-	}
-	s.mu.RUnlock()
-	if room == nil {
-		return nil, protocol.WelcomeData{}, ErrRoomNotFound
+	socialMode := strings.EqualFold(strings.TrimSpace(hello.Mode), protocol.SessionModeSocial)
+
+	var room *Room
+	if !socialMode {
+		s.mu.RLock()
+		var ok bool
+		room, ok = s.rooms[hello.RoomID]
+		if !ok {
+			room = s.rooms[protocol.LobbyRoomID]
+		}
+		s.mu.RUnlock()
+		if room == nil {
+			return nil, protocol.WelcomeData{}, ErrRoomNotFound
+		}
 	}
 
 	var sessionKey []byte
@@ -385,13 +421,15 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		if err != nil {
 			return nil, protocol.WelcomeData{}, fmt.Errorf("key exchange failed: %w", err)
 		}
-		wrapped, err := vrmcrypto.SealBox(derived, room.Key)
-		if err != nil {
-			return nil, protocol.WelcomeData{}, fmt.Errorf("seal room key: %w", err)
-		}
 		sessionKey = derived
-		roomKeyEnc = wrapped
 		serverPub = s.serverPubKey
+		if !socialMode && room != nil {
+			wrapped, err := vrmcrypto.SealBox(derived, room.Key)
+			if err != nil {
+				return nil, protocol.WelcomeData{}, fmt.Errorf("seal room key: %w", err)
+			}
+			roomKeyEnc = wrapped
+		}
 	}
 
 	playerUUID := protocol.NormalizeUUID(hello.UUID)
@@ -413,10 +451,37 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	}
 
 	pid := s.nextPlayerID.Add(1)
-	player := newPlayer(pid, playerUUID, hello, room.ID, sessionKey, sender)
+	roomID := uint32(0)
+	if !socialMode && room != nil {
+		roomID = room.ID
+	}
+	player := newPlayer(pid, playerUUID, hello, roomID, sessionKey, sender)
 	isAdmin := s.IsAdminUUID(playerUUID)
 	player.SetAdmin(isAdmin)
 
+	if socialMode {
+		player.SetInRoom(false)
+		player.SetWorldSubscribed(false)
+
+		s.mu.Lock()
+		s.players[pid] = player
+		s.playersByUUID[playerUUID] = player
+		s.mu.Unlock()
+
+		welcome := protocol.WelcomeData{
+			PlayerID:     pid,
+			UUID:         playerUUID,
+			IsAdmin:      isAdmin,
+			InRoom:       false,
+			ServerPubKey: serverPub,
+		}
+		s.notifyPresenceChanged(playerUUID)
+		s.events.Publish(LevelInfo, "social", fmt.Sprintf("player online (social mode): uuid=%s id=%d name=%q type=%s encrypted=%v",
+			shortUUID(playerUUID), pid, player.Name, player.ClientType, sessionKey != nil))
+		return player, welcome, nil
+	}
+
+	player.SetInRoom(true)
 	existing, seatIdx, spawnTf, err := room.Add(player)
 	if err != nil {
 		return nil, protocol.WelcomeData{}, err
@@ -431,6 +496,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		PlayerID:       pid,
 		UUID:           playerUUID,
 		IsAdmin:        isAdmin,
+		InRoom:         true,
 		ServerPubKey:   serverPub,
 		RoomKeyEnc:     roomKeyEnc,
 		Room:           room.Info(),
@@ -442,10 +508,109 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
 		s.broadcastText(room, joinBytes, pid)
 	}
+	s.notifyPresenceChanged(playerUUID)
 
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player joined: uuid=%s id=%d name=%q type=%s room=%d seat=#%d encrypted=%v",
 		shortUUID(playerUUID), pid, player.Name, player.ClientType, room.ID, seatIdx, sessionKey != nil))
 	return player, welcome, nil
+}
+
+// JoinRoom upgrades a social-mode player into targetRoomID (or switches rooms if already in a room).
+func (s *Server) JoinRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSwitchedData, error) {
+	s.mu.RLock()
+	player, ok := s.players[playerID]
+	if !ok {
+		s.mu.RUnlock()
+		return protocol.RoomSwitchedData{}, fmt.Errorf("player not found")
+	}
+	if player.InRoom() {
+		s.mu.RUnlock()
+		return s.SwitchRoom(playerID, targetRoomID)
+	}
+	targetRoom, targetExists := s.rooms[targetRoomID]
+	s.mu.RUnlock()
+
+	if !targetExists {
+		return protocol.RoomSwitchedData{}, ErrRoomNotFound
+	}
+
+	existing, seatIdx, spawnTf, err := targetRoom.Add(player)
+	if err != nil {
+		return protocol.RoomSwitchedData{}, err
+	}
+	player.SetRoomID(targetRoomID)
+	player.SetInRoom(true)
+	player.SetWorldSubscribed(player.ClientType != protocol.ClientTypeXR)
+
+	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
+		s.broadcastText(targetRoom, joinBytes, playerID)
+	}
+
+	var keyEnc string
+	if sk := player.SessionKey(); len(sk) > 0 {
+		keyEnc, _ = vrmcrypto.SealBox(sk, targetRoom.Key)
+	}
+
+	s.notifyPresenceChanged(player.UUID)
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) joined room #%d (seat=#%d)",
+		player.ID, player.Name, targetRoomID, seatIdx))
+
+	return protocol.RoomSwitchedData{
+		Room:           targetRoom.Info(),
+		SeatIndex:      seatIdx,
+		SpawnTransform: spawnTf,
+		Players:        existing,
+		RoomKeyEnc:     keyEnc,
+	}, nil
+}
+
+// LeaveRoom demotes an in-room player back to social online mode without disconnecting their session.
+func (s *Server) LeaveRoom(playerID uint32, reason string) (protocol.RoomLeftData, error) {
+	s.mu.RLock()
+	player, ok := s.players[playerID]
+	if !ok {
+		s.mu.RUnlock()
+		return protocol.RoomLeftData{}, fmt.Errorf("player not found")
+	}
+	if !player.InRoom() {
+		s.mu.RUnlock()
+		return protocol.RoomLeftData{Reason: reason}, nil
+	}
+	oldRoomID := player.RoomID()
+	oldRoom := s.rooms[oldRoomID]
+	s.mu.RUnlock()
+
+	if strings.TrimSpace(reason) == "" {
+		reason = "room_leave"
+	}
+
+	if oldRoom != nil {
+		_, _, worldEv := oldRoom.RemoveAndCheckWorldOwner(playerID)
+		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
+			PlayerID: playerID,
+			UUID:     player.UUID,
+			Reason:   reason,
+		}); err == nil {
+			s.broadcastText(oldRoom, leaveBytes, playerID)
+		}
+		if worldEv != nil && oldRoom.Count() > 0 {
+			s.broadcastRoomWorldUpdated(oldRoom, *worldEv)
+		}
+		s.reapEmptyRoomIfCustom(oldRoomID)
+	}
+
+	player.SetInRoom(false)
+	player.SetRoomID(0)
+	player.SetSeat(0, protocol.DefaultTransform())
+	player.SetWorldSubscribed(false)
+
+	s.notifyPresenceChanged(player.UUID)
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) left room #%d to social mode (%s)",
+		player.ID, player.Name, oldRoomID, reason))
+	return protocol.RoomLeftData{
+		RoomID: oldRoomID,
+		Reason: reason,
+	}, nil
 }
 
 // SwitchRoom moves a player from their current room to targetRoomID, reaping empty custom rooms.
@@ -455,6 +620,10 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 	if !ok {
 		s.mu.RUnlock()
 		return protocol.RoomSwitchedData{}, fmt.Errorf("player not found")
+	}
+	if !player.InRoom() {
+		s.mu.RUnlock()
+		return s.JoinRoom(playerID, targetRoomID)
 	}
 	oldRoomID := player.RoomID()
 	oldRoom := s.rooms[oldRoomID]
@@ -515,6 +684,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		keyEnc, _ = vrmcrypto.SealBox(sk, targetRoom.Key)
 	}
 
+	s.notifyPresenceChanged(player.UUID)
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) switched room %d -> %d (seat=#%d)",
 		player.ID, player.Name, oldRoomID, targetRoomID, seatIdx))
 
@@ -554,16 +724,20 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 	}
 	var room *Room
 	var roomID uint32
+	wasInRoom := false
 	if ok {
-		roomID = player.RoomID()
-		room = s.rooms[roomID]
+		wasInRoom = player.InRoom()
+		if wasInRoom {
+			roomID = player.RoomID()
+			room = s.rooms[roomID]
+		}
 	}
 	s.mu.Unlock()
 
 	if !ok {
 		return
 	}
-	if room != nil {
+	if wasInRoom && room != nil {
 		_, _, worldEv := room.RemoveAndCheckWorldOwner(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
@@ -577,6 +751,7 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		}
 		s.reapEmptyRoomIfCustom(roomID)
 	}
+	s.notifyPresenceChanged(player.UUID)
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player left: uuid=%s id=%d name=%q reason=%s",
 		shortUUID(player.UUID), player.ID, player.Name, reason))
 }
@@ -589,7 +764,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 	s.mu.RLock()
 	player, ok := s.players[playerID]
 	var room *Room
-	if ok {
+	if ok && player.InRoom() {
 		room = s.rooms[player.RoomID()]
 	}
 	s.mu.RUnlock()
@@ -744,6 +919,66 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		s.events.Publish(LevelInfo, "avatar", fmt.Sprintf("player uuid=%s (%s) updated avatar hash=%s encrypted=%v",
 			shortUUID(player.UUID), player.Name, shortHash(req.AvatarHash), req.Encrypted))
 
+	case protocol.TypeRoomJoin:
+		var req protocol.RoomJoinRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_ROOM", "invalid room_join payload")
+			return
+		}
+		switched, err := s.JoinRoom(player.ID, req.RoomID)
+		if err != nil {
+			s.sendError(player, "ROOM_JOIN_FAILED", err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitched, env.Seq, switched); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypeRoomLeave:
+		left, err := s.LeaveRoom(player.ID, "room_leave")
+		if err != nil {
+			s.sendError(player, "ROOM_LEAVE_FAILED", err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomLeft, env.Seq, left); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypeDMSend:
+		var req protocol.DMSendRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_DM", "invalid dm_send payload")
+			return
+		}
+		s.handleDirectMessageSend(player, req)
+
+	case protocol.TypePresenceQuery:
+		var req protocol.PresenceQueryRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_PRESENCE_QUERY", "invalid presence_query payload")
+			return
+		}
+		users := s.queryUsersPresence(req.UUIDs)
+		if out, err := protocol.MarshalEnvelope(protocol.TypePresenceResult, env.Seq, protocol.PresenceResultData{
+			Users: users,
+		}); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypePresenceSubscribe:
+		var req protocol.PresenceSubscribeRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendError(player, "INVALID_PRESENCE_SUB", "invalid presence_subscribe payload")
+			return
+		}
+		cleaned := player.SetWatchedUUIDs(req.UUIDs)
+		users := s.queryUsersPresence(cleaned)
+		if out, err := protocol.MarshalEnvelope(protocol.TypePresenceResult, env.Seq, protocol.PresenceResultData{
+			Users: users,
+		}); err == nil {
+			s.sendText(player, out)
+		}
+
 	case protocol.TypeRoomList:
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomList, env.Seq, s.GetRoomsResponse()); err == nil {
 			s.sendText(player, out)
@@ -760,7 +995,12 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendError(player, "ROOM_CREATE_FAILED", err.Error())
 			return
 		}
-		switched, err := s.SwitchRoom(player.ID, info.RoomID)
+		var switched protocol.RoomSwitchedData
+		if player.InRoom() {
+			switched, err = s.SwitchRoom(player.ID, info.RoomID)
+		} else {
+			switched, err = s.JoinRoom(player.ID, info.RoomID)
+		}
 		if err != nil {
 			s.sendError(player, "ROOM_SWITCH_FAILED", err.Error())
 			return
@@ -1015,7 +1255,7 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 	s.mu.RLock()
 	player, ok := s.players[playerID]
 	var room *Room
-	if ok {
+	if ok && player.InRoom() {
 		room = s.rooms[player.RoomID()]
 	}
 	s.mu.RUnlock()
@@ -1095,6 +1335,191 @@ func (s *Server) broadcastText(room *Room, data []byte, excludeID uint32) {
 func (s *Server) broadcastRoomWorldUpdated(room *Room, ev protocol.RoomWorldUpdatedData) {
 	if out, err := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdated, 0, ev); err == nil {
 		s.broadcastText(room, out, 0)
+	}
+}
+
+func (s *Server) buildUserPresenceLocked(normUUID string) protocol.UserPresence {
+	if normUUID == "" {
+		return protocol.UserPresence{}
+	}
+	p, online := s.playersByUUID[normUUID]
+	if !online || p == nil {
+		return protocol.UserPresence{
+			UUID:   normUUID,
+			Online: false,
+		}
+	}
+	up := protocol.UserPresence{
+		UUID:       normUUID,
+		Online:     true,
+		Name:       p.Name,
+		ClientType: p.ClientType,
+		InRoom:     p.InRoom(),
+	}
+	if up.InRoom {
+		rid := p.RoomID()
+		up.RoomID = rid
+		if r := s.rooms[rid]; r != nil {
+			up.RoomName = r.Info().Name
+		}
+	}
+	return up
+}
+
+// QueryUsersPresence returns the current online & room status for each requested UUID (capped at MaxPresenceQueryUUIDs).
+func (s *Server) QueryUsersPresence(uuids []string) []protocol.UserPresence {
+	return s.queryUsersPresence(uuids)
+}
+
+func (s *Server) queryUsersPresence(uuids []string) []protocol.UserPresence {
+	seen := make(map[string]struct{}, len(uuids))
+	norms := make([]string, 0, len(uuids))
+	for _, raw := range uuids {
+		n := protocol.NormalizeUUID(raw)
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		norms = append(norms, n)
+		if len(norms) >= protocol.MaxPresenceQueryUUIDs {
+			break
+		}
+	}
+	out := make([]protocol.UserPresence, 0, len(norms))
+	s.mu.RLock()
+	for _, n := range norms {
+		out = append(out, s.buildUserPresenceLocked(n))
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+func (s *Server) notifyPresenceChanged(uuid string) {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return
+	}
+	s.mu.RLock()
+	up := s.buildUserPresenceLocked(norm)
+	watchers := make([]*Player, 0)
+	for _, p := range s.players {
+		if p.WatchesUUID(norm) {
+			watchers = append(watchers, p)
+		}
+	}
+	s.mu.RUnlock()
+	if len(watchers) == 0 {
+		return
+	}
+	payload, err := protocol.MarshalEnvelope(protocol.TypePresenceUpdate, 0, protocol.PresenceUpdateData{
+		User: up,
+	})
+	if err != nil {
+		return
+	}
+	for _, w := range watchers {
+		s.sendText(w, payload)
+	}
+}
+
+func (s *Server) handleDirectMessageSend(sender *Player, req protocol.DMSendRequest) {
+	nowMs := time.Now().UnixMilli()
+	targetUUID := protocol.NormalizeUUID(req.TargetUUID)
+	if targetUUID == "" {
+		if out, err := protocol.MarshalEnvelope(protocol.TypeDMAck, 0, protocol.DMAckData{
+			ClientMsgID: req.ClientMsgID,
+			TargetUUID:  req.TargetUUID,
+			Delivered:   false,
+			Reason:      "invalid_target",
+			Timestamp:   nowMs,
+		}); err == nil {
+			s.sendText(sender, out)
+		}
+		return
+	}
+
+	plainText := req.Text
+	if req.Encrypted {
+		sk := sender.SessionKey()
+		if len(sk) != vrmcrypto.KeySize {
+			s.sendError(sender, "DM_CRYPTO_ERROR", "session key unavailable for encrypted dm")
+			return
+		}
+		ct, err1 := base64.StdEncoding.DecodeString(req.Text)
+		iv, err2 := base64.StdEncoding.DecodeString(req.IV)
+		if err1 != nil || err2 != nil {
+			s.sendError(sender, "INVALID_DM", "invalid encrypted dm encoding")
+			return
+		}
+		pt, err := vrmcrypto.DecryptWithNonce(sk, iv, ct)
+		if err != nil {
+			s.sendError(sender, "DM_CRYPTO_ERROR", "failed to decrypt dm payload")
+			return
+		}
+		plainText = string(pt)
+	}
+
+	plainText = strings.TrimSpace(plainText)
+	if plainText == "" {
+		return
+	}
+	if runes := []rune(plainText); len(runes) > protocol.MaxDirectMessageRunes {
+		plainText = string(runes[:protocol.MaxDirectMessageRunes])
+	}
+
+	s.mu.RLock()
+	target := s.playersByUUID[targetUUID]
+	s.mu.RUnlock()
+
+	if target == nil {
+		if out, err := protocol.MarshalEnvelope(protocol.TypeDMAck, 0, protocol.DMAckData{
+			ClientMsgID: req.ClientMsgID,
+			TargetUUID:  targetUUID,
+			Delivered:   false,
+			Reason:      "offline",
+			Timestamp:   nowMs,
+		}); err == nil {
+			s.sendText(sender, out)
+		}
+		return
+	}
+
+	msgID := fmt.Sprintf("dm-%d-%d", nowMs, s.nextDMSeq.Add(1))
+	dmMsg := protocol.DMMessageData{
+		MessageID:   msgID,
+		ClientMsgID: req.ClientMsgID,
+		FromUUID:    sender.UUID,
+		FromName:    sender.Name,
+		TargetUUID:  targetUUID,
+		Text:        plainText,
+		Timestamp:   nowMs,
+	}
+
+	if targetKey := target.SessionKey(); len(targetKey) == vrmcrypto.KeySize {
+		if nonce, err := vrmcrypto.GenerateNonce(); err == nil {
+			if ct, err := vrmcrypto.EncryptWithNonce(targetKey, nonce, []byte(plainText)); err == nil {
+				dmMsg.Text = base64.StdEncoding.EncodeToString(ct)
+				dmMsg.Encrypted = true
+				dmMsg.IV = base64.StdEncoding.EncodeToString(nonce)
+			}
+		}
+	}
+
+	if out, err := protocol.MarshalEnvelope(protocol.TypeDMMessage, 0, dmMsg); err == nil {
+		s.sendText(target, out)
+	}
+
+	if ackOut, err := protocol.MarshalEnvelope(protocol.TypeDMAck, 0, protocol.DMAckData{
+		MessageID:   msgID,
+		ClientMsgID: req.ClientMsgID,
+		TargetUUID:  targetUUID,
+		Delivered:   true,
+		Timestamp:   nowMs,
+	}); err == nil {
+		s.sendText(sender, ackOut)
 	}
 }
 

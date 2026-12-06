@@ -527,13 +527,13 @@ func (g *botAPIGateway) ClearWorldSemantics() {
 }
 
 func (g *botAPIGateway) lookupPlayerTransformAndName(playerID uint32, fallbackName string) (protocol.Transform, string, bool) {
-	if playerID == 0 || g.bridge == nil || g.bridge.client == nil {
+	if playerID == 0 || g.bridge == nil || g.bridge.activeClient() == nil {
 		return protocol.Transform{}, fallbackName, false
 	}
-	if selfID := g.bridge.client.PlayerID(); selfID != 0 && playerID == selfID {
+	if selfID := g.bridge.activeClient().PlayerID(); selfID != 0 && playerID == selfID {
 		tf, ok := g.bridge.localTransform()
 		name := fallbackName
-		for _, p := range g.bridge.client.Players() {
+		for _, p := range g.bridge.activeClient().Players() {
 			if p.PlayerID == playerID && p.Name != "" {
 				name = p.Name
 				break
@@ -545,7 +545,7 @@ func (g *botAPIGateway) lookupPlayerTransformAndName(playerID uint32, fallbackNa
 	name := strings.TrimSpace(fallbackName)
 	var playerTf protocol.Transform
 	foundPlayer := false
-	for _, p := range g.bridge.client.Players() {
+	for _, p := range g.bridge.activeClient().Players() {
 		if p.PlayerID == playerID {
 			foundPlayer = true
 			playerTf = p.Transform
@@ -555,7 +555,7 @@ func (g *botAPIGateway) lookupPlayerTransformAndName(playerID uint32, fallbackNa
 			break
 		}
 	}
-	if liveTf, ok := g.bridge.client.RemoteTransform(playerID); ok {
+	if liveTf, ok := g.bridge.activeClient().RemoteTransform(playerID); ok {
 		return liveTf, name, true
 	}
 	if foundPlayer {
@@ -586,14 +586,14 @@ func (g *botAPIGateway) buildNearbyWorldContextForPlayer(playerID uint32, player
 }
 
 func (g *botAPIGateway) RecordChat(msg protocol.ChatBroadcastData) {
-	selfID := g.bridge.client.PlayerID()
+	selfID := g.bridge.activeClient().PlayerID()
 	isSelf := selfID != 0 && msg.PlayerID == selfID
-	roomID := g.bridge.client.Room().RoomID
+	roomID := g.bridge.activeClient().Room().RoomID
 	seatIndex := 0
 	if isSelf {
-		seatIndex = g.bridge.client.SeatIndex()
+		seatIndex = g.bridge.activeClient().SeatIndex()
 	} else {
-		for _, p := range g.bridge.client.Players() {
+		for _, p := range g.bridge.activeClient().Players() {
 			if p.PlayerID == msg.PlayerID {
 				seatIndex = p.SeatIndex
 				break
@@ -653,9 +653,9 @@ func (g *botAPIGateway) RecordPhoto(photo protocol.PlayerPhotoBroadcastData) {
 		return
 	}
 
-	roomID := g.bridge.client.Room().RoomID
+	roomID := g.bridge.activeClient().Room().RoomID
 	seatIndex := 0
-	for _, p := range g.bridge.client.Players() {
+	for _, p := range g.bridge.activeClient().Players() {
 		if p.PlayerID == photo.PlayerID {
 			seatIndex = p.SeatIndex
 			break
@@ -798,12 +798,12 @@ type feRemotePlayerSnap struct {
 
 func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, includeAssets bool) map[string]any {
 	status := g.bridge.botStatusSnapshot()
-	connected := g.bridge.client.IsConnected()
-	selfID := g.bridge.client.PlayerID()
-	selfUUID := g.bridge.client.PlayerUUID()
-	room := g.bridge.client.Room()
-	seatIdx := g.bridge.client.SeatIndex()
-	spawnTf := g.bridge.client.SpawnTransform()
+	connected := g.bridge.activeClient().IsConnected()
+	selfID := g.bridge.activeClient().PlayerID()
+	selfUUID := g.bridge.activeClient().PlayerUUID()
+	room := g.bridge.activeClient().Room()
+	seatIdx := g.bridge.activeClient().SeatIndex()
+	spawnTf := g.bridge.activeClient().SpawnTransform()
 
 	var fe feBotSnapshot
 	feAvailable := false
@@ -843,7 +843,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 		feRemoteMap[r.PlayerID] = r
 	}
 
-	rawPlayers := g.bridge.client.Players()
+	rawPlayers := g.bridge.activeClient().Players()
 	now := time.Now()
 	g.stateMu.RLock()
 	speakingMap := make(map[uint32]bool, len(g.speakingUntil))
@@ -898,7 +898,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 		}
 		pos := p.Transform.Pos
 		rot := p.Transform.Rot
-		if liveTf, ok := g.bridge.client.RemoteTransform(p.PlayerID); ok {
+		if liveTf, ok := g.bridge.activeClient().RemoteTransform(p.PlayerID); ok {
 			pos = liveTf.Pos
 			rot = liveTf.Rot
 		}
@@ -962,7 +962,7 @@ func (g *botAPIGateway) buildStatePayload(ctx context.Context, chatLimit int, in
 			"playerId":          selfID,
 			"uuid":              selfUUID,
 			"clientType":        int(g.bridge.effectiveClientType()),
-			"isAdmin":           g.bridge.client.IsAdmin(),
+			"isAdmin":           g.bridge.activeClient().IsAdmin(),
 			"seatIndex":         seatIdx,
 			"pos":               selfTf.Pos,
 			"rot":               selfTf.Rot,
@@ -1091,7 +1091,7 @@ func (g *botAPIGateway) queryWorldSemantics(ctx context.Context, req botWorldSem
 		q.RefPos = selfTf.Pos
 		q.RefYaw = yaw
 		q.HasYaw = true
-		q.RefPlayerID = g.bridge.client.PlayerID()
+		q.RefPlayerID = g.bridge.activeClient().PlayerID()
 	case "player":
 		if req.PlayerID == 0 {
 			return botWorldSemanticsResult{}, errors.New("origin='player' requires playerId >= 1")
@@ -1309,11 +1309,11 @@ func (g *botAPIGateway) handleSessionPost(w http.ResponseWriter, r *http.Request
 				return
 			}
 		}
-		g.bridge.client.Disconnect()
+		g.bridge.activeClient().Disconnect()
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"disconnected": true})
 
 	case "switch_room":
-		if !g.bridge.client.IsConnected() {
+		if !g.bridge.activeClient().IsConnected() {
 			writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected; call action=connect first"})
 			return
 		}
@@ -1321,7 +1321,7 @@ func (g *botAPIGateway) handleSessionPost(w http.ResponseWriter, r *http.Request
 			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "roomId is required for switch_room"})
 			return
 		}
-		if err := g.bridge.client.SwitchRoom(*req.RoomID); err != nil {
+		if err := g.bridge.activeClient().SwitchRoom(*req.RoomID); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -1341,14 +1341,14 @@ func (g *botAPIGateway) handleSeatPost(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	if !g.bridge.client.IsConnected() {
+	if !g.bridge.activeClient().IsConnected() {
 		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected; call /api/v1/bot/session first"})
 		return
 	}
 
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "select":
-		room := g.bridge.client.Room()
+		room := g.bridge.activeClient().Room()
 		maxSeats := room.MaxPlayers
 		if maxSeats <= 0 {
 			maxSeats = 7
@@ -1360,15 +1360,15 @@ func (g *botAPIGateway) handleSeatPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		occupied := make(map[int]uint32)
-		selfID := g.bridge.client.PlayerID()
-		for _, p := range g.bridge.client.Players() {
+		selfID := g.bridge.activeClient().PlayerID()
+		for _, p := range g.bridge.activeClient().Players() {
 			if p.PlayerID != selfID && p.SeatIndex > 0 {
 				occupied[p.SeatIndex] = p.PlayerID
 			}
 		}
 		if occupantID, taken := occupied[req.SeatIndex]; taken {
 			freeSeats := make([]int, 0, maxSeats)
-			selfSeat := g.bridge.client.SeatIndex()
+			selfSeat := g.bridge.activeClient().SeatIndex()
 			for s := 1; s <= maxSeats; s++ {
 				if occupied[s] == 0 && s != selfSeat {
 					freeSeats = append(freeSeats, s)
@@ -1380,7 +1380,7 @@ func (g *botAPIGateway) handleSeatPost(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if err := g.bridge.client.SelectSeat(req.SeatIndex); err != nil {
+		if err := g.bridge.activeClient().SelectSeat(req.SeatIndex); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -1461,7 +1461,7 @@ func (g *botAPIGateway) applyBotAvatar(ctx context.Context, modelIDRaw, filePath
 		plainHash = clientcore.ComputeSHA256(data)
 		alias = clientcore.DefaultModelAlias(fileName)
 
-		if cache := g.bridge.client.AvatarCache(); cache != nil {
+		if cache := g.bridge.activeClient().AvatarCache(); cache != nil {
 			cache.RegisterExternalPath(plainHash, cleanPath)
 		}
 		g.bridge.cfgMu.Lock()
@@ -1487,8 +1487,8 @@ func (g *botAPIGateway) applyBotAvatar(ctx context.Context, modelIDRaw, filePath
 
 	var hash string
 	var uploaded bool
-	if g.bridge.client.IsConnected() {
-		upHash, upFlag, err := g.bridge.client.UploadAndAnnounceAvatar(ctx, data, fileName)
+	if g.bridge.activeClient().IsConnected() {
+		upHash, upFlag, err := g.bridge.activeClient().UploadAndAnnounceAvatar(ctx, data, fileName)
 		if err != nil {
 			return nil, http.StatusBadGateway, err
 		}
@@ -1497,7 +1497,7 @@ func (g *botAPIGateway) applyBotAvatar(ctx context.Context, modelIDRaw, filePath
 	}
 
 	var rpcResult any
-	if g.bridge.botStatusSnapshot().RPCConnected && g.bridge.client.IsConnected() {
+	if g.bridge.botStatusSnapshot().RPCConnected && g.bridge.activeClient().IsConnected() {
 		rpcCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		raw, err := g.bridge.CallFrontendRPC(rpcCtx, "bot.avatar.load", map[string]any{
 			"plainHash": plainHash,
@@ -1709,11 +1709,11 @@ func (g *botAPIGateway) handleChatPost(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "text exceeds 500 characters limit"})
 		return
 	}
-	if !g.bridge.client.IsConnected() {
+	if !g.bridge.activeClient().IsConnected() {
 		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected to server"})
 		return
 	}
-	if err := g.bridge.client.SendChat(text); err != nil {
+	if err := g.bridge.activeClient().SendChat(text); err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1725,8 +1725,8 @@ func (g *botAPIGateway) clearThinkingIfActive() {
 	if !g.thinkingActive.Swap(false) {
 		return
 	}
-	if g.bridge != nil && g.bridge.client != nil && g.bridge.client.IsConnected() {
-		_ = g.bridge.client.SendPlayerStatus("", "", 0)
+	if g.bridge != nil && g.bridge.activeClient() != nil && g.bridge.activeClient().IsConnected() {
+		_ = g.bridge.activeClient().SendPlayerStatus("", "", 0)
 	}
 }
 
@@ -1769,11 +1769,11 @@ func (g *botAPIGateway) handleStatusPost(w http.ResponseWriter, r *http.Request)
 		text = ""
 	}
 
-	if !g.bridge.client.IsConnected() {
+	if !g.bridge.activeClient().IsConnected() {
 		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected to server"})
 		return
 	}
-	if err := g.bridge.client.SendPlayerStatus(rawStatus, text, ttlMs); err != nil {
+	if err := g.bridge.activeClient().SendPlayerStatus(rawStatus, text, ttlMs); err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1900,7 +1900,7 @@ func (g *botAPIGateway) handleVoiceSpeakPost(w http.ResponseWriter, r *http.Requ
 		writeBridgeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "audio pipeline unavailable"})
 		return
 	}
-	if !g.bridge.client.IsConnected() {
+	if !g.bridge.activeClient().IsConnected() {
 		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "not connected; call /api/v1/bot/session first"})
 		return
 	}
@@ -2151,9 +2151,9 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 
 	client := newBotWSClient(conn, rawTopics, excludeSelf)
 
-	selfID := g.bridge.client.PlayerID()
-	roomID := g.bridge.client.Room().RoomID
-	connected := g.bridge.client.IsConnected()
+	selfID := g.bridge.activeClient().PlayerID()
+	roomID := g.bridge.activeClient().Room().RoomID
+	connected := g.bridge.activeClient().IsConnected()
 
 	g.stateMu.RLock()
 	g.wsMu.Lock()
@@ -2287,7 +2287,7 @@ func (g *botAPIGateway) handleBotWS(w http.ResponseWriter, r *http.Request) {
 				}
 				g.bridge.emitEvent("bot_move_input", payload)
 			case "voice_pcm":
-				if g.bridge.botAudio != nil && g.bridge.client.IsConnected() {
+				if g.bridge.botAudio != nil && g.bridge.activeClient().IsConnected() {
 					b64 := msg.Pcm16Base64
 					interrupt := msg.Interrupt
 					if b64 == "" && msg.Data != nil {

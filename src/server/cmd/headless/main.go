@@ -53,6 +53,7 @@ func main() {
 
 	fmt.Printf("=== %s (%s) ===\n", cfg.ServerName, core.ServerVersion)
 	fmt.Printf("Listening on %s (single-port HTTP + WebSocket)\n", gw.Addr())
+	fmt.Println("Endpoints active: /ws, /api/v1/health, /api/v1/rooms, /api/v1/presence (Social/DM/Presence/Room ready)")
 	printLocalAddresses(gw.Addr())
 	fmt.Println("Press Ctrl+C to stop.")
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +53,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/presence", s.handlePresence)
 	mux.HandleFunc("GET /api/v1/rooms", s.handleRooms)
 	mux.HandleFunc("POST /api/v1/rooms", s.handleRoomCreate)
 	mux.HandleFunc("HEAD /api/v1/avatars/{hash}", s.handleAvatarHead)
@@ -129,6 +131,21 @@ func (s *Server) Stop(ctx context.Context) error {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.core.GetHealth())
+}
+
+func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var uuids []string
+	if raw := strings.TrimSpace(q.Get("uuids")); raw != "" {
+		uuids = append(uuids, strings.Split(raw, ",")...)
+	}
+	for _, single := range q["uuid"] {
+		if trimmed := strings.TrimSpace(single); trimmed != "" {
+			uuids = append(uuids, trimmed)
+		}
+	}
+	users := s.core.QueryUsersPresence(uuids)
+	writeJSON(w, http.StatusOK, protocol.PresenceResultData{Users: users})
 }
 
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {

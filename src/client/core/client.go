@@ -54,6 +54,7 @@ type ConnectOptions struct {
 	RoomID     uint32              // Defaults to 0 (Public Lobby)
 	AvatarHash string              // Optional initial VRM SHA-256
 	Password   string              // Optional room password for auth + session key binding
+	SocialOnly bool                // Connect in social-only mode without joining a room seat
 }
 
 // Callbacks receives asynchronous events from Client. All handlers are optional.
@@ -64,12 +65,18 @@ type Callbacks struct {
 	OnPlayerLeave       func(ev protocol.PlayerLeaveData)
 	OnAvatarUpdate      func(ev protocol.AvatarUpdatedData)
 	OnRoomSwitched      func(ev protocol.RoomSwitchedData)
+	OnRoomLeft          func(ev protocol.RoomLeftData)
+	OnRoomList          func(ev protocol.RoomsResponse)
 	OnSeatUpdated       func(ev protocol.SeatUpdatedData)
 	OnRoomLayoutUpdated func(ev protocol.RoomLayoutUpdatedData)
 	OnRoomWorldUpdated  func(ev protocol.RoomWorldUpdatedData)
 	OnXRWorldSync       func(ev protocol.XRWorldSyncData)
 	OnPlayerRoleUpdated func(ev protocol.PlayerRoleUpdatedData)
 	OnChat              func(msg protocol.ChatBroadcastData)
+	OnDirectMessage     func(msg protocol.DMMessageData)
+	OnDirectMessageAck  func(ack protocol.DMAckData)
+	OnPresenceResult    func(ev protocol.PresenceResultData)
+	OnPresenceUpdate    func(ev protocol.PresenceUpdateData)
 	OnPlayerPhoto       func(photo protocol.PlayerPhotoBroadcastData)
 	OnPlayerStatus      func(ev protocol.PlayerStatusBroadcastData)
 	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
@@ -230,6 +237,10 @@ type Client struct {
 
 	voiceMu    sync.Mutex
 	voiceQueue []queuedVoiceFrame
+
+	inRoom     atomic.Bool
+	waitMu     sync.Mutex
+	seqWaiters map[uint32]chan protocol.Envelope
 }
 
 func newBaseClient(cb Callbacks, cache *AvatarCache) *Client {
@@ -239,6 +250,7 @@ func newBaseClient(cb Callbacks, cache *AvatarCache) *Client {
 		callbacks:    cb,
 		avatarCache:  cache,
 		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		seqWaiters:   make(map[uint32]chan protocol.Envelope),
 	}
 	c.rtIntervalNs.Store(int64(defaultRealtimeSendInterval))
 	c.hbTimeoutNs.Store(int64(defaultHeartbeatTimeout))
@@ -247,6 +259,11 @@ func newBaseClient(cb Callbacks, cache *AvatarCache) *Client {
 
 func NewClient(cb Callbacks) *Client {
 	cache, _ := NewAvatarCache("")
+	return newBaseClient(cb, cache)
+}
+
+// NewClientWithCache creates a Client sharing an existing AvatarCache instance.
+func NewClientWithCache(cb Callbacks, cache *AvatarCache) *Client {
 	return newBaseClient(cb, cache)
 }
 
@@ -380,6 +397,10 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	if clientUUID == "" {
 		clientUUID = protocol.NewUUIDv4()
 	}
+	mode := protocol.SessionModeRoom
+	if opts.SocialOnly {
+		mode = protocol.SessionModeSocial
+	}
 	roomAuth := vrmcrypto.ComputeRoomAuth(opts.Password, clientPubB64)
 	helloBytes, err := protocol.MarshalEnvelope(protocol.TypeHello, c.seqText.Add(1), protocol.HelloData{
 		ProtocolVersion: protocol.ProtocolVersion,
@@ -390,6 +411,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 		AvatarHash:      opts.AvatarHash,
 		ClientPubKey:    clientPubB64,
 		RoomAuth:        roomAuth,
+		Mode:            mode,
 	})
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "marshal hello")
@@ -431,17 +453,25 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	}
 
 	var sessionKey, roomKey []byte
-	if welcome.ServerPubKey != "" && welcome.RoomKeyEnc != "" {
+	if welcome.ServerPubKey != "" {
 		sessionKey, err = vrmcrypto.DeriveSessionKey(clientPriv, welcome.ServerPubKey, opts.Password)
 		if err != nil {
 			_ = conn.Close(websocket.StatusInternalError, "derive session key")
 			return protocol.WelcomeData{}, fmt.Errorf("derive session key: %w", err)
 		}
-		roomKey, err = vrmcrypto.OpenBox(sessionKey, welcome.RoomKeyEnc)
-		if err != nil {
-			_ = conn.Close(websocket.StatusPolicyViolation, "decrypt room key")
-			return protocol.WelcomeData{}, fmt.Errorf("decrypt room key failed (wrong password?): %w", err)
+		if welcome.RoomKeyEnc != "" {
+			roomKey, err = vrmcrypto.OpenBox(sessionKey, welcome.RoomKeyEnc)
+			if err != nil {
+				_ = conn.Close(websocket.StatusPolicyViolation, "decrypt room key")
+				return protocol.WelcomeData{}, fmt.Errorf("decrypt room key failed (wrong password?): %w", err)
+			}
 		}
+	}
+
+	inRoom := welcome.InRoom
+	if !inRoom && !opts.SocialOnly {
+		// Backward compatibility with servers omitting inRoom
+		inRoom = true
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -470,6 +500,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	}
 	cb := c.callbacks
 	c.mu.Unlock()
+	c.inRoom.Store(inRoom)
 
 	c.lastRxUnixMs.Store(time.Now().UnixMilli())
 	c.resetRemoteStates(welcome.PlayerID, welcome.Players)
@@ -499,7 +530,9 @@ func (c *Client) Disconnect() {
 	c.roomKey = nil
 	c.players = make(map[uint32]protocol.PlayerState)
 	c.mu.Unlock()
+	c.inRoom.Store(false)
 
+	c.clearSeqWaiters()
 	c.clearRemoteStates()
 
 	if cancel != nil {
@@ -516,6 +549,16 @@ func (c *Client) IsConnected() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.connected
+}
+
+func (c *Client) InRoom() bool {
+	return c.IsConnected() && c.inRoom.Load()
+}
+
+func (c *Client) HasSessionKey() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.sessionKey) == vrmcrypto.KeySize
 }
 
 func (c *Client) IsEncrypted() bool {
@@ -713,6 +756,170 @@ func (c *Client) SwitchRoom(roomID uint32) error {
 		return err
 	}
 	return c.sendText(raw)
+}
+
+func (c *Client) clearSeqWaiters() {
+	c.waitMu.Lock()
+	waiters := c.seqWaiters
+	c.seqWaiters = make(map[uint32]chan protocol.Envelope)
+	c.waitMu.Unlock()
+	for _, ch := range waiters {
+		close(ch)
+	}
+}
+
+func (c *Client) sendRequestAndWait(ctx context.Context, msgType string, payload any) (protocol.Envelope, error) {
+	c.mu.RLock()
+	sess := c.sess
+	connected := c.connected
+	c.mu.RUnlock()
+	if !connected || sess == nil {
+		return protocol.Envelope{}, errors.New("not connected")
+	}
+
+	seq := c.seqText.Add(1)
+	raw, err := protocol.MarshalEnvelope(msgType, seq, payload)
+	if err != nil {
+		return protocol.Envelope{}, err
+	}
+
+	ch := make(chan protocol.Envelope, 1)
+	c.waitMu.Lock()
+	if c.seqWaiters == nil {
+		c.seqWaiters = make(map[uint32]chan protocol.Envelope)
+	}
+	c.seqWaiters[seq] = ch
+	c.waitMu.Unlock()
+
+	defer func() {
+		c.waitMu.Lock()
+		delete(c.seqWaiters, seq)
+		c.waitMu.Unlock()
+	}()
+
+	if err := sess.enqueueText(raw); err != nil {
+		return protocol.Envelope{}, err
+	}
+
+	select {
+	case env, ok := <-ch:
+		if !ok {
+			return protocol.Envelope{}, errors.New("disconnected while awaiting response")
+		}
+		if env.Type == protocol.TypeError {
+			var srvErr protocol.ErrorData
+			_ = json.Unmarshal(env.Data, &srvErr)
+			if srvErr.Message != "" {
+				return protocol.Envelope{}, fmt.Errorf("%s: %s", srvErr.Code, srvErr.Message)
+			}
+			return protocol.Envelope{}, errors.New("server returned error")
+		}
+		return env, nil
+	case <-sess.done:
+		return protocol.Envelope{}, errors.New("disconnected")
+	case <-ctx.Done():
+		return protocol.Envelope{}, ctx.Err()
+	}
+}
+
+// JoinRoom enters roomID on the currently connected server (upgrading from social mode if needed).
+func (c *Client) JoinRoom(ctx context.Context, roomID uint32) (protocol.RoomSwitchedData, error) {
+	env, err := c.sendRequestAndWait(ctx, protocol.TypeRoomJoin, protocol.RoomJoinRequest{
+		RoomID: roomID,
+	})
+	if err != nil {
+		return protocol.RoomSwitchedData{}, err
+	}
+	var switched protocol.RoomSwitchedData
+	if err := json.Unmarshal(env.Data, &switched); err != nil {
+		return protocol.RoomSwitchedData{}, err
+	}
+	return switched, nil
+}
+
+// LeaveRoom exits the current 3D room back into social online mode without disconnecting.
+func (c *Client) LeaveRoom(ctx context.Context) error {
+	if !c.InRoom() {
+		return nil
+	}
+	_, err := c.sendRequestAndWait(ctx, protocol.TypeRoomLeave, struct{}{})
+	return err
+}
+
+// SendDirectMessage encrypts text with sessionKey (when available) and sends a DM to targetUUID.
+func (c *Client) SendDirectMessage(targetUUID, text, clientMsgID string) error {
+	norm := protocol.NormalizeUUID(targetUUID)
+	if norm == "" {
+		return errors.New("invalid targetUuid")
+	}
+	req := protocol.DMSendRequest{
+		ClientMsgID: clientMsgID,
+		TargetUUID:  norm,
+		Text:        text,
+	}
+
+	c.mu.RLock()
+	sessionKey := append([]byte(nil), c.sessionKey...)
+	c.mu.RUnlock()
+
+	if len(sessionKey) == vrmcrypto.KeySize {
+		nonce, err := vrmcrypto.GenerateNonce()
+		if err != nil {
+			return err
+		}
+		ct, err := vrmcrypto.EncryptWithNonce(sessionKey, nonce, []byte(text))
+		if err != nil {
+			return err
+		}
+		req.Text = base64.StdEncoding.EncodeToString(ct)
+		req.Encrypted = true
+		req.IV = base64.StdEncoding.EncodeToString(nonce)
+	}
+
+	raw, err := protocol.MarshalEnvelope(protocol.TypeDMSend, c.seqText.Add(1), req)
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// QueryPresence queries online/room status for the requested UUIDs on this server.
+func (c *Client) QueryPresence(ctx context.Context, uuids []string) ([]protocol.UserPresence, error) {
+	env, err := c.sendRequestAndWait(ctx, protocol.TypePresenceQuery, protocol.PresenceQueryRequest{
+		UUIDs: uuids,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var res protocol.PresenceResultData
+	if err := json.Unmarshal(env.Data, &res); err != nil {
+		return nil, err
+	}
+	return res.Users, nil
+}
+
+// SubscribePresence registers target UUIDs on this server for live presence_update pushes.
+func (c *Client) SubscribePresence(uuids []string) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypePresenceSubscribe, c.seqText.Add(1), protocol.PresenceSubscribeRequest{
+		UUIDs: uuids,
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// RequestRoomList requests a fresh room list over WS (or HTTP fallback via FetchRooms).
+func (c *Client) RequestRoomList(ctx context.Context) ([]protocol.RoomInfo, error) {
+	env, err := c.sendRequestAndWait(ctx, protocol.TypeRoomList, struct{}{})
+	if err != nil {
+		return nil, err
+	}
+	var res protocol.RoomsResponse
+	if err := json.Unmarshal(env.Data, &res); err != nil {
+		return nil, err
+	}
+	return res.Rooms, nil
 }
 
 // SelectSeat requests to move this player into another unoccupied seat in the current room.
@@ -1391,6 +1598,8 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 		c.mu.Unlock()
 
 		if wasSame {
+			c.inRoom.Store(false)
+			c.clearSeqWaiters()
 			c.clearRemoteStates()
 			if cb.OnDisconnected != nil {
 				cb.OnDisconnected(readErr)
@@ -1548,10 +1757,65 @@ func (c *Client) handleText(raw []byte) {
 			}
 			selfID := c.playerID
 			c.mu.Unlock()
+			c.inRoom.Store(true)
 			c.resetRemoteStates(selfID, ev.Players)
 			if cb.OnRoomSwitched != nil {
 				cb.OnRoomSwitched(ev)
 			}
+		}
+	case protocol.TypeRoomLeft:
+		var ev protocol.RoomLeftData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			c.inRoom.Store(false)
+			c.mu.Lock()
+			c.room = protocol.RoomInfo{}
+			c.seatIndex = 0
+			c.spawnTransform = protocol.DefaultTransform()
+			c.roomKey = nil
+			c.players = make(map[uint32]protocol.PlayerState)
+			c.mu.Unlock()
+			c.clearRemoteStates()
+			if cb.OnRoomLeft != nil {
+				cb.OnRoomLeft(ev)
+			}
+		}
+	case protocol.TypeRoomList:
+		var ev protocol.RoomsResponse
+		if json.Unmarshal(env.Data, &ev) == nil && cb.OnRoomList != nil {
+			cb.OnRoomList(ev)
+		}
+	case protocol.TypeDMMessage:
+		var msg protocol.DMMessageData
+		if json.Unmarshal(env.Data, &msg) == nil {
+			if msg.Encrypted && len(sessionKey) == vrmcrypto.KeySize {
+				ct, err1 := base64.StdEncoding.DecodeString(msg.Text)
+				iv, err2 := base64.StdEncoding.DecodeString(msg.IV)
+				if err1 == nil && err2 == nil {
+					if pt, err := vrmcrypto.DecryptWithNonce(sessionKey, iv, ct); err == nil {
+						msg.Text = string(pt)
+						msg.Encrypted = false
+						msg.IV = ""
+					}
+				}
+			}
+			if cb.OnDirectMessage != nil {
+				cb.OnDirectMessage(msg)
+			}
+		}
+	case protocol.TypeDMAck:
+		var ack protocol.DMAckData
+		if json.Unmarshal(env.Data, &ack) == nil && cb.OnDirectMessageAck != nil {
+			cb.OnDirectMessageAck(ack)
+		}
+	case protocol.TypePresenceResult:
+		var ev protocol.PresenceResultData
+		if json.Unmarshal(env.Data, &ev) == nil && cb.OnPresenceResult != nil {
+			cb.OnPresenceResult(ev)
+		}
+	case protocol.TypePresenceUpdate:
+		var ev protocol.PresenceUpdateData
+		if json.Unmarshal(env.Data, &ev) == nil && cb.OnPresenceUpdate != nil {
+			cb.OnPresenceUpdate(ev)
 		}
 	case protocol.TypeSeatUpdated:
 		var ev protocol.SeatUpdatedData
@@ -1688,6 +1952,21 @@ func (c *Client) handleText(raw []byte) {
 		var ev protocol.ErrorData
 		if json.Unmarshal(env.Data, &ev) == nil && cb.OnServerError != nil {
 			cb.OnServerError(ev)
+		}
+	}
+
+	if env.Seq != 0 {
+		c.waitMu.Lock()
+		ch := c.seqWaiters[env.Seq]
+		if ch != nil {
+			delete(c.seqWaiters, env.Seq)
+		}
+		c.waitMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- env:
+			default:
+			}
 		}
 	}
 }

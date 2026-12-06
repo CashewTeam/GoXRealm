@@ -1,8 +1,12 @@
 package transport
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"testing"
 
+	"vrmlanserver/src/server/core"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -89,5 +93,79 @@ func TestWSSessionConflatesTransformAndVMCPreservingVoiceFIFO(t *testing.T) {
 	h2, _, _ := protocol.DecodeBinaryFrame(f2)
 	if h1.SeqNum != 100 || h2.SeqNum != 101 {
 		t.Fatalf("expected voice FIFO seqs 100 then 101, got %d then %d", h1.SeqNum, h2.SeqNum)
+	}
+}
+
+type noopSender struct{}
+
+func (noopSender) SendText([]byte) error  { return nil }
+func (noopSender) SendBinary([]byte) bool { return true }
+func (noopSender) Close(string) error     { return nil }
+
+func TestHTTPPresenceEndpoint(t *testing.T) {
+	cfg := core.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.EnableLANDiscovery = false
+	cfg.AvatarCacheDir = t.TempDir()
+
+	coreSrv := core.NewServer(cfg)
+	tr := NewServer(coreSrv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("start transport: %v", err)
+	}
+	defer func() { _ = tr.Stop(context.Background()) }()
+
+	room2, err := coreSrv.CreateRoom("Cafe", 6)
+	if err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	uInRoom := "11111111-1111-4111-8111-111111111111"
+	uSocial := "22222222-2222-4222-8222-222222222222"
+	uOffline := "33333333-3333-4333-8333-333333333333"
+
+	if _, _, err := coreSrv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            uInRoom,
+		Name:            "Alice",
+		ClientType:      protocol.ClientTypeDesktop,
+		RoomID:          room2.RoomID,
+	}, noopSender{}); err != nil {
+		t.Fatalf("register Alice: %v", err)
+	}
+	if _, _, err := coreSrv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            uSocial,
+		Name:            "BobSocial",
+		ClientType:      protocol.ClientTypeDesktop,
+		Mode:            protocol.SessionModeSocial,
+	}, noopSender{}); err != nil {
+		t.Fatalf("register Bob: %v", err)
+	}
+
+	resp, err := http.Get("http://" + tr.Addr() + "/api/v1/presence?uuids=" + uInRoom + "," + uSocial + "," + uOffline)
+	if err != nil {
+		t.Fatalf("GET /api/v1/presence: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var res protocol.PresenceResultData
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode presence: %v", err)
+	}
+	if len(res.Users) != 3 {
+		t.Fatalf("expected 3 users, got %+v", res.Users)
+	}
+	if !res.Users[0].Online || !res.Users[0].InRoom || res.Users[0].RoomID != room2.RoomID || res.Users[0].RoomName != "Cafe" {
+		t.Fatalf("unexpected Alice presence: %+v", res.Users[0])
+	}
+	if !res.Users[1].Online || res.Users[1].InRoom {
+		t.Fatalf("unexpected Bob social presence: %+v", res.Users[1])
+	}
+	if res.Users[2].Online {
+		t.Fatalf("unexpected offline presence: %+v", res.Users[2])
 	}
 }

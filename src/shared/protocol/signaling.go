@@ -35,6 +35,7 @@ type HelloData struct {
 	AvatarHash      string     `json:"avatarHash"`
 	ClientPubKey    string     `json:"clientPubKey,omitempty"`
 	RoomAuth        string     `json:"roomAuth,omitempty"`
+	Mode            string     `json:"mode,omitempty"`
 }
 
 type RoomInfo struct {
@@ -67,6 +68,7 @@ type WelcomeData struct {
 	PlayerID       uint32        `json:"playerId"`
 	UUID           string        `json:"uuid"`
 	IsAdmin        bool          `json:"isAdmin,omitempty"`
+	InRoom         bool          `json:"inRoom,omitempty"`
 	ServerPubKey   string        `json:"serverPubKey,omitempty"`
 	RoomKeyEnc     string        `json:"roomKeyEnc,omitempty"`
 	Room           RoomInfo      `json:"room"`
@@ -288,4 +290,68 @@ type DiscoveryInfo struct {
 	PasswordEnabled bool   `json:"passwordEnabled"`
 	Players         int    `json:"players"`
 	MaxPlayers      int    `json:"maxPlayers"`
+}
+
+type RoomJoinRequest struct {
+	RoomID uint32 `json:"roomId"`
+}
+
+type RoomLeftData struct {
+	RoomID uint32 `json:"roomId"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type DMSendRequest struct {
+	ClientMsgID string `json:"clientMsgId,omitempty"`
+	TargetUUID  string `json:"targetUuid"`
+	Text        string `json:"text"`
+	Encrypted   bool   `json:"encrypted,omitempty"`
+	IV          string `json:"iv,omitempty"`
+}
+
+type DMMessageData struct {
+	MessageID   string `json:"messageId"`
+	ClientMsgID string `json:"clientMsgId,omitempty"`
+	FromUUID    string `json:"fromUuid"`
+	FromName    string `json:"fromName"`
+	TargetUUID  string `json:"targetUuid"`
+	Text        string `json:"text"`
+	Encrypted   bool   `json:"encrypted,omitempty"`
+	IV          string `json:"iv,omitempty"`
+	Timestamp   int64  `json:"timestamp"`
+}
+
+type DMAckData struct {
+	MessageID   string `json:"messageId,omitempty"`
+	ClientMsgID string `json:"clientMsgId,omitempty"`
+	TargetUUID  string `json:"targetUuid"`
+	Delivered   bool   `json:"delivered"`
+	Reason      string `json:"reason,omitempty"`
+	Timestamp   int64  `json:"timestamp"`
+}
+
+type PresenceQueryRequest struct {
+	UUIDs []string `json:"uuids"`
+}
+
+type UserPresence struct {
+	UUID       string     `json:"uuid"`
+	Online     bool       `json:"online"`
+	Name       string     `json:"name,omitempty"`
+	ClientType ClientType `json:"clientType,omitempty"`
+	InRoom     bool       `json:"inRoom,omitempty"`
+	RoomID     uint32     `json:"roomId,omitempty"`
+	RoomName   string     `json:"roomName,omitempty"`
+}
+
+type PresenceResultData struct {
+	Users []UserPresence `json:"users"`
+}
+
+type PresenceSubscribeRequest struct {
+	UUIDs []string `json:"uuids"`
+}
+
+type PresenceUpdateData struct {
+	User UserPresence `json:"user"`
 }
