@@ -31,6 +31,7 @@ type ClientListener interface {
 	OnRoomSwitched(eventJSON string)
 	OnRoomLayoutUpdated(eventJSON string)
 	OnRoomWorldUpdated(eventJSON string)
+	OnXRWorldSync(syncJSON string)
 	OnPlayerRoleUpdated(eventJSON string)
 	OnChat(chatJSON string)
 	OnPlayerStatus(eventJSON string)
@@ -128,6 +129,15 @@ func NewMobileClient() *MobileClient {
 			}
 			if b, err := json.Marshal(ev); err == nil {
 				l.OnRoomWorldUpdated(string(b))
+			}
+		},
+		OnXRWorldSync: func(ev protocol.XRWorldSyncData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnXRWorldSync(string(b))
 			}
 		},
 		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
@@ -392,6 +402,11 @@ func (m *MobileClient) SendXRWorldSyncJSON(syncJSON string) error {
 		return err
 	}
 	return m.core.SendXRWorldSync(sync)
+}
+
+// SetWorldSubscribed toggles downlink XR world mesh snapshot & delta reception for this client.
+func (m *MobileClient) SetWorldSubscribed(subscribed bool) error {
+	return m.core.SetWorldSubscribed(subscribed)
 }
 
 // GetRoomInfoJSON returns the current room metadata serialized as JSON.

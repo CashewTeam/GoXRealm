@@ -27,6 +27,7 @@ type testListener struct {
 	roomSwitchedCh      chan protocol.RoomSwitchedData
 	roomLayoutUpdatedCh chan protocol.RoomLayoutUpdatedData
 	roomWorldUpdatedCh  chan protocol.RoomWorldUpdatedData
+	xrWorldSyncCh       chan protocol.XRWorldSyncData
 	playerRoleUpdatedCh chan protocol.PlayerRoleUpdatedData
 	chatCh              chan protocol.ChatBroadcastData
 	playerStatusCh      chan protocol.PlayerStatusBroadcastData
@@ -44,6 +45,7 @@ func newTestListener() *testListener {
 		roomSwitchedCh:      make(chan protocol.RoomSwitchedData, 4),
 		roomLayoutUpdatedCh: make(chan protocol.RoomLayoutUpdatedData, 4),
 		roomWorldUpdatedCh:  make(chan protocol.RoomWorldUpdatedData, 8),
+		xrWorldSyncCh:       make(chan protocol.XRWorldSyncData, 8),
 		playerRoleUpdatedCh: make(chan protocol.PlayerRoleUpdatedData, 4),
 		chatCh:              make(chan protocol.ChatBroadcastData, 8),
 		playerStatusCh:      make(chan protocol.PlayerStatusBroadcastData, 8),
@@ -105,6 +107,13 @@ func (l *testListener) OnRoomWorldUpdated(eventJSON string) {
 	var ev protocol.RoomWorldUpdatedData
 	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
 		l.roomWorldUpdatedCh <- ev
+	}
+}
+
+func (l *testListener) OnXRWorldSync(syncJSON string) {
+	var ev protocol.XRWorldSyncData
+	if json.Unmarshal([]byte(syncJSON), &ev) == nil {
+		l.xrWorldSyncCh <- ev
 	}
 }
 
@@ -393,6 +402,59 @@ func TestMobileClientEndToEnd(t *testing.T) {
 	})
 	if err := m1.SendXRWorldSyncJSON(string(syncJSON)); err != nil {
 		t.Fatalf("m1 SendXRWorldSyncJSON: %v", err)
+	}
+
+	// Subscribe m2 to verify initial snapshot replay + live delta reception + unsubscribe
+	if err := m2.SetWorldSubscribed(true); err != nil {
+		t.Fatalf("m2 SetWorldSubscribed(true): %v", err)
+	}
+	select {
+	case snapEv := <-l2.xrWorldSyncCh:
+		if !snapEv.Reset || len(snapEv.MeshUpserts) != 1 || snapEv.MeshUpserts[0].ID != "xr-floor" {
+			t.Fatalf("unexpected m2 initial XRWorldSync replay: %+v", snapEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 initial OnXRWorldSync replay")
+	}
+
+	wallJSON, _ := json.Marshal(protocol.XRWorldSyncData{
+		RoomID:   0,
+		Revision: 2,
+		Reset:    false,
+		MeshUpserts: []protocol.XRMeshChunkData{
+			{ID: "xr-wall", Bounds: [3]float32{2.0, 2.0, 0.1}, PayloadB64: floorPayload},
+		},
+	})
+	if err := m1.SendXRWorldSyncJSON(string(wallJSON)); err != nil {
+		t.Fatalf("m1 delta SendXRWorldSyncJSON: %v", err)
+	}
+	select {
+	case deltaEv := <-l2.xrWorldSyncCh:
+		if deltaEv.Reset || deltaEv.Revision != 2 || len(deltaEv.MeshUpserts) != 1 || deltaEv.MeshUpserts[0].ID != "xr-wall" {
+			t.Fatalf("unexpected m2 delta OnXRWorldSync: %+v", deltaEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for m2 delta OnXRWorldSync")
+	}
+
+	if err := m2.SetWorldSubscribed(false); err != nil {
+		t.Fatalf("m2 SetWorldSubscribed(false): %v", err)
+	}
+	// Give the server a brief moment to process world_subscribe(false) before uploading rev 3
+	time.Sleep(50 * time.Millisecond)
+	unsubJSON, _ := json.Marshal(protocol.XRWorldSyncData{
+		RoomID:      0,
+		Revision:    3,
+		Reset:       false,
+		MeshRemoved: []string{"xr-wall"},
+	})
+	if err := m1.SendXRWorldSyncJSON(string(unsubJSON)); err != nil {
+		t.Fatalf("m1 unsub SendXRWorldSyncJSON: %v", err)
+	}
+	select {
+	case extra := <-l2.xrWorldSyncCh:
+		t.Fatalf("expected no OnXRWorldSync after unsubscribe, got %+v", extra)
+	case <-time.After(200 * time.Millisecond):
 	}
 
 	if err := m1.UpdateRoomWorld(protocol.RoomWorldActionResetOrigin, int(protocol.WorldTypeXR)); err != nil {
