@@ -21,6 +21,7 @@ type testHubListener struct {
 	dmAckCh    chan string
 	joinedCh   chan string
 	leftCh     chan string
+	avatarCh   chan string
 }
 
 func newTestHubListener() *testHubListener {
@@ -32,6 +33,7 @@ func newTestHubListener() *testHubListener {
 		dmAckCh:    make(chan string, 8),
 		joinedCh:   make(chan string, 8),
 		leftCh:     make(chan string, 8),
+		avatarCh:   make(chan string, 8),
 	}
 }
 
@@ -67,7 +69,12 @@ func (l *testHubListener) OnRoomLeft(_ string, reason string) {
 }
 func (l *testHubListener) OnPlayerJoin(string)          {}
 func (l *testHubListener) OnPlayerLeave(int64, string)  {}
-func (l *testHubListener) OnAvatarUpdated(string)       {}
+func (l *testHubListener) OnAvatarUpdated(p string) {
+	select {
+	case l.avatarCh <- p:
+	default:
+	}
+}
 func (l *testHubListener) OnSeatUpdated(string)         {}
 func (l *testHubListener) OnRoomSwitched(string)        {}
 func (l *testHubListener) OnRoomLayoutUpdated(string)   {}
@@ -250,5 +257,116 @@ func TestMobileHubMultiServerSocialRoomAndDM(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(hub2.GetConnectionsJSON()), &snap2); err != nil || len(snap2.Connections) != 1 || snap2.Connections[0].State != "connected" || snap2.Connections[0].InRoom {
 		t.Fatalf("hub2 should remain connected in social mode after LeaveRoom, got: %s", hub2.GetConnectionsJSON())
+	}
+}
+
+func TestMobileHubAvatarUploadAndEnsurePlain(t *testing.T) {
+	addr, stop := startHubTestServer(t, "HubAvatarSrv")
+	defer stop()
+
+	tmp1 := t.TempDir()
+	tmp2 := t.TempDir()
+	cache1 := filepath.Join(tmp1, "cache")
+	cache2 := filepath.Join(tmp2, "cache")
+	_ = os.MkdirAll(cache1, 0o755)
+	_ = os.MkdirAll(cache2, 0o755)
+
+	hub1 := mobile.NewMobileHub()
+	defer hub1.Close()
+	l1 := newTestHubListener()
+	hub1.SetListener(l1)
+	if err := hub1.SetDataDir(tmp1, cache1); err != nil {
+		t.Fatalf("SetDataDir hub1: %v", err)
+	}
+	hub1.SetIdentity("11111111-1111-4111-8111-111111111111", "PicoAlice", "")
+
+	hub2 := mobile.NewMobileHub()
+	defer hub2.Close()
+	l2 := newTestHubListener()
+	hub2.SetListener(l2)
+	if err := hub2.SetDataDir(tmp2, cache2); err != nil {
+		t.Fatalf("SetDataDir hub2: %v", err)
+	}
+	hub2.SetIdentity("22222222-2222-4222-8222-222222222222", "PicoBob", "")
+
+	srvJSON, _ := json.Marshal([]map[string]any{
+		{"id": "srv-1", "name": "RoomSrv", "address": addr, "password": "", "autoConnect": true},
+	})
+	if err := hub1.SyncServersJSON(string(srvJSON), false, "", "", ""); err != nil {
+		t.Fatalf("SyncServersJSON hub1: %v", err)
+	}
+	if err := hub2.SyncServersJSON(string(srvJSON), false, "", "", ""); err != nil {
+		t.Fatalf("SyncServersJSON hub2: %v", err)
+	}
+
+	if _, err := hub1.JoinServerRoomJSON("srv-1", 0, addr, "", 5000); err != nil {
+		t.Fatalf("hub1 JoinServerRoomJSON: %v", err)
+	}
+	if _, err := hub2.JoinServerRoomJSON("srv-1", 0, addr, "", 5000); err != nil {
+		t.Fatalf("hub2 JoinServerRoomJSON: %v", err)
+	}
+
+	srcBytes := []byte("glTF\x02\x00\x00\x00mock-vrm-avatar-payload-0123456789")
+	srcPath := filepath.Join(tmp1, "avatar_test.vrm")
+	if err := os.WriteFile(srcPath, srcBytes, 0o600); err != nil {
+		t.Fatalf("write src vrm: %v", err)
+	}
+
+	uploadedHash, err := hub1.UploadAvatarFile(srcPath, "avatar_test.vrm", 5000)
+	if err != nil || uploadedHash == "" {
+		t.Fatalf("UploadAvatarFile failed: hash=%q err=%v", uploadedHash, err)
+	}
+
+	var avEv struct {
+		AvatarHash string `json:"avatarHash"`
+		Encrypted  bool   `json:"encrypted"`
+		IV         string `json:"iv"`
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			t.Fatalf("timed out waiting for OnAvatarUpdated hash=%s", uploadedHash)
+		}
+		select {
+		case raw := <-l2.avatarCh:
+			if err := json.Unmarshal([]byte(raw), &avEv); err == nil && avEv.AvatarHash == uploadedHash {
+				goto gotEvent
+			}
+		case <-time.After(rem):
+			t.Fatalf("timed out waiting for OnAvatarUpdated hash=%s", uploadedHash)
+		}
+	}
+gotEvent:
+
+	plainPath, err := hub2.EnsurePlainAvatarFile(avEv.AvatarHash, avEv.Encrypted, avEv.IV, 5000)
+	if err != nil {
+		t.Fatalf("EnsurePlainAvatarFile failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(plainPath)
+	if err != nil || string(gotBytes) != string(srcBytes) {
+		t.Fatalf("EnsurePlainAvatarFile content mismatch: err=%v got=%q want=%q", err, gotBytes, srcBytes)
+	}
+
+	if err := hub1.ClearAvatar(); err != nil {
+		t.Fatalf("ClearAvatar failed: %v", err)
+	}
+	clearDeadline := time.Now().Add(4 * time.Second)
+	for {
+		rem := time.Until(clearDeadline)
+		if rem <= 0 {
+			t.Fatalf("timed out waiting for cleared OnAvatarUpdated")
+		}
+		select {
+		case raw := <-l2.avatarCh:
+			var clr struct {
+				AvatarHash string `json:"avatarHash"`
+			}
+			if err := json.Unmarshal([]byte(raw), &clr); err == nil && clr.AvatarHash == "" {
+				return
+			}
+		case <-time.After(rem):
+			t.Fatalf("timed out waiting for cleared OnAvatarUpdated")
+		}
 	}
 }

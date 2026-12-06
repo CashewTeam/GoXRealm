@@ -1115,6 +1115,51 @@ func (h *MobileHub) SendPoseCompact(compactFrame []byte) error {
 	return cl.SendPoseCompact(compactFrame)
 }
 
+func (h *MobileHub) UploadAvatarFile(filePath string, fileName string, timeoutMs int) (string, error) {
+	cl := h.activeRoomClient()
+	if cl == nil {
+		return "", errors.New("not in room")
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	hash, _, err := cl.UploadAndAnnounceAvatarFromFile(ctx, filePath, fileName)
+	if err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	h.identityAvatar = hash
+	h.mu.Unlock()
+	return hash, nil
+}
+
+func (h *MobileHub) EnsurePlainAvatarFile(hash string, encrypted bool, iv string, timeoutMs int) (string, error) {
+	cl := h.activeRoomClient()
+	if cl == nil {
+		return "", errors.New("not in room")
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	plainPath, _, err := cl.EnsurePlainAvatarFile(ctx, hash, encrypted, iv)
+	return plainPath, err
+}
+
+func (h *MobileHub) ClearAvatar() error {
+	h.mu.Lock()
+	h.identityAvatar = ""
+	h.mu.Unlock()
+	cl := h.activeRoomClient()
+	if cl == nil {
+		return nil
+	}
+	return cl.SendAvatarUpdate("", "", 0)
+}
+
 func (h *MobileHub) SendVoicePCM16(pcm16 []byte) error {
 	cl := h.activeRoomClient()
 	if cl == nil {
