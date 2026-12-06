@@ -155,6 +155,7 @@ func (e *embeddedServerHost) Stop() error {
 	e.cancel = nil
 	e.boundAddr = ""
 	e.lanAddresses = nil
+	e.lastError = ""
 	e.mu.Unlock()
 
 	if avatarCache != nil {

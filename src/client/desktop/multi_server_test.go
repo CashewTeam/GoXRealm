@@ -279,3 +279,120 @@ func corePortFromAddr(t *testing.T, addr string) int {
 	t.Fatalf("invalid addr %q", addr)
 	return 0
 }
+
+func TestEmbeddedServerFloatBodyPartialConfigAndAutoStart(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "client_config.json")
+	botCfgPath := filepath.Join(tmp, "bot_config.json")
+
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:    cfgPath,
+		BotConfigPath: botCfgPath,
+		Edition:       "sidecar",
+	})
+	bridgeAddr, err := b.Start()
+	if err != nil {
+		t.Fatalf("bridge start: %v", err)
+	}
+	baseURL := "http://" + bridgeAddr
+
+	// 1. Partial config update preserves unspecified fields such as avatarCacheTtlDays
+	code, cfgResp := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/embedded-server/config", map[string]any{
+		"autoStart":          true,
+		"port":               26592,
+		"enableLanDiscovery": false,
+	})
+	if code != http.StatusOK {
+		b.Stop()
+		t.Fatalf("PUT embedded config failed: code=%d resp=%+v", code, cfgResp)
+	}
+	cfgMap, _ := cfgResp["config"].(map[string]any)
+	if cfgMap["autoStart"] != true || int(cfgMap["port"].(float64)) != 26592 || int(cfgMap["avatarCacheTtlDays"].(float64)) != 7 {
+		b.Stop()
+		t.Fatalf("unexpected embedded config after partial update: %+v", cfgMap)
+	}
+
+	// 2. Start with raw JSON containing float-encoded numbers (regression guard for Godot JSON.stringify)
+	rawFloatReq, err := http.NewRequest(http.MethodPost, baseURL+"/bridge/embedded-server/start",
+		bytes.NewBufferString(`{"port": 26592.0, "maxPlayers": 8.0, "defaultRoomLayout": 0.0, "enableLanDiscovery": false}`))
+	if err != nil {
+		b.Stop()
+		t.Fatalf("new float start req: %v", err)
+	}
+	rawFloatReq.Header.Set("Content-Type", "application/json")
+	rawResp, err := http.DefaultClient.Do(rawFloatReq)
+	if err != nil {
+		b.Stop()
+		t.Fatalf("float start req failed: %v", err)
+	}
+	var startFloatBody map[string]any
+	_ = json.NewDecoder(rawResp.Body).Decode(&startFloatBody)
+	rawResp.Body.Close()
+	if rawResp.StatusCode != http.StatusOK || startFloatBody["running"] != true {
+		b.Stop()
+		t.Fatalf("float start failed: status=%d body=%+v", rawResp.StatusCode, startFloatBody)
+	}
+	startCfg, _ := startFloatBody["config"].(map[string]any)
+	if startCfg["autoStart"] != true {
+		b.Stop()
+		t.Fatalf("expected autoStart preserved on partial start, got %+v", startCfg)
+	}
+
+	// 3. Stop embedded server
+	code, stopResp := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/embedded-server/stop", nil)
+	if code != http.StatusOK || stopResp["running"] != false {
+		b.Stop()
+		t.Fatalf("stop failed: code=%d body=%+v", code, stopResp)
+	}
+
+	// 4. Start with empty body using saved config
+	reqEmpty, err := http.NewRequest(http.MethodPost, baseURL+"/bridge/embedded-server/start", nil)
+	if err != nil {
+		b.Stop()
+		t.Fatalf("new empty start req: %v", err)
+	}
+	respEmpty, err := http.DefaultClient.Do(reqEmpty)
+	if err != nil {
+		b.Stop()
+		t.Fatalf("empty start req failed: %v", err)
+	}
+	var emptyBody map[string]any
+	_ = json.NewDecoder(respEmpty.Body).Decode(&emptyBody)
+	respEmpty.Body.Close()
+	if respEmpty.StatusCode != http.StatusOK || emptyBody["running"] != true || int(emptyBody["port"].(float64)) != 26592 {
+		b.Stop()
+		t.Fatalf("empty start failed: status=%d body=%+v", respEmpty.StatusCode, emptyBody)
+	}
+
+	// 5. Stop first bridge and verify a fresh bridge auto-starts embedded server from persisted config
+	b.Stop()
+
+	b2 := newLocalBridge(bridgeOptions{
+		ConfigPath:    cfgPath,
+		BotConfigPath: botCfgPath,
+		Edition:       "sidecar",
+	})
+	bridgeAddr2, err := b2.Start()
+	if err != nil {
+		t.Fatalf("second bridge start: %v", err)
+	}
+	defer b2.Stop()
+	baseURL2 := "http://" + bridgeAddr2
+
+	code, status2 := bridgeJSONReq(t, http.MethodGet, baseURL2+"/bridge/embedded-server/status", nil)
+	if code != http.StatusOK || status2["running"] != true || int(status2["port"].(float64)) != 26592 {
+		t.Fatalf("expected second bridge to auto-start embedded server on port 26592, got code=%d body=%+v", code, status2)
+	}
+
+	waitUntil(t, 5*time.Second, "auto-started embedded server social connection", func() bool {
+		_, st := bridgeJSONReq(t, http.MethodGet, baseURL2+"/bridge/connections", nil)
+		conns, _ := st["connections"].([]any)
+		for _, cAny := range conns {
+			c := cAny.(map[string]any)
+			if c["id"] == "__embedded__" && c["state"] == "connected" && c["inRoom"] == false {
+				return true
+			}
+		}
+		return false
+	})
+}

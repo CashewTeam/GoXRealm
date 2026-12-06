@@ -141,6 +141,7 @@ type EmbeddedServerConfig struct {
 	RoomPassword       string                  `json:"roomPassword"`
 	VoiceMaxDistance   float32                 `json:"voiceMaxDistance"`
 	EnableLANDiscovery bool                    `json:"enableLanDiscovery"`
+	AutoStart          bool                    `json:"autoStart"`
 	AvatarCacheTTLDays int                     `json:"avatarCacheTtlDays"`
 }
 

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -738,6 +739,18 @@ func (b *localBridge) Start() (string, error) {
 				b.botAudio.Stop()
 				_ = srv.Close()
 				return "", err
+			}
+		}
+	}
+
+	if b.embedded != nil {
+		embCfg := b.embedded.Status().Config
+		if embCfg.AutoStart {
+			b.cfgMu.Lock()
+			hostUUID := b.activeUUID
+			b.cfgMu.Unlock()
+			if _, startErr := b.embedded.Start(embCfg, hostUUID); startErr != nil {
+				fmt.Fprintf(os.Stderr, "auto-start embedded server failed: %v\n", startErr)
 			}
 		}
 	}
@@ -1672,13 +1685,84 @@ func (b *localBridge) handleServersPing(w http.ResponseWriter, r *http.Request) 
 	writeBridgeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
+func decodeEmbeddedConfigOverlay(raw []byte, dst *clientcore.EmbeddedServerConfig) error {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return errors.New("invalid embedded config json")
+	}
+	for k, v := range m {
+		switch k {
+		case "serverName":
+			s, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("invalid serverName")
+			}
+			dst.ServerName = s
+		case "port":
+			f, ok := v.(float64)
+			if !ok {
+				return fmt.Errorf("invalid port")
+			}
+			dst.Port = int(math.Round(f))
+		case "maxPlayers":
+			f, ok := v.(float64)
+			if !ok {
+				return fmt.Errorf("invalid maxPlayers")
+			}
+			dst.MaxPlayers = int(math.Round(f))
+		case "defaultRoomLayout":
+			f, ok := v.(float64)
+			if !ok {
+				return fmt.Errorf("invalid defaultRoomLayout")
+			}
+			dst.DefaultRoomLayout = protocol.RoomLayoutType(int(math.Round(f)))
+		case "roomPassword":
+			s, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("invalid roomPassword")
+			}
+			dst.RoomPassword = s
+		case "voiceMaxDistance":
+			f, ok := v.(float64)
+			if !ok {
+				return fmt.Errorf("invalid voiceMaxDistance")
+			}
+			dst.VoiceMaxDistance = float32(f)
+		case "enableLanDiscovery":
+			b, ok := v.(bool)
+			if !ok {
+				return fmt.Errorf("invalid enableLanDiscovery")
+			}
+			dst.EnableLANDiscovery = b
+		case "autoStart":
+			b, ok := v.(bool)
+			if !ok {
+				return fmt.Errorf("invalid autoStart")
+			}
+			dst.AutoStart = b
+		case "avatarCacheTtlDays":
+			f, ok := v.(float64)
+			if !ok {
+				return fmt.Errorf("invalid avatarCacheTtlDays")
+			}
+			dst.AvatarCacheTTLDays = int(math.Round(f))
+		}
+	}
+	return nil
+}
+
 func (b *localBridge) handleEmbeddedServerStatus(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
 }
 
 func (b *localBridge) handleEmbeddedServerConfig(w http.ResponseWriter, r *http.Request) {
-	var cfg clientcore.EmbeddedServerConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	cfg := b.embedded.Status().Config
+	if err := decodeEmbeddedConfigOverlay(raw, &cfg); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
@@ -1691,18 +1775,23 @@ func (b *localBridge) handleEmbeddedServerConfig(w http.ResponseWriter, r *http.
 	b.cfgMu.Unlock()
 
 	b.embedded.SetConfig(cfg)
-	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
+	status := b.embedded.Status()
+	b.emitEvent("embedded_status_updated", status)
+	writeBridgeJSON(w, http.StatusOK, status)
 }
 
 func (b *localBridge) handleEmbeddedServerStart(w http.ResponseWriter, r *http.Request) {
-	var cfg clientcore.EmbeddedServerConfig
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	cfg := b.embedded.Status().Config
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := decodeEmbeddedConfigOverlay(raw, &cfg); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 			return
 		}
-	} else {
-		cfg = b.embedded.Status().Config
 	}
 	cfg.Normalize()
 
@@ -1716,6 +1805,7 @@ func (b *localBridge) handleEmbeddedServerStart(w http.ResponseWriter, r *http.R
 
 	status, err := b.embedded.Start(cfg, hostUUID)
 	if err != nil {
+		b.emitEvent("embedded_status_updated", status)
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{
 			"error":  err.Error(),
 			"status": status,
@@ -1725,6 +1815,7 @@ func (b *localBridge) handleEmbeddedServerStart(w http.ResponseWriter, r *http.R
 	if b.multiMgr != nil {
 		b.multiMgr.SyncFromStore()
 	}
+	b.emitEvent("embedded_status_updated", status)
 	writeBridgeJSON(w, http.StatusOK, status)
 }
 
@@ -1736,7 +1827,9 @@ func (b *localBridge) handleEmbeddedServerStop(w http.ResponseWriter, r *http.Re
 	if b.multiMgr != nil {
 		b.multiMgr.SyncFromStore()
 	}
-	writeBridgeJSON(w, http.StatusOK, b.embedded.Status())
+	status := b.embedded.Status()
+	b.emitEvent("embedded_status_updated", status)
+	writeBridgeJSON(w, http.StatusOK, status)
 }
 
 type connectRequest struct {
