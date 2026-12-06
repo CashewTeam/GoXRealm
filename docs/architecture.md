@@ -1,7 +1,7 @@
 # VRM 联机服务端与客户端 — 系统架构设计（v5.0）
 
 > 本文档描述当前已落地的系统分层、模块职责、技术选型与目录结构。
-> 配合文档：[项目说明 (README)](../README.md) | [Godot 客户端说明](../../VRMLanGodot/README.md) | [通信协议规范](protocol.md) | [Godot 开发计划](godot-dev-plan.md) | [PICO XR 归档计划](archive/dev-plan-pico.md) | [Web/WebXR 归档计划](archive/web-dev-plan.md) | [XR 世界扫描计划归档](archive/xr-world-scan-sync-plan.md) | [第三阶段归档计划 (v3.0)](archive/dev-plan-v3.md)
+> 配合文档：[项目说明 (README)](../README.md) | [Godot 客户端说明](../../VRMLanGodot/README.md) | [PICO 客户端说明](../../VRMLanPICO/README.md) | [通信协议规范](protocol.md) | [Godot 开发计划](godot-dev-plan.md) | [PICO XR 归档计划](archive/dev-plan-pico.md) | [Web/WebXR 归档计划](archive/web-dev-plan.md) | [XR 世界扫描计划归档](archive/xr-world-scan-sync-plan.md) | [第三阶段归档计划 (v3.0)](archive/dev-plan-v3.md)
 > 架构核心：**服务端与客户端核心均以纯 Go 核心库驱动（`CGO_ENABLED=0`）**，全平台统一 **单端口 `HTTP + WebSocket`（默认 `:25545`）**；当前活跃桌面与 AI Bot 客户端为 **Godot 4.7.2（`VRMLanGodot`）+ `vrm-bridge` Go Sidecar**，原 MyGo WebUI + Three.js 桌面端已标记为 **已归档**。
 
 ---
@@ -73,7 +73,7 @@ flowchart TD
         GODOT["Godot 4.7.2 原生客户端 (VRMLanGodot · 活跃)\nDesktop (Type 2) & --bot AI Agent (Type 0)\n(Jolt 碰撞 · godot-vrm/FILMIC · VRMA · 3D 语音 · 视频设置 · VisionCapture)"]
         DSH["DSH 外部智能体桥接\nvrm-bot-bridge (@local/vrm-bot-bridge)\n(WS 聊天/ASR 注入 + MCP 调用)"]
         MOBILE_SDK["移动端统一 JNI AAR\nsrc/client/mobile (bin/android/vrmclient.aar · MobileClient + EmbeddedServer)"]
-        XR["XR 客户端 (Type 1 — PICO SpatialPlaneDemo)\n内置开服 · Miraru 腕上大厅/房内 UI · 10s 消息 HUD · 原生空间音频 · XR Mesh 可靠增量同步"]
+        XR["XR 客户端 (Type 1 — PICO VRMLanPICO)\n内置开服 · Miraru 腕上大厅/房内 UI · 10s 消息 HUD · 原生空间音频 · XR Mesh 可靠增量同步"]
         LEGACY["[已归档] 原 MyGo WebUI + Three.js\nsrc/client/cmd/{desktop,bot} + frontend/"]
     end
 
@@ -153,9 +153,9 @@ flowchart TD
 * `src/client/cmd/desktop`（`vrm-client-desktop.exe`）、`src/client/cmd/bot`（`vrm-bot.exe`）、`src/client/desktop/app.go` 与 `src/client/desktop/frontend/`（MyGo Native Window + WebView2 + Three.js + `@pixiv/three-vrm@3.6.0` + `AudioWorklet` + 自研 XZ 空间哈希 `XRWorldPhysics.ts`）保留在仓库供对照参考。
 * `src/client/desktop/` 下其余文件（`bridge.go`、`embedded_server.go`、`sidecar.go`、`bot_*.go`）已解耦为无 GUI Sidecar 包，继续由活跃的 `vrm-bridge.exe` 编译使用。
 
-### 4.4 移动端 SDK 与 PICO XR 客户端协作架构（`src/client/mobile` + `SpatialPlaneDemo`）
+### 4.4 移动端 SDK 与 PICO XR 客户端协作架构（`src/client/mobile` + `VRMLanPICO`）
 * **Go -> Android 单 AAR 边界（`src/client/mobile/client.go` + `embedded_server.go`, `scripts/build-android.ps1`）**：通过 `gomobile bind` 编译产出唯一 `bin/android/vrmclient.aar`（避免双 `libgojni.so` 冲突），统一暴露客户端 `MobileClient`（房间/座位/布局/权限/聊天/语音 PCM16、`UpdateRoomWorld`、`SendXRWorldSyncJSON`、`SendPoseCompact`、`PollRemoteStates`、`EnsurePlainAvatarFile`）与嵌入式服务端 `EmbeddedServer`（`StartWithHost` 自动授房主管理员、`SetPlayerAdmin`、`LocalIPv4`）。
-* **PICO 端交互、音频与纯 Mesh 管线（`E:\github\PICOArchive\SpatialPlaneDemo`，详细接入与分层设计见该目录 `README.md`）**：
+* **PICO 端交互、音频与纯 Mesh 管线（`E:\github\VRMLanPICO`，原迁移自 `PICOArchive/SpatialPlaneDemo`，详细接入与分层设计见该目录 `README.md`）**：
   * **Miraru 腕上 UI 与嵌入式开服**：`WatchUISystem` / `WatchUIView` 提供手腕跟随（55° / 9cm 防误触）与 `底部/左侧` 标签栏切换；未连房展示大厅页（服务器探测/收藏、嵌入式一键开服与局域网 IP、档案/语音/手部设置），入房切换为 `440×440.dp` 方形三页控制台（**世界**集成 XR 接管/微调/校准/房间列表/直接建房卡片，**语音**提供自由麦/按键说话与 3D 音频模式，**座位**提供换座/布局/管理员管理），顶部集成即时聊天输入栏与快捷闭麦/消息 HUD/断开控制。
   * **透明气泡消息 HUD 与头顶状态**：`ChatHudSystem` / `ChatHudView` 在视野左下方提供纯透明背景、桌面端对齐格式（`[系统]` 与 `HH:mm:ss 发送者: 正文`）且 10 秒自动隐藏的消息气泡 HUD（腕上消息按钮支持手动常驻/未读红点）；`PeerSyncSystem` + `PeerChatBubbleView` + `DebugStickmanVisualizer` 提供玩家头顶多行聊天气泡（`ChatBubbleLayout`）与语音声纹圈/状态指示。
   * **PICO 原生空间音频（`lan/audio/*`）**：`VoiceCaptureEngine`（Android `AudioRecord` + 回声消除 + 重采样 16kHz 单声道 20ms + 独立 VAD `VoiceVadEngine`）配合 `SpatialVoicePlaybackEngine`（每玩家独立 `PeerVoiceJitterBuffer` + `AudioComponent` + `AudioSource.fromStream` 实时 SpatialAudio PCM 推流，绑定远端头像/头部实体 3D 坐标，支持闲置回收）。
@@ -229,5 +229,7 @@ VRMLanServer/
             ├── app.go                  # [已归档] 原 MyGo 窗口初始化与 desktop.Run(LaunchOptions)
             └── frontend/               # [已归档] 原 Vite + TypeScript + Three.js + @pixiv/three-vrm 前端
 
-# 平级独立仓库（当前活跃桌面端与 Bot 前端）：E:\github\VRMLanGodot（详见 ../VRMLanGodot/README.md）
+# 平级独立仓库：
+# - 桌面端与 AI Bot 前端：E:\github\VRMLanGodot（详见 ../VRMLanGodot/README.md）
+# - PICO OS 6 XR 客户端：E:\github\VRMLanPICO（详见 ../VRMLanPICO/README.md）
 ```

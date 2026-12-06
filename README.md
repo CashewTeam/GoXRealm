@@ -195,6 +195,8 @@ Pop-Location
 ## 相关文档
 
 - [Godot 客户端说明 (VRMLanGodot/README.md)](../VRMLanGodot/README.md)
+- [PICO XR 客户端说明 (VRMLanPICO/README.md)](../VRMLanPICO/README.md)
+- [Windows 开发环境说明 (docs/Windows开发环境.md)](docs/Windows开发环境.md)
 - [系统架构设计 (docs/architecture.md)](docs/architecture.md)
 - [通信协议规范 (docs/protocol.md)](docs/protocol.md)
 - [Godot 4 跨平台客户端架构与开发计划 (docs/godot-dev-plan.md)](docs/godot-dev-plan.md)
@@ -205,4 +207,3 @@ Pop-Location
 - [第三阶段开发计划归档 v3.0 — 原桌面端 Bot / AI Agent 托管模式 (docs/archive/dev-plan-v3.md)](docs/archive/dev-plan-v3.md)
 - [第二阶段开发计划归档 v2.0 (docs/archive/dev-plan-v2.md)](docs/archive/dev-plan-v2.md)
 - [第一阶段开发计划归档 v1.0 (docs/archive/dev-plan.md)](docs/archive/dev-plan.md)
-- PICO XR 客户端完整开发与接入说明位于 `PICOArchive/SpatialPlaneDemo/README.md`
