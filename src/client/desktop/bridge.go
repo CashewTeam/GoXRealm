@@ -178,7 +178,7 @@ func (b *bridgeWS) writeLoop(ctx context.Context) {
 		case <-b.done:
 			return
 		case data := <-b.textCh:
-			wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			err := b.conn.Write(wctx, websocket.MessageText, data)
 			cancel()
 			if err != nil {
