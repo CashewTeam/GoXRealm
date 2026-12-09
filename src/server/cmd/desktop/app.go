@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	_ "image/jpeg"
 	_ "image/png"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,11 +95,14 @@ type ServerApp struct {
 	roomCoverHash    string
 	presetUSDZPaths  []string
 
-	roomMu           sync.Mutex
-	roomSaving       bool
-	roomFeedback     string
-	roomFeedbackErr  bool
-	coverBitmaps     map[string]cachedBitmap
+	roomMu                  sync.Mutex
+	roomSaving              bool
+	roomFeedback            string
+	roomFeedbackErr         bool
+	coverBitmaps            map[string]cachedBitmap
+	spatialBundleCLI        string
+	checkedShaderGraphPath  string
+	checkedShaderGraphCount int
 }
 
 func NewServerApp(ctrl *ServerController) *ServerApp {
@@ -110,35 +115,53 @@ func NewServerApp(ctrl *ServerController) *ServerApp {
 	theme.Radius = 8
 
 	app := &ServerApp{
-		ctrl:            ctrl,
-		theme:           theme,
-		coverBitmaps:    make(map[string]cachedBitmap),
-		presetUSDZPaths: detectSampleUSDZPaths(),
+		ctrl:             ctrl,
+		theme:            theme,
+		coverBitmaps:     make(map[string]cachedBitmap),
+		presetUSDZPaths:  detectSampleUSDZPaths(),
+		spatialBundleCLI: core.FindSpatialBundleCLI(),
 	}
 	app.syncFormFromConfig(ctrl.Snapshot().Config)
 	return app
 }
 
 func detectSampleUSDZPaths() []string {
-	candidates := []string{
-		filepath.Join("assets", "USD", "Classroom.usdz"),
-		filepath.Join("assets", "USD", "Office.usdz"),
-	}
 	var found []string
 	seen := make(map[string]struct{})
-	for _, rel := range candidates {
-		resolved, err := apppath.ResolveAssetPath(rel)
-		if err != nil {
-			continue
+	addFile := func(p string) {
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			return
 		}
-		if info, err := os.Stat(resolved); err == nil && !info.IsDir() {
-			clean := filepath.Clean(resolved)
-			if _, dup := seen[clean]; !dup {
-				seen[clean] = struct{}{}
-				found = append(found, clean)
+		if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+			seen[clean] = struct{}{}
+			found = append(found, clean)
+		}
+	}
+
+	if usdDir, err := apppath.ResolveAssetPath(filepath.Join("assets", "USD")); err == nil {
+		if entries, rErr := os.ReadDir(usdDir); rErr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				ext := strings.ToLower(filepath.Ext(ent.Name()))
+				if ext == ".bundle" || ext == ".usdz" {
+					addFile(filepath.Join(usdDir, ent.Name()))
+				}
 			}
 		}
 	}
+	for _, rel := range []string{
+		filepath.Join("assets", "USD", "Classroom.bundle"),
+		filepath.Join("assets", "USD", "Classroom.usdz"),
+		filepath.Join("assets", "USD", "Office.usdz"),
+	} {
+		if resolved, err := apppath.ResolveAssetPath(rel); err == nil {
+			addFile(resolved)
+		}
+	}
+	sort.Strings(found)
 	return found
 }
 
@@ -162,6 +185,7 @@ func (a *ServerApp) openCreateRoomEditor(cfg core.Config) {
 	a.roomCoverPath = ""
 	a.roomCoverHash = ""
 	a.setRoomFeedback("", false)
+	a.refreshShaderGraphHintAsync(a.roomUSDZPath)
 }
 
 func formatRotDeg(v float32) string {
@@ -189,6 +213,7 @@ func (a *ServerApp) openEditRoomEditor(room core.RoomSnapshot) {
 	a.roomCoverPath = room.CoverPath
 	a.roomCoverHash = room.CoverHash
 	a.setRoomFeedback("", false)
+	a.refreshShaderGraphHintAsync(a.roomUSDZPath)
 }
 
 func parseRotDegField(raw, axis string) (float32, error) {
@@ -237,6 +262,86 @@ func (a *ServerApp) roomStatus() (saving bool, feedback string, isErr bool) {
 	return a.roomSaving, a.roomFeedback, a.roomFeedbackErr
 }
 
+func (a *ServerApp) shaderGraphHintFor(path string) int {
+	trimmed := strings.TrimSpace(path)
+	a.roomMu.Lock()
+	same := a.checkedShaderGraphPath == trimmed
+	cnt := a.checkedShaderGraphCount
+	a.roomMu.Unlock()
+	if !same {
+		a.refreshShaderGraphHintAsync(trimmed)
+		return 0
+	}
+	return cnt
+}
+
+func (a *ServerApp) refreshShaderGraphHintAsync(path string) {
+	trimmed := strings.TrimSpace(path)
+	a.roomMu.Lock()
+	if a.checkedShaderGraphPath == trimmed {
+		a.roomMu.Unlock()
+		return
+	}
+	a.checkedShaderGraphPath = trimmed
+	a.checkedShaderGraphCount = 0
+	a.roomMu.Unlock()
+
+	if trimmed == "" || !strings.HasSuffix(strings.ToLower(trimmed), ".usdz") {
+		return
+	}
+	go func(target string) {
+		_, count := core.DetectUSDZShaderGraph(target)
+		a.roomMu.Lock()
+		if a.checkedShaderGraphPath == target {
+			a.checkedShaderGraphCount = count
+		}
+		a.roomMu.Unlock()
+		a.ctrl.notify()
+	}(trimmed)
+}
+
+func (a *ServerApp) compileRoomUSDZToBundleAsync() {
+	srcPath := strings.TrimSpace(a.roomUSDZPath)
+	if srcPath == "" {
+		a.setRoomFeedback("请先选择一个本地 .usdz 文件", true)
+		return
+	}
+	a.roomMu.Lock()
+	if a.roomSaving {
+		a.roomMu.Unlock()
+		return
+	}
+	a.roomSaving = true
+	a.roomFeedback = "正在调用 spatialbundle 编译 PICO AssetBundle（约 1 分钟）..."
+	a.roomFeedbackErr = false
+	a.roomMu.Unlock()
+	a.ctrl.notify()
+
+	go func(inPath string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		outBundle, sceneName, err := core.CompileUSDZToBundle(ctx, inPath, "")
+		a.roomMu.Lock()
+		a.roomSaving = false
+		if err != nil {
+			a.roomFeedback = err.Error()
+			a.roomFeedbackErr = true
+			a.roomMu.Unlock()
+			a.ctrl.notify()
+			return
+		}
+		a.roomUSDZPath = outBundle
+		a.roomWorldHash = ""
+		a.checkedShaderGraphPath = outBundle
+		a.checkedShaderGraphCount = 0
+		a.presetUSDZPaths = detectSampleUSDZPaths()
+		a.roomFeedback = fmt.Sprintf("编译完成，已切换为 %s（场景 %q，点击保存即可生效）", filepath.Base(outBundle), sceneName)
+		a.roomFeedbackErr = false
+		a.roomMu.Unlock()
+		a.ctrl.notify()
+	}(srcPath)
+}
+
 func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
 	maxPlayers, err := strconv.Atoi(strings.TrimSpace(a.roomMaxPlayers))
 	if err != nil || maxPlayers <= 0 || maxPlayers > 1000 {
@@ -251,7 +356,7 @@ func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
 	var rot [3]float32
 	if wt == protocol.WorldTypeUSD {
 		if usdzPath == "" && strings.TrimSpace(a.roomWorldHash) == "" {
-			return core.PersistentRoomConfig{}, fmt.Errorf("USD 世界房间必须选择一个本地 .usdz 模型文件")
+			return core.PersistentRoomConfig{}, fmt.Errorf("USD 世界房间必须选择一个本地 .usdz 或 .bundle 模型文件")
 		}
 		var rErr error
 		if rot[0], rErr = parseRotDegField(a.roomRotX, "X"); rErr != nil {
@@ -293,7 +398,7 @@ func (a *ServerApp) submitRoomFormAsync() {
 	}
 	a.roomSaving = true
 	if req.WorldType == protocol.WorldTypeUSD {
-		a.roomFeedback = "正在加密并索引 USDZ 世界模型，请稍候..."
+		a.roomFeedback = "正在加密并索引世界模型资产，请稍候..."
 	} else {
 		a.roomFeedback = "正在保存房间配置..."
 	}
@@ -680,7 +785,15 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 								if rot[0] != 0 || rot[1] != 0 || rot[2] != 0 {
 									rotInfo = fmt.Sprintf(" · 旋转(%s°, %s°, %s°)", formatRotDeg(rot[0]), formatRotDeg(rot[1]), formatRotDeg(rot[2]))
 								}
-								ui.Text(c, fmt.Sprintf("USDZ 模型：%s%s%s%s", assetDesc, sizeInfo, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
+								kindLabel := "USDZ 模型"
+								if rm.WorldAssetKind == core.WorldAssetKindBundle || strings.HasSuffix(strings.ToLower(assetDesc), ".bundle") {
+									if rm.WorldAssetScene != "" {
+										kindLabel = fmt.Sprintf("PICO AssetBundle (场景 %s)", rm.WorldAssetScene)
+									} else {
+										kindLabel = "PICO AssetBundle"
+									}
+								}
+								ui.Text(c, fmt.Sprintf("%s：%s%s%s%s", kindLabel, assetDesc, sizeInfo, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
 							}
 						})
 
@@ -770,11 +883,16 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 
 			ui.Column(c).Grow(1).Gap(8).Children(func() {
 				if protocol.RoomWorldType(a.roomWorldType) == protocol.WorldTypeUSD {
-					ui.Field(c, "USDZ 世界模型路径 (.usdz / .usd)", func() {
+					ui.Field(c, "世界模型路径 (.usdz / .usd / .bundle)", func() {
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.TextInput(c, &a.roomUSDZPath).Grow(1).Placeholder("选择本地 .usdz 文件路径")
-							if ui.Button(c, "选择 USDZ...").Disabled(saving).Clicked() && !a.disableDialogs {
+							ui.TextInput(c, &a.roomUSDZPath).Grow(1).Placeholder("选择本地 .usdz 或 .bundle 文件路径")
+							if ui.Button(c, "选择模型...").Disabled(saving).Clicked() && !a.disableDialogs {
 								go a.pickUSDZFile()
+							}
+							if a.spatialBundleCLI != "" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(a.roomUSDZPath)), ".usdz") {
+								if ui.Button(c, "编译为 .bundle").Disabled(saving).Clicked() {
+									a.compileRoomUSDZToBundleAsync()
+								}
 							}
 						})
 					})
@@ -786,12 +904,16 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 								label := filepath.Base(presetPath)
 								if ui.Button(c, label).Disabled(saving).Clicked() {
 									a.roomUSDZPath = presetPath
+									a.refreshShaderGraphHintAsync(presetPath)
 									if strings.TrimSpace(a.roomName) == "" {
 										a.roomName = strings.TrimSuffix(label, filepath.Ext(label))
 									}
 								}
 							}
 						})
+					}
+					if sgCount := a.shaderGraphHintFor(a.roomUSDZPath); sgCount > 0 {
+						ui.Text(c, fmt.Sprintf("检测到 %d 个 Spatial Editor ShaderGraph 材质，直接加载 .usdz 在 PICO 端会丢失材质，建议编译为 .bundle", sgCount)).FontSize(11).TextColor(colAmber)
 					}
 					ui.Field(c, "绕世界原点旋转矫正 (度 °)", func() {
 						ui.Column(c).FillWidth().Gap(6).Children(func() {
@@ -888,10 +1010,10 @@ func (a *ServerApp) pickUSDZFile() {
 		defaultPath = filepath.Dir(a.presetUSDZPaths[0])
 	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择 USDZ 世界模型",
+		Title:       "选择世界模型 (.usdz / .bundle)",
 		DefaultPath: defaultPath,
 		Filters: []mygo.FileFilter{
-			{Name: "USDZ / USD 世界模型", Extensions: []string{"usdz", "usd", "usdc", "usda"}},
+			{Name: "USDZ / PICO AssetBundle 世界模型", Extensions: []string{"bundle", "usdz", "usd", "usdc", "usda"}},
 		},
 	})
 	if err != nil || len(paths) == 0 {
@@ -900,6 +1022,7 @@ func (a *ServerApp) pickUSDZFile() {
 	chosen := paths[0]
 	mygo.RunOnMain(func() {
 		a.roomUSDZPath = chosen
+		a.refreshShaderGraphHintAsync(chosen)
 		if strings.TrimSpace(a.roomName) == "" {
 			base := filepath.Base(chosen)
 			a.roomName = strings.TrimSuffix(base, filepath.Ext(base))

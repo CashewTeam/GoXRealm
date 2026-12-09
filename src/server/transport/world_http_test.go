@@ -218,4 +218,31 @@ func TestHTTPWorldAndCoverStreamingAndStandaloneGuard(t *testing.T) {
 	if coverGet.StatusCode != http.StatusOK || !bytes.Equal(gotCoverBytes, coverBuf.Bytes()) {
 		t.Fatalf("cover GET content mismatch: status=%d len=%d", coverGet.StatusCode, len(gotCoverBytes))
 	}
+
+	// 3. Verify .bundle world headers (X-World-Asset-Kind, X-World-Scene-Name) and RoomInfo metadata.
+	bundlePath := filepath.Join(tmp, "TestClassroom.bundle")
+	if err := os.WriteFile(bundlePath, []byte("PK\x03\x04MOCK-BUNDLE-DATA-1234567890"), 0o644); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	bundleRoom, err := stdCore.CreatePersistentRoom(core.PersistentRoomConfig{
+		Name:      "HTTP Bundle Room",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  bundlePath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom(bundle): %v", err)
+	}
+	if bundleRoom.WorldAssetKind != core.WorldAssetKindBundle || bundleRoom.WorldAssetScene != "TestClassroom" {
+		t.Fatalf("unexpected bundleRoom metadata: %+v", bundleRoom)
+	}
+	bHead, err := http.Head(base + bundleRoom.WorldAssetURL)
+	if err != nil {
+		t.Fatalf("HEAD bundle: %v", err)
+	}
+	_ = bHead.Body.Close()
+	if bHead.StatusCode != http.StatusOK ||
+		bHead.Header.Get("X-World-Asset-Kind") != core.WorldAssetKindBundle ||
+		bHead.Header.Get("X-World-Scene-Name") != "TestClassroom" {
+		t.Fatalf("unexpected bundle HEAD headers: status=%d hdr=%v", bHead.StatusCode, bHead.Header)
+	}
 }

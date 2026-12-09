@@ -164,6 +164,8 @@ func (s *Server) GetWorldAssetInfo(blobHash string) (protocol.WorldAssetInfoResp
 		Size:      meta.CipherSize,
 		PlainSize: meta.PlainSize,
 		Name:      meta.FileName,
+		AssetKind: meta.AssetKind,
+		SceneName: meta.BundleScene,
 		Encrypted: true,
 		Format:    meta.Format,
 		ChunkSize: meta.ChunkSize,

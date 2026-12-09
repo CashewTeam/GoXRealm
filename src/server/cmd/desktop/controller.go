@@ -228,9 +228,21 @@ func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.R
 	c.refreshOfflineRooms()
 	c.notify()
 	var rotPtr *[3]float32
+	var assetName, assetKind, assetScene string
 	if req.WorldType == protocol.WorldTypeUSD {
 		rot := core.NormalizeWorldRotationDeg(req.WorldRotationDeg)
 		rotPtr = &rot
+		if strings.TrimSpace(req.USDZPath) != "" {
+			assetName = filepath.Base(req.USDZPath)
+			if core.IsSpatialBundleFile(req.USDZPath) {
+				assetKind = core.WorldAssetKindBundle
+				if scenes, sErr := core.InspectBundleScenes(req.USDZPath); sErr == nil && len(scenes) > 0 {
+					assetScene = scenes[0]
+				}
+			} else {
+				assetKind = core.WorldAssetKindUSDZ
+			}
+		}
 	}
 	return protocol.RoomInfo{
 		RoomID:           req.RoomID,
@@ -239,6 +251,9 @@ func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.R
 		RoundRadius:      req.RoundRadius,
 		WorldType:        req.WorldType,
 		WorldAssetHash:   req.WorldAssetHash,
+		WorldAssetName:   assetName,
+		WorldAssetKind:   assetKind,
+		WorldAssetScene:  assetScene,
 		WorldRotationDeg: rotPtr,
 		CoverHash:        req.CoverHash,
 		Persistent:       true,
@@ -302,9 +317,21 @@ func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.R
 	c.refreshOfflineRooms()
 	c.notify()
 	var rotPtr *[3]float32
+	var assetName, assetKind, assetScene string
 	if req.WorldType == protocol.WorldTypeUSD {
 		rot := core.NormalizeWorldRotationDeg(req.WorldRotationDeg)
 		rotPtr = &rot
+		if strings.TrimSpace(req.USDZPath) != "" {
+			assetName = filepath.Base(req.USDZPath)
+			if core.IsSpatialBundleFile(req.USDZPath) {
+				assetKind = core.WorldAssetKindBundle
+				if scenes, sErr := core.InspectBundleScenes(req.USDZPath); sErr == nil && len(scenes) > 0 {
+					assetScene = scenes[0]
+				}
+			} else {
+				assetKind = core.WorldAssetKindUSDZ
+			}
+		}
 	}
 	return protocol.RoomInfo{
 		RoomID:           req.RoomID,
@@ -313,6 +340,9 @@ func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.R
 		RoundRadius:      req.RoundRadius,
 		WorldType:        req.WorldType,
 		WorldAssetHash:   req.WorldAssetHash,
+		WorldAssetName:   assetName,
+		WorldAssetKind:   assetKind,
+		WorldAssetScene:  assetScene,
 		WorldRotationDeg: rotPtr,
 		CoverHash:        req.CoverHash,
 		Persistent:       req.RoomID != protocol.LobbyRoomID,
@@ -750,6 +780,12 @@ func buildOfflineRoomSnapshots(cfg core.Config, persisted []core.PersistentRoomC
 		if rc.CoverHash != "" {
 			coverURL = "/api/v1/covers/" + rc.CoverHash
 		}
+		assetKind := ""
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(rc.USDZPath)), ".bundle") {
+			assetKind = core.WorldAssetKindBundle
+		} else if strings.TrimSpace(rc.USDZPath) != "" {
+			assetKind = core.WorldAssetKindUSDZ
+		}
 		byID[rc.RoomID] = core.RoomSnapshot{
 			RoomID:           rc.RoomID,
 			Name:             rc.Name,
@@ -758,6 +794,7 @@ func buildOfflineRoomSnapshots(cfg core.Config, persisted []core.PersistentRoomC
 			WorldType:        protocol.NormalizeRoomWorldType(rc.WorldType),
 			WorldAssetHash:   rc.WorldAssetHash,
 			WorldAssetName:   filepath.Base(rc.USDZPath),
+			WorldAssetKind:   assetKind,
 			WorldRotationDeg: core.NormalizeWorldRotationDeg(rc.WorldRotationDeg),
 			USDZPath:         rc.USDZPath,
 			CoverHash:      rc.CoverHash,

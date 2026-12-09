@@ -50,6 +50,8 @@ type RoomInfo struct {
 	WorldAssetSize      int64          `json:"worldAssetSize,omitempty"`
 	WorldAssetPlainSize int64          `json:"worldAssetPlainSize,omitempty"`
 	WorldAssetName      string         `json:"worldAssetName,omitempty"`
+	WorldAssetKind      string         `json:"worldAssetKind,omitempty"`
+	WorldAssetScene     string         `json:"worldAssetScene,omitempty"`
 	WorldAssetEncrypted bool           `json:"worldAssetEncrypted,omitempty"`
 	WorldAssetIV        string         `json:"worldAssetIv,omitempty"`
 	WorldAssetPlainHash string         `json:"worldAssetPlainHash,omitempty"`
@@ -68,6 +70,8 @@ type WorldAssetInfoResponse struct {
 	Size      int64  `json:"size"`
 	PlainSize int64  `json:"plainSize"`
 	Name      string `json:"name,omitempty"`
+	AssetKind string `json:"assetKind,omitempty"`
+	SceneName string `json:"sceneName,omitempty"`
 	Encrypted bool   `json:"encrypted"`
 	Format    string `json:"format"`
 	ChunkSize uint32 `json:"chunkSize,omitempty"`
@@ -289,6 +293,8 @@ type RoomWorldUpdatedData struct {
 	WorldAssetSize      int64                  `json:"worldAssetSize,omitempty"`
 	WorldAssetPlainSize int64                  `json:"worldAssetPlainSize,omitempty"`
 	WorldAssetName      string                 `json:"worldAssetName,omitempty"`
+	WorldAssetKind      string                 `json:"worldAssetKind,omitempty"`
+	WorldAssetScene     string                 `json:"worldAssetScene,omitempty"`
 	WorldAssetEncrypted bool                   `json:"worldAssetEncrypted,omitempty"`
 	WorldAssetIV        string                 `json:"worldAssetIv,omitempty"`
 	WorldAssetPlainHash string                 `json:"worldAssetPlainHash,omitempty"`

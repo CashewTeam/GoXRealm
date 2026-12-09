@@ -24,23 +24,25 @@ var (
 	ErrUSDWorldDisabled     = errors.New("USD worlds are only supported on standalone server")
 	ErrInvalidWorldHash     = errors.New("world asset hash must be 64 lowercase hex characters")
 	ErrWorldAssetNotFound   = errors.New("world asset not found")
-	ErrInvalidUSDZFile      = errors.New("world file must be an existing .usdz/.usd file")
+	ErrInvalidUSDZFile      = errors.New("world file must be an existing .usdz/.usd/.bundle file")
 	ErrWorldAssetTooLarge   = errors.New("world asset exceeds maximum allowed file size")
 )
 
-// WorldAssetMeta describes a cached, convergent-encrypted USDZ world blob on disk.
+// WorldAssetMeta describes a cached, convergent-encrypted USDZ or PICO AssetBundle world blob on disk.
 type WorldAssetMeta struct {
-	BlobHash   string    `json:"blobHash"`
-	PlainHash  string    `json:"plainHash"`
-	PlainSize  int64     `json:"plainSize"`
-	CipherSize int64     `json:"cipherSize"`
-	FileName   string    `json:"fileName"`
-	SourcePath string    `json:"sourcePath,omitempty"`
-	SourceSize int64     `json:"sourceSize,omitempty"`
-	SourceMod  int64     `json:"sourceModUnixNano,omitempty"`
-	Format     string    `json:"format"`
-	ChunkSize  uint32    `json:"chunkSize"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	BlobHash    string    `json:"blobHash"`
+	PlainHash   string    `json:"plainHash"`
+	PlainSize   int64     `json:"plainSize"`
+	CipherSize  int64     `json:"cipherSize"`
+	FileName    string    `json:"fileName"`
+	AssetKind   string    `json:"assetKind,omitempty"`
+	BundleScene string    `json:"bundleScene,omitempty"`
+	SourcePath  string    `json:"sourcePath,omitempty"`
+	SourceSize  int64     `json:"sourceSize,omitempty"`
+	SourceMod   int64     `json:"sourceModUnixNano,omitempty"`
+	Format      string    `json:"format"`
+	ChunkSize   uint32    `json:"chunkSize"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
 type worldStoreIndexFile struct {
@@ -102,7 +104,7 @@ func normalizeSourceKey(path string) string {
 func isAllowedUSDExtension(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
-	case ".usdz", ".usd", ".usdc", ".usda":
+	case ".usdz", ".usd", ".usdc", ".usda", ".bundle":
 		return true
 	default:
 		return false
@@ -135,6 +137,13 @@ func (w *WorldStore) loadIndex() {
 		}
 		if meta.ChunkSize == 0 {
 			meta.ChunkSize = vrmcrypto.DefaultChunkSize
+		}
+		if strings.TrimSpace(meta.AssetKind) == "" {
+			if strings.HasSuffix(strings.ToLower(strings.TrimSpace(meta.FileName)), ".bundle") {
+				meta.AssetKind = WorldAssetKindBundle
+			} else {
+				meta.AssetKind = WorldAssetKindUSDZ
+			}
 		}
 		w.assets[h] = meta
 	}
@@ -225,6 +234,19 @@ func (w *WorldStore) IndexLocalUSDZ(sourcePath string) (WorldAssetMeta, error) {
 	}
 	plainHashHex := hex.EncodeToString(plainSum[:])
 
+	assetKind := WorldAssetKindUSDZ
+	bundleScene := ""
+	if IsSpatialBundleFile(normPath) {
+		assetKind = WorldAssetKindBundle
+		if scenes, sErr := InspectBundleScenes(normPath); sErr == nil && len(scenes) > 0 {
+			bundleScene = strings.TrimSpace(scenes[0])
+		}
+		if bundleScene == "" {
+			stem := strings.TrimSuffix(filepath.Base(normPath), filepath.Ext(normPath))
+			bundleScene = strings.TrimSpace(stem)
+		}
+	}
+
 	// Check if another source path already encrypted the exact same plaintext content.
 	w.mu.RLock()
 	for _, existing := range w.assets {
@@ -233,6 +255,8 @@ func (w *WorldStore) IndexLocalUSDZ(sourcePath string) (WorldAssetMeta, error) {
 				w.mu.RUnlock()
 				updated := existing
 				updated.FileName = filepath.Base(normPath)
+				updated.AssetKind = assetKind
+				updated.BundleScene = bundleScene
 				updated.SourcePath = normPath
 				updated.SourceSize = info.Size()
 				updated.SourceMod = info.ModTime().UnixNano()
@@ -290,17 +314,19 @@ func (w *WorldStore) IndexLocalUSDZ(sourcePath string) (WorldAssetMeta, error) {
 	cleanup = false
 
 	meta := WorldAssetMeta{
-		BlobHash:   blobHashHex,
-		PlainHash:  plainHashHex,
-		PlainSize:  plainSize,
-		CipherSize: cipherSize,
-		FileName:   filepath.Base(normPath),
-		SourcePath: normPath,
-		SourceSize: info.Size(),
-		SourceMod:  info.ModTime().UnixNano(),
-		Format:     WorldAssetFormatChunked,
-		ChunkSize:  vrmcrypto.DefaultChunkSize,
-		UpdatedAt:  time.Now(),
+		BlobHash:    blobHashHex,
+		PlainHash:   plainHashHex,
+		PlainSize:   plainSize,
+		CipherSize:  cipherSize,
+		FileName:    filepath.Base(normPath),
+		AssetKind:   assetKind,
+		BundleScene: bundleScene,
+		SourcePath:  normPath,
+		SourceSize:  info.Size(),
+		SourceMod:   info.ModTime().UnixNano(),
+		Format:      WorldAssetFormatChunked,
+		ChunkSize:   vrmcrypto.DefaultChunkSize,
+		UpdatedAt:   time.Now(),
 	}
 
 	w.mu.Lock()
@@ -310,8 +336,12 @@ func (w *WorldStore) IndexLocalUSDZ(sourcePath string) (WorldAssetMeta, error) {
 	w.mu.Unlock()
 
 	if w.onEventFn != nil {
-		w.onEventFn(LevelInfo, fmt.Sprintf("indexed USDZ world %q hash=%s (%.2f MB -> %.2f MB encrypted)",
-			meta.FileName, shortHash(blobHashHex), float64(plainSize)/(1024*1024), float64(cipherSize)/(1024*1024)))
+		sceneTag := ""
+		if assetKind == WorldAssetKindBundle && bundleScene != "" {
+			sceneTag = fmt.Sprintf(" scene=%q", bundleScene)
+		}
+		w.onEventFn(LevelInfo, fmt.Sprintf("indexed world asset %q kind=%s%s hash=%s (%.2f MB -> %.2f MB encrypted)",
+			meta.FileName, assetKind, sceneTag, shortHash(blobHashHex), float64(plainSize)/(1024*1024), float64(cipherSize)/(1024*1024)))
 	}
 	return meta, nil
 }

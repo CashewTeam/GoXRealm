@@ -68,6 +68,12 @@ func (s *Server) handleWorldHead(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-World-Format", meta.Format)
 	w.Header().Set("X-World-Plain-Size", strconv.FormatInt(meta.PlainSize, 10))
+	if meta.AssetKind != "" {
+		w.Header().Set("X-World-Asset-Kind", meta.AssetKind)
+	}
+	if meta.BundleScene != "" {
+		w.Header().Set("X-World-Scene-Name", meta.BundleScene)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -95,7 +101,17 @@ func (s *Server) handleWorldGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-World-Format", meta.Format)
 	w.Header().Set("X-World-Plain-Size", strconv.FormatInt(meta.PlainSize, 10))
-	http.ServeContent(w, r, hash+".usdz.enc", modTime, f)
+	serveName := hash + ".usdz.enc"
+	if meta.AssetKind == core.WorldAssetKindBundle {
+		serveName = hash + ".bundle.enc"
+	}
+	if meta.AssetKind != "" {
+		w.Header().Set("X-World-Asset-Kind", meta.AssetKind)
+	}
+	if meta.BundleScene != "" {
+		w.Header().Set("X-World-Scene-Name", meta.BundleScene)
+	}
+	http.ServeContent(w, r, serveName, modTime, f)
 }
 
 func (s *Server) handleCoverHead(w http.ResponseWriter, r *http.Request) {

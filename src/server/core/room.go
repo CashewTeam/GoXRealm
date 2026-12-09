@@ -36,6 +36,8 @@ type Room struct {
 	worldAssetSize         int64
 	worldAssetPlainSize    int64
 	worldAssetName         string
+	worldAssetKind         string
+	worldAssetScene        string
 	worldAssetEncrypted    bool
 	worldAssetIV           string
 	worldAssetPlainHash    string
@@ -314,6 +316,8 @@ func (r *Room) SetUSDWorldAsset(meta WorldAssetMeta, usdzPath string, roomPasswo
 	r.worldAssetSize = meta.CipherSize
 	r.worldAssetPlainSize = meta.PlainSize
 	r.worldAssetName = meta.FileName
+	r.worldAssetKind = meta.AssetKind
+	r.worldAssetScene = meta.BundleScene
 	r.worldAssetEncrypted = true
 	r.worldAssetIV = iv
 	r.worldAssetPlainHash = meta.PlainHash
@@ -328,6 +332,8 @@ func (r *Room) clearWorldAssetLocked() {
 	r.worldAssetSize = 0
 	r.worldAssetPlainSize = 0
 	r.worldAssetName = ""
+	r.worldAssetKind = ""
+	r.worldAssetScene = ""
 	r.worldAssetEncrypted = false
 	r.worldAssetIV = ""
 	r.worldAssetPlainHash = ""
@@ -375,6 +381,8 @@ func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) prot
 		WorldAssetSize:      r.worldAssetSize,
 		WorldAssetPlainSize: r.worldAssetPlainSize,
 		WorldAssetName:      r.worldAssetName,
+		WorldAssetKind:      r.worldAssetKind,
+		WorldAssetScene:     r.worldAssetScene,
 		WorldAssetEncrypted: r.worldAssetEncrypted,
 		WorldAssetIV:        r.worldAssetIV,
 		Seats:               seats,
@@ -656,6 +664,8 @@ func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
 		WorldAssetSize:      r.worldAssetSize,
 		WorldAssetPlainSize: r.worldAssetPlainSize,
 		WorldAssetName:      r.worldAssetName,
+		WorldAssetKind:      r.worldAssetKind,
+		WorldAssetScene:     r.worldAssetScene,
 		WorldAssetEncrypted: r.worldAssetEncrypted,
 		CoverHash:           r.coverHash,
 		Persistent:          r.persistent,
@@ -706,6 +716,8 @@ func (r *Room) Snapshot() RoomSnapshot {
 		WorldOwnerPlayerID:  r.worldOwnerID,
 		WorldAssetHash:      r.worldAssetHash,
 		WorldAssetName:      r.worldAssetName,
+		WorldAssetKind:      r.worldAssetKind,
+		WorldAssetScene:     r.worldAssetScene,
 		WorldAssetSize:      r.worldAssetSize,
 		WorldAssetPlainSize: r.worldAssetPlainSize,
 		WorldRotationDeg:    NormalizeWorldRotationDeg(r.worldRotationDeg),

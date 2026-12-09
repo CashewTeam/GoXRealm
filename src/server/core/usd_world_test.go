@@ -1,6 +1,7 @@
 package core
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -354,5 +355,140 @@ func TestRealClassroomUSDZStreamingEncryptDecrypt(t *testing.T) {
 	}
 	if decSize != info.Size() {
 		t.Fatalf("decrypted size %d != original %d", decSize, info.Size())
+	}
+}
+
+func writeTestBundleZip(t *testing.T, path string, entries map[string][]byte) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create test bundle: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	for name, content := range entries {
+		w, wErr := zw.Create(name)
+		if wErr != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatalf("create zip entry %s: %v", name, wErr)
+		}
+		if _, wErr := w.Write(content); wErr != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatalf("write zip entry %s: %v", name, wErr)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("close zip writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close test bundle: %v", err)
+	}
+}
+
+func TestParseAssetInfoScenesAndIsSpatialBundleFile(t *testing.T) {
+	// Protobuf byte fixture matching real spatialbundle AssetInfo.json records:
+	// field 1 = "scene" (\x0a\x05scene), field 2 = varint id (\x10...), field 3 = name (\x1a...), field 4 = path (\x22...)
+	fixture := []byte("ProtoBuf\n\x9f\x86\x80\x80\x00")
+	fixture = append(fixture, []byte{0x0a, 0x05, 's', 'c', 'e', 'n', 'e', 0x10, 0x1e, 0x1a, 0x16}...)
+	fixture = append(fixture, []byte("MaterialTemplatesScene")...)
+	fixture = append(fixture, []byte{0x22, 0x17}...)
+	fixture = append(fixture, []byte("/MaterialTemplatesScene")...)
+	fixture = append(fixture, []byte("*&MaterialTemplatesScene/Root/Cel_Opaque")...)
+	fixture = append(fixture, []byte{0x0a, 0x05, 's', 'c', 'e', 'n', 'e', 0x10, 0x24, 0x1a, 0x09}...)
+	fixture = append(fixture, []byte("Classroom")...)
+	fixture = append(fixture, []byte{0x22, 0x0a}...)
+	fixture = append(fixture, []byte("/Classroom")...)
+
+	scenes := parseAssetInfoScenes(fixture)
+	if len(scenes) != 2 || scenes[0] != "MaterialTemplatesScene" || scenes[1] != "Classroom" {
+		t.Fatalf("unexpected parsed bundle scenes: %#v", scenes)
+	}
+
+	tmp := t.TempDir()
+	bundleByExt := filepath.Join(tmp, "RoomScene.bundle")
+	writeTestBundleZip(t, bundleByExt, map[string][]byte{
+		"BundleInfo.json": []byte(`{"archiveType":"Zip"}`),
+		"1.scene.data":    []byte("scene-binary"),
+	})
+	if !IsSpatialBundleFile(bundleByExt) {
+		t.Fatal("expected .bundle ZIP to be detected as SpatialBundle")
+	}
+
+	// Also detect bundle by central directory entries even if renamed to .dat
+	bundleByCD := filepath.Join(tmp, "RenamedArchive.dat")
+	writeTestBundleZip(t, bundleByCD, map[string][]byte{
+		"AssetInfo.json": []byte("dummy"),
+		"30.scene.data":  []byte("scene"),
+	})
+	if !IsSpatialBundleFile(bundleByCD) {
+		t.Fatal("expected archive with AssetInfo.json / *.scene.data to be detected as SpatialBundle")
+	}
+
+	// Plain USDZ should NOT be detected as a bundle
+	plainUSDZ := filepath.Join(tmp, "Office.usdz")
+	writeTestBundleZip(t, plainUSDZ, map[string][]byte{
+		"Office.usdc":     []byte("PXR-USDC"),
+		"textures/a.png":  []byte("png"),
+	})
+	if IsSpatialBundleFile(plainUSDZ) {
+		t.Fatal("plain USDZ must not be detected as SpatialBundle")
+	}
+}
+
+func TestWorldStoreAndPersistentRoomIndexBundleAsset(t *testing.T) {
+	tmp := t.TempDir()
+	bundlePath := filepath.Join(tmp, "Classroom.bundle")
+	bundleBytes := bytes.Repeat([]byte("PK-TEST-BUNDLE"), 4096)
+	// Write valid zip central directory wrapping BundleInfo.json + 1.scene.data
+	writeTestBundleZip(t, bundlePath, map[string][]byte{
+		"BundleInfo.json": []byte(`{"archiveType":"Zip"}`),
+		"1.scene.data":    bundleBytes,
+	})
+
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	cfg.RoomsConfigPath = filepath.Join(tmp, "rooms.json")
+	cfg.EnableUSDWorlds = true
+
+	srv := NewServer(cfg)
+	created, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:      "Classroom Bundle",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  bundlePath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom(bundle): %v", err)
+	}
+	if created.WorldAssetKind != WorldAssetKindBundle || created.WorldAssetScene != "Classroom" || created.WorldAssetName != "Classroom.bundle" {
+		t.Fatalf("unexpected bundle RoomInfo: kind=%q scene=%q name=%q", created.WorldAssetKind, created.WorldAssetScene, created.WorldAssetName)
+	}
+
+	assetInfo, err := srv.GetWorldAssetInfo(created.WorldAssetHash)
+	if err != nil {
+		t.Fatalf("GetWorldAssetInfo: %v", err)
+	}
+	if assetInfo.AssetKind != WorldAssetKindBundle || assetInfo.SceneName != "Classroom" {
+		t.Fatalf("unexpected WorldAssetInfoResponse for bundle: %+v", assetInfo)
+	}
+}
+
+func TestRealClassroomCompiledBundleInspection(t *testing.T) {
+	bundlePath := filepath.Join("..", "..", "..", "assets", "USD", "Classroom.bundle")
+	if _, err := os.Stat(bundlePath); err != nil {
+		t.Skipf("real Classroom.bundle not found at %s: %v", bundlePath, err)
+	}
+	if !IsSpatialBundleFile(bundlePath) {
+		t.Fatalf("expected %s to be recognized as SpatialBundle", bundlePath)
+	}
+	scenes, err := InspectBundleScenes(bundlePath)
+	if err != nil {
+		t.Fatalf("InspectBundleScenes(Classroom.bundle): %v", err)
+	}
+	if len(scenes) == 0 || scenes[0] != "Classroom" {
+		t.Fatalf("expected scene [Classroom], got %#v", scenes)
 	}
 }

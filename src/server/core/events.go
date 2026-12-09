@@ -61,6 +61,8 @@ type RoomSnapshot struct {
 	WorldOwnerPlayerID  uint32                  `json:"worldOwnerPlayerId,omitempty"`
 	WorldAssetHash      string                  `json:"worldAssetHash,omitempty"`
 	WorldAssetName      string                  `json:"worldAssetName,omitempty"`
+	WorldAssetKind      string                  `json:"worldAssetKind,omitempty"`
+	WorldAssetScene     string                  `json:"worldAssetScene,omitempty"`
 	WorldAssetSize      int64                   `json:"worldAssetSize,omitempty"`
 	WorldAssetPlainSize int64                   `json:"worldAssetPlainSize,omitempty"`
 	WorldRotationDeg    [3]float32              `json:"worldRotationDeg,omitempty"`
