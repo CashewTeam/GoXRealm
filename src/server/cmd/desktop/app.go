@@ -4,6 +4,7 @@ import (
 	"fmt"
 	_ "image/jpeg"
 	_ "image/png"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -85,6 +86,9 @@ type ServerApp struct {
 	roomWorldType    int // 0 = Default, 1 = XR, 2 = USD
 	roomUSDZPath     string
 	roomWorldHash    string
+	roomRotX         string
+	roomRotY         string
+	roomRotZ         string
 	roomCoverPath    string
 	roomCoverHash    string
 	presetUSDZPaths  []string
@@ -152,9 +156,19 @@ func (a *ServerApp) openCreateRoomEditor(cfg core.Config) {
 		a.roomUSDZPath = a.presetUSDZPaths[0]
 	}
 	a.roomWorldHash = ""
+	a.roomRotX = "0"
+	a.roomRotY = "0"
+	a.roomRotZ = "0"
 	a.roomCoverPath = ""
 	a.roomCoverHash = ""
 	a.setRoomFeedback("", false)
+}
+
+func formatRotDeg(v float32) string {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v == 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(float64(v), 'f', -1, 32)
 }
 
 func (a *ServerApp) openEditRoomEditor(room core.RoomSnapshot) {
@@ -168,9 +182,46 @@ func (a *ServerApp) openEditRoomEditor(room core.RoomSnapshot) {
 	a.roomWorldType = int(protocol.NormalizeRoomWorldType(room.WorldType))
 	a.roomUSDZPath = room.USDZPath
 	a.roomWorldHash = room.WorldAssetHash
+	rot := core.NormalizeWorldRotationDeg(room.WorldRotationDeg)
+	a.roomRotX = formatRotDeg(rot[0])
+	a.roomRotY = formatRotDeg(rot[1])
+	a.roomRotZ = formatRotDeg(rot[2])
 	a.roomCoverPath = room.CoverPath
 	a.roomCoverHash = room.CoverHash
 	a.setRoomFeedback("", false)
+}
+
+func parseRotDegField(raw, axis string) (float32, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseFloat(trimmed, 32)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < -360 || v > 360 {
+		return 0, fmt.Errorf("世界旋转角度 %s 必须为 -360 ~ 360 的数值", axis)
+	}
+	if v == 0 {
+		return 0, nil
+	}
+	return float32(v), nil
+}
+
+func (a *ServerApp) bumpRoomRot(axis int, delta float32) {
+	fields := []*string{&a.roomRotX, &a.roomRotY, &a.roomRotZ}
+	if axis < 0 || axis >= len(fields) {
+		return
+	}
+	cur, err := parseRotDegField(*fields[axis], "")
+	if err != nil {
+		cur = 0
+	}
+	next := cur + delta
+	if next > 180 {
+		next -= 360
+	} else if next <= -180 {
+		next += 360
+	}
+	*fields[axis] = formatRotDeg(next)
 }
 
 func (a *ServerApp) setRoomFeedback(msg string, isErr bool) {
@@ -197,20 +248,34 @@ func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
 	}
 	wt := protocol.NormalizeRoomWorldType(protocol.RoomWorldType(a.roomWorldType))
 	usdzPath := strings.TrimSpace(a.roomUSDZPath)
-	if wt == protocol.WorldTypeUSD && usdzPath == "" && strings.TrimSpace(a.roomWorldHash) == "" {
-		return core.PersistentRoomConfig{}, fmt.Errorf("USD 世界房间必须选择一个本地 .usdz 模型文件")
+	var rot [3]float32
+	if wt == protocol.WorldTypeUSD {
+		if usdzPath == "" && strings.TrimSpace(a.roomWorldHash) == "" {
+			return core.PersistentRoomConfig{}, fmt.Errorf("USD 世界房间必须选择一个本地 .usdz 模型文件")
+		}
+		var rErr error
+		if rot[0], rErr = parseRotDegField(a.roomRotX, "X"); rErr != nil {
+			return core.PersistentRoomConfig{}, rErr
+		}
+		if rot[1], rErr = parseRotDegField(a.roomRotY, "Y"); rErr != nil {
+			return core.PersistentRoomConfig{}, rErr
+		}
+		if rot[2], rErr = parseRotDegField(a.roomRotZ, "Z"); rErr != nil {
+			return core.PersistentRoomConfig{}, rErr
+		}
 	}
 	return core.PersistentRoomConfig{
-		RoomID:         a.roomEditID,
-		Name:           strings.TrimSpace(a.roomName),
-		MaxPlayers:     maxPlayers,
-		LayoutType:     protocol.NormalizeRoomLayout(protocol.RoomLayoutType(a.roomLayout)),
-		RoundRadius:    float32(radius),
-		WorldType:      wt,
-		USDZPath:       usdzPath,
-		WorldAssetHash: strings.TrimSpace(a.roomWorldHash),
-		CoverPath:      strings.TrimSpace(a.roomCoverPath),
-		CoverHash:      strings.TrimSpace(a.roomCoverHash),
+		RoomID:           a.roomEditID,
+		Name:             strings.TrimSpace(a.roomName),
+		MaxPlayers:       maxPlayers,
+		LayoutType:       protocol.NormalizeRoomLayout(protocol.RoomLayoutType(a.roomLayout)),
+		RoundRadius:      float32(radius),
+		WorldType:        wt,
+		USDZPath:         usdzPath,
+		WorldAssetHash:   strings.TrimSpace(a.roomWorldHash),
+		WorldRotationDeg: rot,
+		CoverPath:        strings.TrimSpace(a.roomCoverPath),
+		CoverHash:        strings.TrimSpace(a.roomCoverHash),
 	}, nil
 }
 
@@ -610,7 +675,12 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 								if len(rm.WorldAssetHash) >= 12 {
 									hashInfo = fmt.Sprintf(" · SHA256 %s...", rm.WorldAssetHash[:12])
 								}
-								ui.Text(c, fmt.Sprintf("USDZ 模型：%s%s%s", assetDesc, sizeInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
+								rotInfo := ""
+								rot := core.NormalizeWorldRotationDeg(rm.WorldRotationDeg)
+								if rot[0] != 0 || rot[1] != 0 || rot[2] != 0 {
+									rotInfo = fmt.Sprintf(" · 旋转(%s°, %s°, %s°)", formatRotDeg(rot[0]), formatRotDeg(rot[1]), formatRotDeg(rot[2]))
+								}
+								ui.Text(c, fmt.Sprintf("USDZ 模型：%s%s%s%s", assetDesc, sizeInfo, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
 							}
 						})
 
@@ -723,6 +793,37 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 							}
 						})
 					}
+					ui.Field(c, "绕世界原点旋转矫正 (度 °)", func() {
+						ui.Column(c).FillWidth().Gap(6).Children(func() {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, "X").FontSize(12).TextColor(colMuted)
+								ui.TextInput(c, &a.roomRotX).Grow(1).Placeholder("0")
+								ui.Text(c, "Y").FontSize(12).TextColor(colMuted)
+								ui.TextInput(c, &a.roomRotY).Grow(1).Placeholder("0")
+								ui.Text(c, "Z").FontSize(12).TextColor(colMuted)
+								ui.TextInput(c, &a.roomRotZ).Grow(1).Placeholder("0")
+							})
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								if ui.Button(c, "归零").Disabled(saving).Clicked() {
+									a.roomRotX = "0"
+									a.roomRotY = "0"
+									a.roomRotZ = "0"
+								}
+								if ui.Button(c, "X -90°").Disabled(saving).Clicked() {
+									a.bumpRoomRot(0, -90)
+								}
+								if ui.Button(c, "X +90°").Disabled(saving).Clicked() {
+									a.bumpRoomRot(0, 90)
+								}
+								if ui.Button(c, "Y +90°").Disabled(saving).Clicked() {
+									a.bumpRoomRot(1, 90)
+								}
+								if ui.Button(c, "Y 180°").Disabled(saving).Clicked() {
+									a.bumpRoomRot(1, 180)
+								}
+							})
+						})
+					})
 				}
 
 				ui.Field(c, "房间封面图片（可选，PNG / JPEG / WebP）", func() {

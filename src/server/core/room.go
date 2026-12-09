@@ -41,6 +41,7 @@ type Room struct {
 	worldAssetPlainHash    string
 	worldAssetPskIV        string
 	worldSourcePath        string
+	worldRotationDeg       [3]float32
 	passwordProtected      bool
 	coverHash              string
 	coverPath              string
@@ -254,6 +255,18 @@ func (r *Room) SetCover(coverHash, coverPath string) {
 	r.mu.Unlock()
 }
 
+func (r *Room) SetWorldRotationDeg(rot [3]float32) {
+	r.mu.Lock()
+	r.worldRotationDeg = NormalizeWorldRotationDeg(rot)
+	r.mu.Unlock()
+}
+
+func (r *Room) WorldRotationDeg() [3]float32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.worldRotationDeg
+}
+
 func (r *Room) UpdateSettings(name string, maxPlayers int, layoutType protocol.RoomLayoutType, roundRadius float32) []protocol.PlayerSeatAssignment {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -320,22 +333,28 @@ func (r *Room) clearWorldAssetLocked() {
 	r.worldAssetPlainHash = ""
 	r.worldAssetPskIV = ""
 	r.worldSourcePath = ""
+	r.worldRotationDeg = [3]float32{}
 }
 
 func (r *Room) PersistentConfig() PersistentRoomConfig {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	var rot [3]float32
+	if r.worldType == protocol.WorldTypeUSD {
+		rot = NormalizeWorldRotationDeg(r.worldRotationDeg)
+	}
 	return PersistentRoomConfig{
-		RoomID:         r.ID,
-		Name:           r.Name,
-		MaxPlayers:     r.MaxPlayers,
-		LayoutType:     r.layoutType,
-		RoundRadius:    protocol.NormalizeRoundRadius(r.roundRadius),
-		WorldType:      r.worldType,
-		USDZPath:       r.worldSourcePath,
-		CoverPath:      r.coverPath,
-		CoverHash:      r.coverHash,
-		WorldAssetHash: r.worldAssetHash,
+		RoomID:           r.ID,
+		Name:             r.Name,
+		MaxPlayers:       r.MaxPlayers,
+		LayoutType:       r.layoutType,
+		RoundRadius:      protocol.NormalizeRoundRadius(r.roundRadius),
+		WorldType:        r.worldType,
+		USDZPath:         r.worldSourcePath,
+		CoverPath:        r.coverPath,
+		CoverHash:        r.coverHash,
+		WorldAssetHash:   r.worldAssetHash,
+		WorldRotationDeg: rot,
 	}
 }
 
@@ -359,6 +378,10 @@ func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) prot
 		WorldAssetEncrypted: r.worldAssetEncrypted,
 		WorldAssetIV:        r.worldAssetIV,
 		Seats:               seats,
+	}
+	if r.worldType == protocol.WorldTypeUSD {
+		rot := NormalizeWorldRotationDeg(r.worldRotationDeg)
+		ev.WorldRotationDeg = &rot
 	}
 	if r.worldAssetHash != "" {
 		ev.WorldAssetURL = "/api/v1/worlds/" + r.worldAssetHash
@@ -639,6 +662,10 @@ func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
 		PlayerCount:         len(r.players),
 		MaxPlayers:          r.MaxPlayers,
 	}
+	if r.worldType == protocol.WorldTypeUSD {
+		rot := NormalizeWorldRotationDeg(r.worldRotationDeg)
+		info.WorldRotationDeg = &rot
+	}
 	if r.worldAssetHash != "" {
 		info.WorldAssetURL = "/api/v1/worlds/" + r.worldAssetHash
 		if includeRoomKeyIV {
@@ -681,6 +708,7 @@ func (r *Room) Snapshot() RoomSnapshot {
 		WorldAssetName:      r.worldAssetName,
 		WorldAssetSize:      r.worldAssetSize,
 		WorldAssetPlainSize: r.worldAssetPlainSize,
+		WorldRotationDeg:    NormalizeWorldRotationDeg(r.worldRotationDeg),
 		USDZPath:            r.worldSourcePath,
 		CoverHash:           r.coverHash,
 		CoverPath:           r.coverPath,

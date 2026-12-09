@@ -277,6 +277,7 @@ func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
 		if err != nil {
 			return err
 		}
+		room.SetWorldRotationDeg(rc.WorldRotationDeg)
 		if _, err := room.SetUSDWorldAsset(meta, rc.USDZPath, s.cfg.RoomPassword); err != nil {
 			return err
 		}
@@ -330,6 +331,7 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 		room.SetCover(coverHash, req.CoverPath)
 	}
 	if worldMeta != nil {
+		room.SetWorldRotationDeg(req.WorldRotationDeg)
 		if _, err := room.SetUSDWorldAsset(*worldMeta, req.USDZPath, s.cfg.RoomPassword); err != nil {
 			return protocol.RoomInfo{}, err
 		}
@@ -407,6 +409,7 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 
 	var worldEv *protocol.RoomWorldUpdatedData
 	if worldMeta != nil {
+		room.SetWorldRotationDeg(req.WorldRotationDeg)
 		ev, err := room.SetUSDWorldAsset(*worldMeta, req.USDZPath, pwd)
 		if err != nil {
 			return protocol.RoomInfo{}, err

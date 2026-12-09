@@ -63,6 +63,7 @@ type RoomSnapshot struct {
 	WorldAssetName      string                  `json:"worldAssetName,omitempty"`
 	WorldAssetSize      int64                   `json:"worldAssetSize,omitempty"`
 	WorldAssetPlainSize int64                   `json:"worldAssetPlainSize,omitempty"`
+	WorldRotationDeg    [3]float32              `json:"worldRotationDeg,omitempty"`
 	USDZPath            string                  `json:"usdzPath,omitempty"`
 	CoverHash           string                  `json:"coverHash,omitempty"`
 	CoverPath           string                  `json:"coverPath,omitempty"`

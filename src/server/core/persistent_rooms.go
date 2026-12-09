@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,16 +15,38 @@ import (
 // PersistentRoomConfig defines a standalone server-configured room saved to disk (rooms.json)
 // so custom rooms (including USDZ worlds and room covers) survive server restarts.
 type PersistentRoomConfig struct {
-	RoomID         uint32                  `json:"roomId"`
-	Name           string                  `json:"name"`
-	MaxPlayers     int                     `json:"maxPlayers,omitempty"`
-	LayoutType     protocol.RoomLayoutType `json:"layoutType"`
-	RoundRadius    float32                 `json:"roundRadius,omitempty"`
-	WorldType      protocol.RoomWorldType  `json:"worldType"`
-	USDZPath       string                  `json:"usdzPath,omitempty"`
-	CoverPath      string                  `json:"coverPath,omitempty"`
-	CoverHash      string                  `json:"coverHash,omitempty"`
-	WorldAssetHash string                  `json:"worldAssetHash,omitempty"`
+	RoomID           uint32                  `json:"roomId"`
+	Name             string                  `json:"name"`
+	MaxPlayers       int                     `json:"maxPlayers,omitempty"`
+	LayoutType       protocol.RoomLayoutType `json:"layoutType"`
+	RoundRadius      float32                 `json:"roundRadius,omitempty"`
+	WorldType        protocol.RoomWorldType  `json:"worldType"`
+	USDZPath         string                  `json:"usdzPath,omitempty"`
+	CoverPath        string                  `json:"coverPath,omitempty"`
+	CoverHash        string                  `json:"coverHash,omitempty"`
+	WorldAssetHash   string                  `json:"worldAssetHash,omitempty"`
+	WorldRotationDeg [3]float32              `json:"worldRotationDeg,omitempty"`
+}
+
+// NormalizeWorldRotationDeg sanitizes X/Y/Z Euler angles (degrees around the world origin).
+func NormalizeWorldRotationDeg(rot [3]float32) [3]float32 {
+	var out [3]float32
+	for i := 0; i < 3; i++ {
+		v := float64(rot[i])
+		if math.IsNaN(v) || math.IsInf(v, 0) || v == 0 {
+			out[i] = 0
+			continue
+		}
+		if v > 360 || v < -360 {
+			v = math.Mod(v, 360)
+		}
+		if v == 0 {
+			out[i] = 0
+		} else {
+			out[i] = float32(v)
+		}
+	}
+	return out
 }
 
 type persistentRoomsFile struct {

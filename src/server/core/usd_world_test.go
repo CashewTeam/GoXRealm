@@ -113,20 +113,25 @@ func TestStandaloneUSDRoomPersistenceCoverCryptoAndRestart(t *testing.T) {
 		t.Fatal("expected USD worlds enabled on standalone server")
 	}
 
+	wantRot := [3]float32{-90, 180, 15.5}
 	created, err := srv.CreatePersistentRoom(PersistentRoomConfig{
-		Name:        "Classroom Hall",
-		MaxPlayers:  6,
-		LayoutType:  protocol.RoomLayoutRound,
-		RoundRadius: 1.5,
-		WorldType:   protocol.WorldTypeUSD,
-		USDZPath:    usdzPath,
-		CoverPath:   coverPath,
+		Name:             "Classroom Hall",
+		MaxPlayers:       6,
+		LayoutType:       protocol.RoomLayoutRound,
+		RoundRadius:      1.5,
+		WorldType:        protocol.WorldTypeUSD,
+		USDZPath:         usdzPath,
+		CoverPath:        coverPath,
+		WorldRotationDeg: wantRot,
 	})
 	if err != nil {
 		t.Fatalf("CreatePersistentRoom: %v", err)
 	}
 	if created.RoomID == 0 || created.WorldType != protocol.WorldTypeUSD || !created.Persistent {
 		t.Fatalf("unexpected created room: %+v", created)
+	}
+	if created.WorldRotationDeg == nil || *created.WorldRotationDeg != wantRot {
+		t.Fatalf("expected WorldRotationDeg=%v, got=%v", wantRot, created.WorldRotationDeg)
 	}
 	if !created.WorldAssetEncrypted || created.WorldAssetHash == "" || created.WorldAssetPlainHash == "" {
 		t.Fatalf("expected convergent world asset hashes, got %+v", created)
@@ -216,6 +221,29 @@ func TestStandaloneUSDRoomPersistenceCoverCryptoAndRestart(t *testing.T) {
 	if restored.Name != "Classroom Hall" || restored.WorldType != protocol.WorldTypeUSD ||
 		restored.WorldAssetHash != created.WorldAssetHash || restored.CoverHash != created.CoverHash || !restored.Persistent {
 		t.Fatalf("restored room mismatch: got=%+v want=%+v", restored, created)
+	}
+	if restored.WorldRotationDeg == nil || *restored.WorldRotationDeg != wantRot {
+		t.Fatalf("restored WorldRotationDeg mismatch: got=%v want=%v", restored.WorldRotationDeg, wantRot)
+	}
+
+	// Updating rotation live back to [0,0,0] must persist and appear explicitly on RoomInfo
+	resetRot := [3]float32{0, 0, 0}
+	updatedInfo, err := srv2.UpdatePersistentRoom(PersistentRoomConfig{
+		RoomID:           created.RoomID,
+		Name:             "Classroom Hall",
+		MaxPlayers:       6,
+		LayoutType:       protocol.RoomLayoutRound,
+		RoundRadius:      1.5,
+		WorldType:        protocol.WorldTypeUSD,
+		USDZPath:         usdzPath,
+		CoverHash:        created.CoverHash,
+		WorldRotationDeg: resetRot,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePersistentRoom reset rotation: %v", err)
+	}
+	if updatedInfo.WorldRotationDeg == nil || *updatedInfo.WorldRotationDeg != resetRot {
+		t.Fatalf("expected updated WorldRotationDeg=%v, got=%v", resetRot, updatedInfo.WorldRotationDeg)
 	}
 
 	// Deleting Lobby #0 must fail; deleting custom room must persist across restart.

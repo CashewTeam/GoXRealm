@@ -227,16 +227,22 @@ func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.R
 	c.refreshOfflineCacheStats()
 	c.refreshOfflineRooms()
 	c.notify()
+	var rotPtr *[3]float32
+	if req.WorldType == protocol.WorldTypeUSD {
+		rot := core.NormalizeWorldRotationDeg(req.WorldRotationDeg)
+		rotPtr = &rot
+	}
 	return protocol.RoomInfo{
-		RoomID:         req.RoomID,
-		Name:           req.Name,
-		LayoutType:     req.LayoutType,
-		RoundRadius:    req.RoundRadius,
-		WorldType:      req.WorldType,
-		WorldAssetHash: req.WorldAssetHash,
-		CoverHash:      req.CoverHash,
-		Persistent:     true,
-		MaxPlayers:     req.MaxPlayers,
+		RoomID:           req.RoomID,
+		Name:             req.Name,
+		LayoutType:       req.LayoutType,
+		RoundRadius:      req.RoundRadius,
+		WorldType:        req.WorldType,
+		WorldAssetHash:   req.WorldAssetHash,
+		WorldRotationDeg: rotPtr,
+		CoverHash:        req.CoverHash,
+		Persistent:       true,
+		MaxPlayers:       req.MaxPlayers,
 	}, nil
 }
 
@@ -295,16 +301,22 @@ func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.R
 	c.refreshOfflineCacheStats()
 	c.refreshOfflineRooms()
 	c.notify()
+	var rotPtr *[3]float32
+	if req.WorldType == protocol.WorldTypeUSD {
+		rot := core.NormalizeWorldRotationDeg(req.WorldRotationDeg)
+		rotPtr = &rot
+	}
 	return protocol.RoomInfo{
-		RoomID:         req.RoomID,
-		Name:           req.Name,
-		LayoutType:     req.LayoutType,
-		RoundRadius:    req.RoundRadius,
-		WorldType:      req.WorldType,
-		WorldAssetHash: req.WorldAssetHash,
-		CoverHash:      req.CoverHash,
-		Persistent:     req.RoomID != protocol.LobbyRoomID,
-		MaxPlayers:     req.MaxPlayers,
+		RoomID:           req.RoomID,
+		Name:             req.Name,
+		LayoutType:       req.LayoutType,
+		RoundRadius:      req.RoundRadius,
+		WorldType:        req.WorldType,
+		WorldAssetHash:   req.WorldAssetHash,
+		WorldRotationDeg: rotPtr,
+		CoverHash:        req.CoverHash,
+		Persistent:       req.RoomID != protocol.LobbyRoomID,
+		MaxPlayers:       req.MaxPlayers,
 	}, nil
 }
 
@@ -354,6 +366,7 @@ func (c *ServerController) DeleteRoom(roomID uint32) error {
 func (c *ServerController) prepareOfflineRoomConfig(cfg core.Config, req core.PersistentRoomConfig) (core.PersistentRoomConfig, error) {
 	req.WorldType = protocol.NormalizeRoomWorldType(req.WorldType)
 	if req.WorldType == protocol.WorldTypeUSD {
+		req.WorldRotationDeg = core.NormalizeWorldRotationDeg(req.WorldRotationDeg)
 		ws, err := core.NewWorldStore(cfg.WorldCacheDir, cfg.MaxWorldBytes, nil)
 		if err != nil {
 			return req, err
@@ -370,6 +383,7 @@ func (c *ServerController) prepareOfflineRoomConfig(cfg core.Config, req core.Pe
 	} else {
 		req.USDZPath = ""
 		req.WorldAssetHash = ""
+		req.WorldRotationDeg = [3]float32{}
 	}
 
 	if strings.TrimSpace(req.CoverPath) != "" {
@@ -737,14 +751,15 @@ func buildOfflineRoomSnapshots(cfg core.Config, persisted []core.PersistentRoomC
 			coverURL = "/api/v1/covers/" + rc.CoverHash
 		}
 		byID[rc.RoomID] = core.RoomSnapshot{
-			RoomID:         rc.RoomID,
-			Name:           rc.Name,
-			LayoutType:     protocol.NormalizeRoomLayout(rc.LayoutType),
-			RoundRadius:    protocol.NormalizeRoundRadius(rc.RoundRadius),
-			WorldType:      protocol.NormalizeRoomWorldType(rc.WorldType),
-			WorldAssetHash: rc.WorldAssetHash,
-			WorldAssetName: filepath.Base(rc.USDZPath),
-			USDZPath:       rc.USDZPath,
+			RoomID:           rc.RoomID,
+			Name:             rc.Name,
+			LayoutType:       protocol.NormalizeRoomLayout(rc.LayoutType),
+			RoundRadius:      protocol.NormalizeRoundRadius(rc.RoundRadius),
+			WorldType:        protocol.NormalizeRoomWorldType(rc.WorldType),
+			WorldAssetHash:   rc.WorldAssetHash,
+			WorldAssetName:   filepath.Base(rc.USDZPath),
+			WorldRotationDeg: core.NormalizeWorldRotationDeg(rc.WorldRotationDeg),
+			USDZPath:         rc.USDZPath,
 			CoverHash:      rc.CoverHash,
 			CoverPath:      rc.CoverPath,
 			CoverURL:       coverURL,

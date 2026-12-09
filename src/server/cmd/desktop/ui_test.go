@@ -200,13 +200,14 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 	}
 
 	created, err := ctrl.CreateRoom(core.PersistentRoomConfig{
-		Name:        "Classroom USD",
-		MaxPlayers:  6,
-		LayoutType:  protocol.RoomLayoutRound,
-		RoundRadius: 1.5,
-		WorldType:   protocol.WorldTypeUSD,
-		USDZPath:    usdzPath,
-		CoverPath:   coverPath,
+		Name:             "Classroom USD",
+		MaxPlayers:       6,
+		LayoutType:       protocol.RoomLayoutRound,
+		RoundRadius:      1.5,
+		WorldType:        protocol.WorldTypeUSD,
+		USDZPath:         usdzPath,
+		CoverPath:        coverPath,
+		WorldRotationDeg: [3]float32{-90, 45, 0},
 	})
 	if err != nil {
 		t.Fatalf("CreateRoom: %v", err)
@@ -214,12 +215,27 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 	if created.RoomID == 0 || created.WorldType != protocol.WorldTypeUSD || created.CoverHash == "" || !created.Persistent {
 		t.Fatalf("unexpected created room: %+v", created)
 	}
+	if created.WorldRotationDeg == nil || *created.WorldRotationDeg != [3]float32{-90, 45, 0} {
+		t.Fatalf("expected created WorldRotationDeg=[-90 45 0], got %v", created.WorldRotationDeg)
+	}
 
-	// Render room cards + open room editor with cover preview via ui.NewTester
+	// Render room cards + open room editor with cover preview & rotation fields via ui.NewTester
 	app := NewServerApp(ctrl)
 	app.disableClipboard = true
 	app.disableDialogs = true
 	app.openEditRoomEditor(ctrl.Snapshot().Rooms[1])
+	if app.roomRotX != "-90" || app.roomRotY != "45" || app.roomRotZ != "0" {
+		t.Fatalf("expected editor rotation strings (-90,45,0), got (%q,%q,%q)", app.roomRotX, app.roomRotY, app.roomRotZ)
+	}
+	app.roomRotX = "999"
+	if _, err := app.parseRoomForm(); err == nil {
+		t.Fatal("expected out-of-range rotation angle to fail parseRoomForm")
+	}
+	app.roomRotX = "-90"
+	parsedForm, err := app.parseRoomForm()
+	if err != nil || parsedForm.WorldRotationDeg != [3]float32{-90, 45, 0} {
+		t.Fatalf("unexpected parseRoomForm result: %+v err=%v", parsedForm, err)
+	}
 	tester := ui.NewTester(app.View, 980, 680)
 	start := time.Now()
 	for i := 0; i < 10; i++ {
@@ -229,22 +245,26 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 		t.Fatalf("10 room-editor frames took too long (%v)", elapsed)
 	}
 
-	// Update room name & verify
+	// Update room name + rotation & verify
 	updated, err := ctrl.UpdateRoom(core.PersistentRoomConfig{
-		RoomID:      created.RoomID,
-		Name:        "Classroom Renamed",
-		MaxPlayers:  5,
-		LayoutType:  protocol.RoomLayoutSideBySide,
-		RoundRadius: 1.5,
-		WorldType:   protocol.WorldTypeUSD,
-		USDZPath:    usdzPath,
-		CoverHash:   created.CoverHash,
+		RoomID:           created.RoomID,
+		Name:             "Classroom Renamed",
+		MaxPlayers:       5,
+		LayoutType:       protocol.RoomLayoutSideBySide,
+		RoundRadius:      1.5,
+		WorldType:        protocol.WorldTypeUSD,
+		USDZPath:         usdzPath,
+		CoverHash:        created.CoverHash,
+		WorldRotationDeg: [3]float32{0, 180, -15},
 	})
 	if err != nil {
 		t.Fatalf("UpdateRoom: %v", err)
 	}
 	if updated.Name != "Classroom Renamed" || updated.LayoutType != protocol.RoomLayoutSideBySide {
 		t.Fatalf("unexpected updated room: %+v", updated)
+	}
+	if updated.WorldRotationDeg == nil || *updated.WorldRotationDeg != [3]float32{0, 180, -15} {
+		t.Fatalf("unexpected updated WorldRotationDeg: %v", updated.WorldRotationDeg)
 	}
 
 	ctrl.Close()
@@ -271,7 +291,8 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 		t.Fatalf("expected persisted USD room #%d after restart, got rooms=%+v", created.RoomID, snap2.Rooms)
 	}
 	if found.Name != "Classroom Renamed" || found.WorldType != protocol.WorldTypeUSD ||
-		found.WorldAssetHash != created.WorldAssetHash || found.CoverHash != created.CoverHash {
+		found.WorldAssetHash != created.WorldAssetHash || found.CoverHash != created.CoverHash ||
+		found.WorldRotationDeg != [3]float32{0, 180, -15} {
 		t.Fatalf("restored desktop room mismatch: %+v", *found)
 	}
 

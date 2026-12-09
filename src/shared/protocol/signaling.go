@@ -55,6 +55,7 @@ type RoomInfo struct {
 	WorldAssetPlainHash string         `json:"worldAssetPlainHash,omitempty"`
 	WorldAssetPskIV     string         `json:"worldAssetPskIv,omitempty"`
 	WorldAssetURL       string         `json:"worldAssetUrl,omitempty"`
+	WorldRotationDeg    *[3]float32    `json:"worldRotationDeg,omitempty"`
 	CoverHash           string         `json:"coverHash,omitempty"`
 	CoverURL            string         `json:"coverUrl,omitempty"`
 	Persistent          bool           `json:"persistent,omitempty"`
@@ -293,6 +294,7 @@ type RoomWorldUpdatedData struct {
 	WorldAssetPlainHash string                 `json:"worldAssetPlainHash,omitempty"`
 	WorldAssetPskIV     string                 `json:"worldAssetPskIv,omitempty"`
 	WorldAssetURL       string                 `json:"worldAssetUrl,omitempty"`
+	WorldRotationDeg    *[3]float32            `json:"worldRotationDeg,omitempty"`
 	Seats               []PlayerSeatAssignment `json:"seats,omitempty"`
 }
 
