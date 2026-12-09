@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -156,5 +161,125 @@ func TestServerAppPortFormNoColonAndDefault25545(t *testing.T) {
 	app.cfgListenPort = "99999"
 	if _, err := app.parseFormConfig(); err == nil {
 		t.Fatal("expected out-of-range port to fail validation")
+	}
+}
+
+func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	usdzPath := filepath.Join(tmp, "Classroom.usdz")
+	if err := os.WriteFile(usdzPath, bytes.Repeat([]byte("USDZ-UI-TEST-DATA-"), 4096), 0o644); err != nil {
+		t.Fatalf("write usdz: %v", err)
+	}
+	coverPath := filepath.Join(tmp, "cover.png")
+	img := image.NewRGBA(image.Rect(0, 0, 24, 16))
+	img.Set(2, 2, color.RGBA{R: 80, G: 180, B: 255, A: 255})
+	var coverBuf bytes.Buffer
+	if err := png.Encode(&coverBuf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	if err := os.WriteFile(coverPath, coverBuf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write cover: %v", err)
+	}
+
+	ctrl, err := NewServerController(cfgPath)
+	if err != nil {
+		t.Fatalf("new controller: %v", err)
+	}
+	cfg := core.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	if err := ctrl.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	created, err := ctrl.CreateRoom(core.PersistentRoomConfig{
+		Name:        "Classroom USD",
+		MaxPlayers:  6,
+		LayoutType:  protocol.RoomLayoutRound,
+		RoundRadius: 1.5,
+		WorldType:   protocol.WorldTypeUSD,
+		USDZPath:    usdzPath,
+		CoverPath:   coverPath,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if created.RoomID == 0 || created.WorldType != protocol.WorldTypeUSD || created.CoverHash == "" || !created.Persistent {
+		t.Fatalf("unexpected created room: %+v", created)
+	}
+
+	// Render room cards + open room editor with cover preview via ui.NewTester
+	app := NewServerApp(ctrl)
+	app.disableClipboard = true
+	app.disableDialogs = true
+	app.openEditRoomEditor(ctrl.Snapshot().Rooms[1])
+	tester := ui.NewTester(app.View, 980, 680)
+	start := time.Now()
+	for i := 0; i < 10; i++ {
+		tester.Frame()
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("10 room-editor frames took too long (%v)", elapsed)
+	}
+
+	// Update room name & verify
+	updated, err := ctrl.UpdateRoom(core.PersistentRoomConfig{
+		RoomID:      created.RoomID,
+		Name:        "Classroom Renamed",
+		MaxPlayers:  5,
+		LayoutType:  protocol.RoomLayoutSideBySide,
+		RoundRadius: 1.5,
+		WorldType:   protocol.WorldTypeUSD,
+		USDZPath:    usdzPath,
+		CoverHash:   created.CoverHash,
+	})
+	if err != nil {
+		t.Fatalf("UpdateRoom: %v", err)
+	}
+	if updated.Name != "Classroom Renamed" || updated.LayoutType != protocol.RoomLayoutSideBySide {
+		t.Fatalf("unexpected updated room: %+v", updated)
+	}
+
+	ctrl.Close()
+
+	// Restart a fresh ServerController against the exact same config.json & rooms.json!
+	ctrl2, err := NewServerController(cfgPath)
+	if err != nil {
+		t.Fatalf("new controller after restart: %v", err)
+	}
+	defer ctrl2.Close()
+	if err := ctrl2.Start(); err != nil {
+		t.Fatalf("start after restart: %v", err)
+	}
+
+	snap2 := ctrl2.Snapshot()
+	var found *core.RoomSnapshot
+	for i := range snap2.Rooms {
+		if snap2.Rooms[i].RoomID == created.RoomID {
+			found = &snap2.Rooms[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected persisted USD room #%d after restart, got rooms=%+v", created.RoomID, snap2.Rooms)
+	}
+	if found.Name != "Classroom Renamed" || found.WorldType != protocol.WorldTypeUSD ||
+		found.WorldAssetHash != created.WorldAssetHash || found.CoverHash != created.CoverHash {
+		t.Fatalf("restored desktop room mismatch: %+v", *found)
+	}
+
+	// Delete room and verify removal persists
+	if err := ctrl2.DeleteRoom(created.RoomID); err != nil {
+		t.Fatalf("DeleteRoom: %v", err)
+	}
+	if len(ctrl2.Snapshot().Rooms) != 1 {
+		t.Fatalf("expected only Lobby remaining after delete, got %+v", ctrl2.Snapshot().Rooms)
 	}
 }

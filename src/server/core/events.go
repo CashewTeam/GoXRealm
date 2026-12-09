@@ -53,14 +53,23 @@ type PlayerSnapshot struct {
 }
 
 type RoomSnapshot struct {
-	RoomID             uint32                  `json:"roomId"`
-	Name               string                  `json:"name"`
-	LayoutType         protocol.RoomLayoutType `json:"layoutType"`
-	RoundRadius        float32                 `json:"roundRadius,omitempty"`
-	WorldType          protocol.RoomWorldType  `json:"worldType"`
-	WorldOwnerPlayerID uint32                  `json:"worldOwnerPlayerId,omitempty"`
-	MaxPlayers         int                     `json:"maxPlayers"`
-	Players            []PlayerSnapshot        `json:"players"`
+	RoomID              uint32                  `json:"roomId"`
+	Name                string                  `json:"name"`
+	LayoutType          protocol.RoomLayoutType `json:"layoutType"`
+	RoundRadius         float32                 `json:"roundRadius,omitempty"`
+	WorldType           protocol.RoomWorldType  `json:"worldType"`
+	WorldOwnerPlayerID  uint32                  `json:"worldOwnerPlayerId,omitempty"`
+	WorldAssetHash      string                  `json:"worldAssetHash,omitempty"`
+	WorldAssetName      string                  `json:"worldAssetName,omitempty"`
+	WorldAssetSize      int64                   `json:"worldAssetSize,omitempty"`
+	WorldAssetPlainSize int64                   `json:"worldAssetPlainSize,omitempty"`
+	USDZPath            string                  `json:"usdzPath,omitempty"`
+	CoverHash           string                  `json:"coverHash,omitempty"`
+	CoverPath           string                  `json:"coverPath,omitempty"`
+	CoverURL            string                  `json:"coverUrl,omitempty"`
+	Persistent          bool                    `json:"persistent,omitempty"`
+	MaxPlayers          int                     `json:"maxPlayers"`
+	Players             []PlayerSnapshot        `json:"players"`
 }
 
 type eventBus struct {

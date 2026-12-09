@@ -39,16 +39,39 @@ type HelloData struct {
 }
 
 type RoomInfo struct {
-	RoomID             uint32         `json:"roomId"`
-	Name               string         `json:"name"`
-	LayoutType         RoomLayoutType `json:"layoutType"`
-	RoundRadius        float32        `json:"roundRadius,omitempty"`
-	WorldType          RoomWorldType  `json:"worldType"`
-	WorldOwnerPlayerID uint32         `json:"worldOwnerPlayerId,omitempty"`
-	WorldOwnerName     string         `json:"worldOwnerName,omitempty"`
-	WorldAssetHash     string         `json:"worldAssetHash,omitempty"`
-	PlayerCount        int            `json:"playerCount,omitempty"`
-	MaxPlayers         int            `json:"maxPlayers,omitempty"`
+	RoomID              uint32         `json:"roomId"`
+	Name                string         `json:"name"`
+	LayoutType          RoomLayoutType `json:"layoutType"`
+	RoundRadius         float32        `json:"roundRadius,omitempty"`
+	WorldType           RoomWorldType  `json:"worldType"`
+	WorldOwnerPlayerID  uint32         `json:"worldOwnerPlayerId,omitempty"`
+	WorldOwnerName      string         `json:"worldOwnerName,omitempty"`
+	WorldAssetHash      string         `json:"worldAssetHash,omitempty"`
+	WorldAssetSize      int64          `json:"worldAssetSize,omitempty"`
+	WorldAssetPlainSize int64          `json:"worldAssetPlainSize,omitempty"`
+	WorldAssetName      string         `json:"worldAssetName,omitempty"`
+	WorldAssetEncrypted bool           `json:"worldAssetEncrypted,omitempty"`
+	WorldAssetIV        string         `json:"worldAssetIv,omitempty"`
+	WorldAssetPlainHash string         `json:"worldAssetPlainHash,omitempty"`
+	WorldAssetPskIV     string         `json:"worldAssetPskIv,omitempty"`
+	WorldAssetURL       string         `json:"worldAssetUrl,omitempty"`
+	CoverHash           string         `json:"coverHash,omitempty"`
+	CoverURL            string         `json:"coverUrl,omitempty"`
+	Persistent          bool           `json:"persistent,omitempty"`
+	PlayerCount         int            `json:"playerCount,omitempty"`
+	MaxPlayers          int            `json:"maxPlayers,omitempty"`
+}
+
+type WorldAssetInfoResponse struct {
+	Hash      string `json:"hash"`
+	Size      int64  `json:"size"`
+	PlainSize int64  `json:"plainSize"`
+	Name      string `json:"name,omitempty"`
+	Encrypted bool   `json:"encrypted"`
+	Format    string `json:"format"`
+	ChunkSize uint32 `json:"chunkSize,omitempty"`
+	PlainHash string `json:"plainHash,omitempty"`
+	PskIV     string `json:"pskIv,omitempty"`
 }
 
 type PlayerState struct {
@@ -256,13 +279,21 @@ type RoomWorldUpdateRequest struct {
 }
 
 type RoomWorldUpdatedData struct {
-	RoomID             uint32                 `json:"roomId"`
-	WorldType          RoomWorldType          `json:"worldType"`
-	WorldEpoch         uint64                 `json:"worldEpoch,omitempty"`
-	WorldOwnerPlayerID uint32                 `json:"worldOwnerPlayerId,omitempty"`
-	WorldOwnerName     string                 `json:"worldOwnerName,omitempty"`
-	WorldAssetHash     string                 `json:"worldAssetHash,omitempty"`
-	Seats              []PlayerSeatAssignment `json:"seats,omitempty"`
+	RoomID              uint32                 `json:"roomId"`
+	WorldType           RoomWorldType          `json:"worldType"`
+	WorldEpoch          uint64                 `json:"worldEpoch,omitempty"`
+	WorldOwnerPlayerID  uint32                 `json:"worldOwnerPlayerId,omitempty"`
+	WorldOwnerName      string                 `json:"worldOwnerName,omitempty"`
+	WorldAssetHash      string                 `json:"worldAssetHash,omitempty"`
+	WorldAssetSize      int64                  `json:"worldAssetSize,omitempty"`
+	WorldAssetPlainSize int64                  `json:"worldAssetPlainSize,omitempty"`
+	WorldAssetName      string                 `json:"worldAssetName,omitempty"`
+	WorldAssetEncrypted bool                   `json:"worldAssetEncrypted,omitempty"`
+	WorldAssetIV        string                 `json:"worldAssetIv,omitempty"`
+	WorldAssetPlainHash string                 `json:"worldAssetPlainHash,omitempty"`
+	WorldAssetPskIV     string                 `json:"worldAssetPskIv,omitempty"`
+	WorldAssetURL       string                 `json:"worldAssetUrl,omitempty"`
+	Seats               []PlayerSeatAssignment `json:"seats,omitempty"`
 }
 
 type XRWorldSyncData struct {

@@ -27,6 +27,12 @@ func main() {
 	if *addrFlag != "" {
 		cfg.ListenAddr = *addrFlag
 	}
+	// Standalone headless server supports USDZ world hosting and persistent rooms.
+	cfg.EnableUSDWorlds = true
+	if cfg.RoomsConfigPath == "" {
+		cfg.RoomsConfigPath = core.DefaultRoomsConfigPath(*cfgPath)
+	}
+	cfg.Normalize()
 
 	coreSrv := core.NewServer(cfg)
 	subID, evCh := coreSrv.SubscribeEvents()

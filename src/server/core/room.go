@@ -33,6 +33,18 @@ type Room struct {
 	worldOwnerID           uint32
 	worldOwnerName         string
 	worldAssetHash         string
+	worldAssetSize         int64
+	worldAssetPlainSize    int64
+	worldAssetName         string
+	worldAssetEncrypted    bool
+	worldAssetIV           string
+	worldAssetPlainHash    string
+	worldAssetPskIV        string
+	worldSourcePath        string
+	passwordProtected      bool
+	coverHash              string
+	coverPath              string
+	persistent             bool
 	worldRevision          uint64
 	xrMeshes               map[string]protocol.XRMeshChunkData
 	pendingResetRevision   uint64
@@ -223,6 +235,110 @@ func (r *Room) WorldOwnerID() uint32 {
 	return r.worldOwnerID
 }
 
+func (r *Room) IsPersistent() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.persistent
+}
+
+func (r *Room) SetPersistent(v bool) {
+	r.mu.Lock()
+	r.persistent = v
+	r.mu.Unlock()
+}
+
+func (r *Room) SetCover(coverHash, coverPath string) {
+	r.mu.Lock()
+	r.coverHash = strings.ToLower(strings.TrimSpace(coverHash))
+	r.coverPath = strings.TrimSpace(coverPath)
+	r.mu.Unlock()
+}
+
+func (r *Room) UpdateSettings(name string, maxPlayers int, layoutType protocol.RoomLayoutType, roundRadius float32) []protocol.PlayerSeatAssignment {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		r.Name = trimmed
+	}
+	if maxPlayers > 0 {
+		r.MaxPlayers = maxPlayers
+	}
+	r.layoutType = protocol.NormalizeRoomLayout(layoutType)
+	if roundRadius > 0 {
+		r.roundRadius = protocol.NormalizeRoundRadius(roundRadius)
+	}
+	return r.recomputeSeatsLocked()
+}
+
+// SetUSDWorldAsset configures the room as WorldTypeUSD backed by an indexed convergent-encrypted USDZ blob.
+func (r *Room) SetUSDWorldAsset(meta WorldAssetMeta, usdzPath string, roomPassword string) (protocol.RoomWorldUpdatedData, error) {
+	plainSum, err := meta.PlainHashBytes()
+	if err != nil {
+		return protocol.RoomWorldUpdatedData{}, err
+	}
+	iv, err := vrmcrypto.SealConvergentChunkedPlainHash(r.Key, plainSum)
+	if err != nil {
+		return protocol.RoomWorldUpdatedData{}, err
+	}
+	var pskIV string
+	if roomPassword != "" {
+		pskIV, err = vrmcrypto.SealConvergentPskPlainHash(roomPassword, plainSum)
+		if err != nil {
+			return protocol.RoomWorldUpdatedData{}, err
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.worldType = protocol.WorldTypeUSD
+	r.worldEpoch++
+	r.worldOwnerID = 0
+	r.worldOwnerName = ""
+	r.worldRevision = 0
+	r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
+	r.clearPendingResetLocked()
+	r.worldAssetHash = meta.BlobHash
+	r.worldAssetSize = meta.CipherSize
+	r.worldAssetPlainSize = meta.PlainSize
+	r.worldAssetName = meta.FileName
+	r.worldAssetEncrypted = true
+	r.worldAssetIV = iv
+	r.worldAssetPlainHash = meta.PlainHash
+	r.worldAssetPskIV = pskIV
+	r.worldSourcePath = strings.TrimSpace(usdzPath)
+	r.passwordProtected = roomPassword != ""
+	return r.worldStateEventLocked(nil), nil
+}
+
+func (r *Room) clearWorldAssetLocked() {
+	r.worldAssetHash = ""
+	r.worldAssetSize = 0
+	r.worldAssetPlainSize = 0
+	r.worldAssetName = ""
+	r.worldAssetEncrypted = false
+	r.worldAssetIV = ""
+	r.worldAssetPlainHash = ""
+	r.worldAssetPskIV = ""
+	r.worldSourcePath = ""
+}
+
+func (r *Room) PersistentConfig() PersistentRoomConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return PersistentRoomConfig{
+		RoomID:         r.ID,
+		Name:           r.Name,
+		MaxPlayers:     r.MaxPlayers,
+		LayoutType:     r.layoutType,
+		RoundRadius:    protocol.NormalizeRoundRadius(r.roundRadius),
+		WorldType:      r.worldType,
+		USDZPath:       r.worldSourcePath,
+		CoverPath:      r.coverPath,
+		CoverHash:      r.coverHash,
+		WorldAssetHash: r.worldAssetHash,
+	}
+}
+
 func (r *Room) WorldStateEvent(seats []protocol.PlayerSeatAssignment) protocol.RoomWorldUpdatedData {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -230,15 +346,29 @@ func (r *Room) WorldStateEvent(seats []protocol.PlayerSeatAssignment) protocol.R
 }
 
 func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) protocol.RoomWorldUpdatedData {
-	return protocol.RoomWorldUpdatedData{
-		RoomID:             r.ID,
-		WorldType:          r.worldType,
-		WorldEpoch:         r.worldEpoch,
-		WorldOwnerPlayerID: r.worldOwnerID,
-		WorldOwnerName:     r.worldOwnerName,
-		WorldAssetHash:     r.worldAssetHash,
-		Seats:              seats,
+	ev := protocol.RoomWorldUpdatedData{
+		RoomID:              r.ID,
+		WorldType:           r.worldType,
+		WorldEpoch:          r.worldEpoch,
+		WorldOwnerPlayerID:  r.worldOwnerID,
+		WorldOwnerName:      r.worldOwnerName,
+		WorldAssetHash:      r.worldAssetHash,
+		WorldAssetSize:      r.worldAssetSize,
+		WorldAssetPlainSize: r.worldAssetPlainSize,
+		WorldAssetName:      r.worldAssetName,
+		WorldAssetEncrypted: r.worldAssetEncrypted,
+		WorldAssetIV:        r.worldAssetIV,
+		Seats:               seats,
 	}
+	if r.worldAssetHash != "" {
+		ev.WorldAssetURL = "/api/v1/worlds/" + r.worldAssetHash
+		if r.passwordProtected {
+			ev.WorldAssetPskIV = r.worldAssetPskIV
+		} else {
+			ev.WorldAssetPlainHash = r.worldAssetPlainHash
+		}
+	}
+	return ev
 }
 
 func (r *Room) clearPendingResetLocked() {
@@ -261,7 +391,7 @@ func (r *Room) SetWorldType(wt protocol.RoomWorldType, assetHash string) protoco
 	if normalized == protocol.WorldTypeUSD {
 		r.worldAssetHash = strings.TrimSpace(assetHash)
 	} else {
-		r.worldAssetHash = ""
+		r.clearWorldAssetLocked()
 	}
 	if normalized != protocol.WorldTypeXR {
 		r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
@@ -276,7 +406,7 @@ func (r *Room) TakeoverXRWorld(p *Player) protocol.RoomWorldUpdatedData {
 	r.worldEpoch++
 	r.worldOwnerID = p.ID
 	r.worldOwnerName = p.Name
-	r.worldAssetHash = ""
+	r.clearWorldAssetLocked()
 	r.worldRevision = 0
 	r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
 	r.clearPendingResetLocked()
@@ -306,7 +436,7 @@ func (r *Room) ResetWorldState() {
 	r.worldEpoch++
 	r.worldOwnerID = 0
 	r.worldOwnerName = ""
-	r.worldAssetHash = ""
+	r.clearWorldAssetLocked()
 	r.worldRevision = 0
 	r.xrMeshes = make(map[string]protocol.XRMeshChunkData)
 	r.clearPendingResetLocked()
@@ -481,20 +611,49 @@ func (r *Room) Count() int {
 }
 
 func (r *Room) Info() protocol.RoomInfo {
+	return r.info(false)
+}
+
+func (r *Room) InfoForMember() protocol.RoomInfo {
+	return r.info(true)
+}
+
+func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return protocol.RoomInfo{
-		RoomID:             r.ID,
-		Name:               r.Name,
-		LayoutType:         r.layoutType,
-		RoundRadius:        protocol.NormalizeRoundRadius(r.roundRadius),
-		WorldType:          r.worldType,
-		WorldOwnerPlayerID: r.worldOwnerID,
-		WorldOwnerName:     r.worldOwnerName,
-		WorldAssetHash:     r.worldAssetHash,
-		PlayerCount:        len(r.players),
-		MaxPlayers:         r.MaxPlayers,
+	info := protocol.RoomInfo{
+		RoomID:              r.ID,
+		Name:                r.Name,
+		LayoutType:          r.layoutType,
+		RoundRadius:         protocol.NormalizeRoundRadius(r.roundRadius),
+		WorldType:           r.worldType,
+		WorldOwnerPlayerID:  r.worldOwnerID,
+		WorldOwnerName:      r.worldOwnerName,
+		WorldAssetHash:      r.worldAssetHash,
+		WorldAssetSize:      r.worldAssetSize,
+		WorldAssetPlainSize: r.worldAssetPlainSize,
+		WorldAssetName:      r.worldAssetName,
+		WorldAssetEncrypted: r.worldAssetEncrypted,
+		CoverHash:           r.coverHash,
+		Persistent:          r.persistent,
+		PlayerCount:         len(r.players),
+		MaxPlayers:          r.MaxPlayers,
 	}
+	if r.worldAssetHash != "" {
+		info.WorldAssetURL = "/api/v1/worlds/" + r.worldAssetHash
+		if includeRoomKeyIV {
+			info.WorldAssetIV = r.worldAssetIV
+		}
+		if r.passwordProtected {
+			info.WorldAssetPskIV = r.worldAssetPskIV
+		} else {
+			info.WorldAssetPlainHash = r.worldAssetPlainHash
+		}
+	}
+	if r.coverHash != "" {
+		info.CoverURL = "/api/v1/covers/" + r.coverHash
+	}
+	return info
 }
 
 func (r *Room) Snapshot() RoomSnapshot {
@@ -507,15 +666,28 @@ func (r *Room) Snapshot() RoomSnapshot {
 	sort.Slice(list, func(i, j int) bool {
 		return list[i].PlayerID < list[j].PlayerID
 	})
+	var coverURL string
+	if r.coverHash != "" {
+		coverURL = "/api/v1/covers/" + r.coverHash
+	}
 	return RoomSnapshot{
-		RoomID:             r.ID,
-		Name:               r.Name,
-		LayoutType:         r.layoutType,
-		RoundRadius:        protocol.NormalizeRoundRadius(r.roundRadius),
-		WorldType:          r.worldType,
-		WorldOwnerPlayerID: r.worldOwnerID,
-		MaxPlayers:         r.MaxPlayers,
-		Players:            list,
+		RoomID:              r.ID,
+		Name:                r.Name,
+		LayoutType:          r.layoutType,
+		RoundRadius:         protocol.NormalizeRoundRadius(r.roundRadius),
+		WorldType:           r.worldType,
+		WorldOwnerPlayerID:  r.worldOwnerID,
+		WorldAssetHash:      r.worldAssetHash,
+		WorldAssetName:      r.worldAssetName,
+		WorldAssetSize:      r.worldAssetSize,
+		WorldAssetPlainSize: r.worldAssetPlainSize,
+		USDZPath:            r.worldSourcePath,
+		CoverHash:           r.coverHash,
+		CoverPath:           r.coverPath,
+		CoverURL:            coverURL,
+		Persistent:          r.persistent,
+		MaxPlayers:          r.MaxPlayers,
+		Players:             list,
 	}
 }
 

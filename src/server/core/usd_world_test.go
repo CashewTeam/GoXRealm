@@ -1,0 +1,330 @@
+package core
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"testing"
+
+	vrmcrypto "vrmlanserver/src/shared/crypto"
+	"vrmlanserver/src/shared/protocol"
+)
+
+func writeTestPNG(t *testing.T, path string) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 16; x++ {
+			img.Set(x, y, color.RGBA{R: 60, G: 130, B: 240, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeTestUSDZ(t *testing.T, path string, sizeBytes int) []byte {
+	t.Helper()
+	data := bytes.Repeat([]byte("PK\x03\x04MOCK-USDZ-SCENE-DATA-0123456789"), sizeBytes/35+1)[:sizeBytes]
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write usdz: %v", err)
+	}
+	return data
+}
+
+func TestUSDWorldStandaloneOnlyGuard(t *testing.T) {
+	// DefaultConfig() (used by embedded servers) MUST disable USD worlds.
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = filepath.Join(t.TempDir(), "avatars")
+	cfg.AdminUUIDs = []string{"00000000-0000-4000-8000-000000000001"}
+	srv := NewServer(cfg)
+
+	if srv.USDWorldsEnabled() {
+		t.Fatal("expected USD worlds disabled by default (embedded server guard)")
+	}
+
+	wtUSD := protocol.WorldTypeUSD
+	if _, err := srv.CreateRoomWithOptions("BlockedUSD", 4, nil, &wtUSD); !errors.Is(err, ErrUSDWorldDisabled) {
+		t.Fatalf("expected ErrUSDWorldDisabled from CreateRoomWithOptions, got %v", err)
+	}
+	if _, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:      "BlockedPersistentUSD",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  "fake.usdz",
+	}); !errors.Is(err, ErrUSDWorldDisabled) {
+		t.Fatalf("expected ErrUSDWorldDisabled from CreatePersistentRoom, got %v", err)
+	}
+
+	adminSender := &mockSender{}
+	admin, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            "00000000-0000-4000-8000-000000000001",
+		Name:            "Admin",
+		ClientType:      protocol.ClientTypeDesktop,
+	}, adminSender)
+	if err != nil {
+		t.Fatalf("register admin: %v", err)
+	}
+	clearTexts(adminSender)
+	raw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 1, protocol.RoomWorldUpdateRequest{
+		Action:         protocol.RoomWorldActionSetType,
+		WorldType:      protocol.WorldTypeUSD,
+		WorldAssetHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	})
+	srv.HandleTextMessage(admin.ID, raw)
+	env := decodeLastEnvelope(t, adminSender)
+	if env.Type != protocol.TypeError {
+		t.Fatalf("expected error envelope on embedded server USD world switch, got %s", env.Type)
+	}
+	var errData protocol.ErrorData
+	_ = json.Unmarshal(env.Data, &errData)
+	if errData.Code != "USD_WORLD_DISABLED" {
+		t.Fatalf("expected USD_WORLD_DISABLED code, got %+v", errData)
+	}
+}
+
+func TestStandaloneUSDRoomPersistenceCoverCryptoAndRestart(t *testing.T) {
+	tmp := t.TempDir()
+	usdzPath := filepath.Join(tmp, "Classroom.usdz")
+	usdzPlain := writeTestUSDZ(t, usdzPath, 2*1024*1024+777) // > 2 MiB (3 chunks)
+	coverPath := filepath.Join(tmp, "cover.png")
+	coverBytes := writeTestPNG(t, coverPath)
+
+	roomsPath := filepath.Join(tmp, "rooms.json")
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	cfg.RoomsConfigPath = roomsPath
+	cfg.EnableUSDWorlds = true
+
+	srv := NewServer(cfg)
+	if !srv.USDWorldsEnabled() {
+		t.Fatal("expected USD worlds enabled on standalone server")
+	}
+
+	created, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:        "Classroom Hall",
+		MaxPlayers:  6,
+		LayoutType:  protocol.RoomLayoutRound,
+		RoundRadius: 1.5,
+		WorldType:   protocol.WorldTypeUSD,
+		USDZPath:    usdzPath,
+		CoverPath:   coverPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom: %v", err)
+	}
+	if created.RoomID == 0 || created.WorldType != protocol.WorldTypeUSD || !created.Persistent {
+		t.Fatalf("unexpected created room: %+v", created)
+	}
+	if !created.WorldAssetEncrypted || created.WorldAssetHash == "" || created.WorldAssetPlainHash == "" {
+		t.Fatalf("expected convergent world asset hashes, got %+v", created)
+	}
+	if created.WorldAssetIV != "" {
+		t.Fatalf("public RoomInfo should omit roomKey-sealed worldAssetIv, got %q", created.WorldAssetIV)
+	}
+	if created.WorldAssetPlainSize != int64(len(usdzPlain)) || created.WorldAssetSize != vrmcrypto.ChunkedCipherSize(int64(len(usdzPlain)), vrmcrypto.DefaultChunkSize) {
+		t.Fatalf("unexpected world asset sizes: plain=%d cipher=%d", created.WorldAssetPlainSize, created.WorldAssetSize)
+	}
+	if created.WorldAssetURL != "/api/v1/worlds/"+created.WorldAssetHash {
+		t.Fatalf("unexpected worldAssetUrl: %q", created.WorldAssetURL)
+	}
+	if created.CoverHash == "" || created.CoverURL != "/api/v1/covers/"+created.CoverHash {
+		t.Fatalf("unexpected cover metadata: hash=%q url=%q", created.CoverHash, created.CoverURL)
+	}
+
+	// Verify cover bytes stored cleanly in CoverStore
+	cf, ct, csz, _, err := srv.CoverStore().Open(created.CoverHash)
+	if err != nil {
+		t.Fatalf("open cover: %v", err)
+	}
+	var gotCover bytes.Buffer
+	_, _ = gotCover.ReadFrom(cf)
+	_ = cf.Close()
+	if ct != "image/png" || csz != int64(len(coverBytes)) || !bytes.Equal(gotCover.Bytes(), coverBytes) {
+		t.Fatalf("cover mismatch: ct=%q size=%d", ct, csz)
+	}
+
+	// Register a client with ECDH into the USD room -> verify WelcomeData includes v2c: worldAssetIv
+	cPriv, cPub, err := vrmcrypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	sender := &mockSender{}
+	player, welcome, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            "11111111-1111-4111-8111-111111111111",
+		Name:            "PicoGuest",
+		ClientType:      protocol.ClientTypeXR,
+		RoomID:          created.RoomID,
+		ClientPubKey:    cPub,
+	}, sender)
+	if err != nil {
+		t.Fatalf("register player: %v", err)
+	}
+	if welcome.Room.WorldAssetIV == "" {
+		t.Fatal("expected member WelcomeData.Room.WorldAssetIV to be populated")
+	}
+	sessKey, err := vrmcrypto.DeriveSessionKey(cPriv, welcome.ServerPubKey, "")
+	if err != nil {
+		t.Fatalf("derive session key: %v", err)
+	}
+	roomKey, err := vrmcrypto.OpenBox(sessKey, welcome.RoomKeyEnc)
+	if err != nil {
+		t.Fatalf("open room key: %v", err)
+	}
+	plainSum, plainHex, ok, err := vrmcrypto.UnsealConvergentChunkedPlainHash(roomKey, welcome.Room.WorldAssetIV)
+	if err != nil || !ok || plainHex != created.WorldAssetPlainHash {
+		t.Fatalf("unseal worldAssetIv failed: ok=%v hex=%s want=%s err=%v", ok, plainHex, created.WorldAssetPlainHash, err)
+	}
+
+	// Stream-decrypt encrypted blob from WorldStore and compare byte-for-byte with original USDZ!
+	wf, _, _, err := srv.WorldStore().Open(created.WorldAssetHash)
+	if err != nil {
+		t.Fatalf("open world blob: %v", err)
+	}
+	var decrypted bytes.Buffer
+	decLen, err := vrmcrypto.DecryptStreamConvergent(wf, plainSum, &decrypted)
+	_ = wf.Close()
+	if err != nil || decLen != int64(len(usdzPlain)) || !bytes.Equal(decrypted.Bytes(), usdzPlain) {
+		t.Fatalf("world decrypt roundtrip mismatch: err=%v decLen=%d", err, decLen)
+	}
+
+	// Persistent room MUST NOT be reaped when last player leaves!
+	srv.UnregisterPlayer(player.ID, "disconnect")
+	if _, exists := srv.GetRoomInfo(created.RoomID); !exists {
+		t.Fatalf("persistent room #%d was unexpectedly reaped when empty", created.RoomID)
+	}
+
+	// Simulate full server restart with a brand-new core.Server pointing to same config/cache/rooms.json
+	srv2 := NewServer(cfg)
+	restored, exists := srv2.GetRoomInfo(created.RoomID)
+	if !exists {
+		t.Fatalf("persistent room #%d was not restored after restart", created.RoomID)
+	}
+	if restored.Name != "Classroom Hall" || restored.WorldType != protocol.WorldTypeUSD ||
+		restored.WorldAssetHash != created.WorldAssetHash || restored.CoverHash != created.CoverHash || !restored.Persistent {
+		t.Fatalf("restored room mismatch: got=%+v want=%+v", restored, created)
+	}
+
+	// Deleting Lobby #0 must fail; deleting custom room must persist across restart.
+	if err := srv2.DeletePersistentRoom(protocol.LobbyRoomID); err == nil {
+		t.Fatal("expected deleting Lobby #0 to fail")
+	}
+	if err := srv2.DeletePersistentRoom(created.RoomID); err != nil {
+		t.Fatalf("DeletePersistentRoom: %v", err)
+	}
+	srv3 := NewServer(cfg)
+	if _, stillThere := srv3.GetRoomInfo(created.RoomID); stillThere {
+		t.Fatalf("deleted room #%d unexpectedly reappeared after restart", created.RoomID)
+	}
+}
+
+func TestPasswordProtectedUSDWorldUsesPskIVInsteadOfPlainHash(t *testing.T) {
+	tmp := t.TempDir()
+	usdzPath := filepath.Join(tmp, "Private.usdz")
+	writeTestUSDZ(t, usdzPath, 64*1024)
+
+	cfg := DefaultConfig()
+	cfg.RoomPassword = "lan-secret-42"
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	cfg.RoomsConfigPath = filepath.Join(tmp, "rooms.json")
+	cfg.EnableUSDWorlds = true
+
+	srv := NewServer(cfg)
+	info, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:      "Private USD",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom: %v", err)
+	}
+	if info.WorldAssetPlainHash != "" {
+		t.Fatalf("password-protected room must NOT expose plaintext plainHash, got %q", info.WorldAssetPlainHash)
+	}
+	if info.WorldAssetPskIV == "" {
+		t.Fatal("expected worldAssetPskIv on password-protected USD room")
+	}
+	_, gotPlainHex, ok, err := vrmcrypto.UnsealConvergentPskPlainHash("lan-secret-42", info.WorldAssetPskIV)
+	if err != nil || !ok || len(gotPlainHex) != 64 {
+		t.Fatalf("unseal worldAssetPskIv failed: ok=%v hex=%q err=%v", ok, gotPlainHex, err)
+	}
+	if _, _, _, err := vrmcrypto.UnsealConvergentPskPlainHash("wrong-password", info.WorldAssetPskIV); err == nil {
+		t.Fatal("expected wrong password to fail unsealing worldAssetPskIv")
+	}
+
+	assetInfo, err := srv.GetWorldAssetInfo(info.WorldAssetHash)
+	if err != nil {
+		t.Fatalf("GetWorldAssetInfo: %v", err)
+	}
+	if assetInfo.PlainHash != "" || assetInfo.PskIV == "" {
+		t.Fatalf("expected GetWorldAssetInfo to hide plainHash and return pskIv, got %+v", assetInfo)
+	}
+}
+
+func TestRealClassroomUSDZStreamingEncryptDecrypt(t *testing.T) {
+	classroomPath := filepath.Join("..", "..", "..", "assets", "USD", "Classroom.usdz")
+	info, err := os.Stat(classroomPath)
+	if err != nil {
+		t.Skipf("real Classroom.usdz not found at %s: %v", classroomPath, err)
+	}
+
+	tmp := t.TempDir()
+	ws, err := NewWorldStore(filepath.Join(tmp, "worlds"), DefaultMaxWorldBytes, nil)
+	if err != nil {
+		t.Fatalf("NewWorldStore: %v", err)
+	}
+
+	meta, err := ws.IndexLocalUSDZ(classroomPath)
+	if err != nil {
+		t.Fatalf("IndexLocalUSDZ(Classroom.usdz): %v", err)
+	}
+	if meta.PlainSize != info.Size() || meta.CipherSize != vrmcrypto.ChunkedCipherSize(info.Size(), vrmcrypto.DefaultChunkSize) {
+		t.Fatalf("Classroom.usdz size mismatch: plain=%d(want %d) cipher=%d", meta.PlainSize, info.Size(), meta.CipherSize)
+	}
+
+	// Second call must hit mtime+size fast-path immediately.
+	meta2, err := ws.IndexLocalUSDZ(classroomPath)
+	if err != nil || meta2.BlobHash != meta.BlobHash {
+		t.Fatalf("re-index fast-path failed: err=%v hash=%s vs %s", err, meta2.BlobHash, meta.BlobHash)
+	}
+
+	// Stream-decrypt directly to a temp file (zero 79MB RAM buffer) and verify SHA-256!
+	plainSum, err := meta.PlainHashBytes()
+	if err != nil {
+		t.Fatalf("PlainHashBytes: %v", err)
+	}
+	encFile, _, _, err := ws.Open(meta.BlobHash)
+	if err != nil {
+		t.Fatalf("Open encrypted Classroom.usdz: %v", err)
+	}
+	defer encFile.Close()
+
+	decOut, err := os.Create(filepath.Join(tmp, "Classroom_decrypted.usdz"))
+	if err != nil {
+		t.Fatalf("create dec out: %v", err)
+	}
+	defer decOut.Close()
+
+	decSize, err := vrmcrypto.DecryptStreamConvergent(encFile, plainSum, decOut)
+	if err != nil {
+		t.Fatalf("DecryptStreamConvergent(Classroom.usdz): %v", err)
+	}
+	if decSize != info.Size() {
+		t.Fatalf("decrypted size %d != original %d", decSize, info.Size())
+	}
+}

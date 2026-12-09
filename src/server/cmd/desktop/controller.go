@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,39 +20,46 @@ const maxLogEntries = 300
 
 // DashboardSnapshot is an immutable point-in-time view consumed by the MyGo Native UI thread.
 type DashboardSnapshot struct {
-	Running        bool
-	ConfigPath     string
-	Config         core.Config
-	BoundAddr      string
-	LANAddresses   []string
-	Status         core.ServerStatus
-	Rooms          []core.RoomSnapshot
-	SocialPlayers  []core.PlayerSnapshot
-	AvatarCount    int
-	AvatarBytes    int64
-	RxPktsPerSec   float64
-	TxPktsPerSec   float64
-	RxKBPerSec     float64
-	TxKBPerSec     float64
-	Logs           []core.DebugEvent
-	LastError      string
+	Running         bool
+	ConfigPath      string
+	RoomsConfigPath string
+	Config          core.Config
+	BoundAddr       string
+	LANAddresses    []string
+	Status          core.ServerStatus
+	Rooms           []core.RoomSnapshot
+	PersistentRooms []core.PersistentRoomConfig
+	SocialPlayers   []core.PlayerSnapshot
+	AvatarCount     int
+	AvatarBytes     int64
+	WorldCount      int
+	WorldBytes      int64
+	RxPktsPerSec    float64
+	TxPktsPerSec    float64
+	RxKBPerSec      float64
+	TxKBPerSec      float64
+	Logs            []core.DebugEvent
+	LastError       string
 }
 
-// ServerController wraps core.Server + transport.Server lifecycle, live metrics, and log buffering.
+// ServerController wraps core.Server + transport.Server lifecycle, live metrics, persistent rooms, and log buffering.
 type ServerController struct {
 	mu         sync.Mutex
 	configPath string
 	cfg        core.Config
 
-	coreSrv      *core.Server
-	gw           *transport.Server
-	runCancel    context.CancelFunc
-	subID        uint64
+	coreSrv           *core.Server
+	gw                *transport.Server
+	runCancel         context.CancelFunc
+	subID             uint64
 	running           bool
 	boundAddr         string
 	lanAddresses      []string
 	cachedAvatarCount int
 	cachedAvatarBytes int64
+	cachedWorldCount  int
+	cachedWorldBytes  int64
+	offlineRooms      []core.PersistentRoomConfig
 	lastError         string
 
 	logs []core.DebugEvent
@@ -69,13 +79,33 @@ type ServerController struct {
 	tickerStop chan struct{}
 }
 
+func resolveStandalonePaths(configPath string, cfg *core.Config) {
+	cfg.EnableUSDWorlds = true
+	cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
+	if strings.TrimSpace(cfg.WorldCacheDir) == "" {
+		cfg.WorldCacheDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.AvatarCacheDir)), "worlds")
+	} else {
+		cfg.WorldCacheDir = apppath.ResolveServerCacheDir(cfg.WorldCacheDir)
+	}
+	if strings.TrimSpace(cfg.CoverCacheDir) == "" {
+		cfg.CoverCacheDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.AvatarCacheDir)), "covers")
+	} else {
+		cfg.CoverCacheDir = apppath.ResolveServerCacheDir(cfg.CoverCacheDir)
+	}
+	if strings.TrimSpace(cfg.RoomsConfigPath) == "" {
+		cfg.RoomsConfigPath = core.DefaultRoomsConfigPath(configPath)
+	}
+	cfg.Normalize()
+}
+
 func NewServerController(configPath string) (*ServerController, error) {
 	configPath = apppath.ConfigPath(configPath, "config.json")
 	cfg, err := core.LoadOrCreateConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
-	cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
+	resolveStandalonePaths(configPath, &cfg)
+
 	ctrl := &ServerController{
 		configPath:   configPath,
 		cfg:          cfg,
@@ -84,24 +114,276 @@ func NewServerController(configPath string) (*ServerController, error) {
 		tickerStop:   make(chan struct{}),
 	}
 	ctrl.refreshOfflineCacheStats()
+	ctrl.refreshOfflineRooms()
 	go ctrl.metricsLoop()
 	return ctrl, nil
 }
 
 func (c *ServerController) refreshOfflineCacheStats() {
 	c.mu.Lock()
-	dir := c.cfg.AvatarCacheDir
+	avatarDir := c.cfg.AvatarCacheDir
+	worldDir := c.cfg.WorldCacheDir
 	maxFile := c.cfg.MaxAvatarBytes
 	maxCache := c.cfg.MaxCacheBytes
+	maxWorld := c.cfg.MaxWorldBytes
 	c.mu.Unlock()
 
-	if store, err := core.NewAvatarStore(dir, maxFile, maxCache, nil, nil); err == nil {
+	if store, err := core.NewAvatarStore(avatarDir, maxFile, maxCache, nil, nil); err == nil {
 		cnt, bytes := store.Stats()
 		c.mu.Lock()
 		c.cachedAvatarCount = cnt
 		c.cachedAvatarBytes = bytes
 		c.mu.Unlock()
 	}
+	if ws, err := core.NewWorldStore(worldDir, maxWorld, nil); err == nil {
+		cnt, bytes := ws.Stats()
+		c.mu.Lock()
+		c.cachedWorldCount = cnt
+		c.cachedWorldBytes = bytes
+		c.mu.Unlock()
+	}
+}
+
+func (c *ServerController) refreshOfflineRooms() {
+	c.mu.Lock()
+	roomsPath := c.cfg.RoomsConfigPath
+	c.mu.Unlock()
+	if rooms, err := core.LoadPersistentRooms(roomsPath); err == nil {
+		c.mu.Lock()
+		c.offlineRooms = rooms
+		c.mu.Unlock()
+	}
+}
+
+// CoverFilePath returns the on-disk path of a cached cover image for local desktop preview.
+func (c *ServerController) CoverFilePath(coverHash string) (string, bool) {
+	h := strings.ToLower(strings.TrimSpace(coverHash))
+	if !core.IsValidSHA256(h) {
+		return "", false
+	}
+	c.mu.Lock()
+	coreSrv := c.coreSrv
+	coverDir := c.cfg.CoverCacheDir
+	c.mu.Unlock()
+
+	if coreSrv != nil && coreSrv.CoverStore() != nil {
+		return coreSrv.CoverStore().FilePath(h)
+	}
+	if cs, err := core.NewCoverStore(coverDir, nil); err == nil {
+		return cs.FilePath(h)
+	}
+	return "", false
+}
+
+// CreateRoom creates a new persistent room (optionally USDZ-backed with cover image) and persists rooms.json.
+func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.RoomInfo, error) {
+	c.mu.Lock()
+	coreSrv := c.coreSrv
+	cfg := c.cfg
+	c.mu.Unlock()
+
+	if coreSrv != nil {
+		info, err := coreSrv.CreatePersistentRoom(req)
+		if err != nil {
+			return protocol.RoomInfo{}, err
+		}
+		c.refreshOfflineRooms()
+		c.notify()
+		return info, nil
+	}
+
+	// Offline mode (server stopped): validate/index assets and persist rooms.json directly.
+	req, err := c.prepareOfflineRoomConfig(cfg, req)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	existing, err := core.LoadPersistentRooms(cfg.RoomsConfigPath)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	var maxID uint32
+	for _, r := range existing {
+		if r.RoomID > maxID {
+			maxID = r.RoomID
+		}
+	}
+	req.RoomID = maxID + 1
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = fmt.Sprintf("Room #%d", req.RoomID)
+	}
+	if req.MaxPlayers <= 0 || req.MaxPlayers > cfg.MaxPlayers {
+		req.MaxPlayers = cfg.MaxPlayers
+	}
+	req.LayoutType = protocol.NormalizeRoomLayout(req.LayoutType)
+	if req.RoundRadius <= 0 {
+		req.RoundRadius = cfg.DefaultRoundRadius
+	}
+	req.RoundRadius = protocol.NormalizeRoundRadius(req.RoundRadius)
+
+	existing = append(existing, req)
+	if err := core.SavePersistentRooms(cfg.RoomsConfigPath, existing); err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	c.refreshOfflineCacheStats()
+	c.refreshOfflineRooms()
+	c.notify()
+	return protocol.RoomInfo{
+		RoomID:         req.RoomID,
+		Name:           req.Name,
+		LayoutType:     req.LayoutType,
+		RoundRadius:    req.RoundRadius,
+		WorldType:      req.WorldType,
+		WorldAssetHash: req.WorldAssetHash,
+		CoverHash:      req.CoverHash,
+		Persistent:     true,
+		MaxPlayers:     req.MaxPlayers,
+	}, nil
+}
+
+// UpdateRoom updates an existing room (including Lobby #0 or custom rooms #1+) and persists rooms.json.
+func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.RoomInfo, error) {
+	c.mu.Lock()
+	coreSrv := c.coreSrv
+	cfg := c.cfg
+	c.mu.Unlock()
+
+	if coreSrv != nil {
+		info, err := coreSrv.UpdatePersistentRoom(req)
+		if err != nil {
+			return protocol.RoomInfo{}, err
+		}
+		c.refreshOfflineRooms()
+		c.notify()
+		return info, nil
+	}
+
+	req, err := c.prepareOfflineRoomConfig(cfg, req)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	existing, err := core.LoadPersistentRooms(cfg.RoomsConfigPath)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	if req.MaxPlayers <= 0 || req.MaxPlayers > cfg.MaxPlayers {
+		req.MaxPlayers = cfg.MaxPlayers
+	}
+	req.LayoutType = protocol.NormalizeRoomLayout(req.LayoutType)
+	if req.RoundRadius <= 0 {
+		req.RoundRadius = cfg.DefaultRoundRadius
+	}
+	req.RoundRadius = protocol.NormalizeRoundRadius(req.RoundRadius)
+
+	replaced := false
+	for i := range existing {
+		if existing[i].RoomID == req.RoomID {
+			existing[i] = req
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		if req.RoomID == protocol.LobbyRoomID {
+			existing = append(existing, req)
+		} else {
+			return protocol.RoomInfo{}, core.ErrRoomNotFound
+		}
+	}
+	if err := core.SavePersistentRooms(cfg.RoomsConfigPath, existing); err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	c.refreshOfflineCacheStats()
+	c.refreshOfflineRooms()
+	c.notify()
+	return protocol.RoomInfo{
+		RoomID:         req.RoomID,
+		Name:           req.Name,
+		LayoutType:     req.LayoutType,
+		RoundRadius:    req.RoundRadius,
+		WorldType:      req.WorldType,
+		WorldAssetHash: req.WorldAssetHash,
+		CoverHash:      req.CoverHash,
+		Persistent:     req.RoomID != protocol.LobbyRoomID,
+		MaxPlayers:     req.MaxPlayers,
+	}, nil
+}
+
+// DeleteRoom removes a custom room (#1+) and updates rooms.json.
+func (c *ServerController) DeleteRoom(roomID uint32) error {
+	if roomID == protocol.LobbyRoomID {
+		return fmt.Errorf("不能删除公共大厅房间 #0")
+	}
+	c.mu.Lock()
+	coreSrv := c.coreSrv
+	cfg := c.cfg
+	c.mu.Unlock()
+
+	if coreSrv != nil {
+		if err := coreSrv.DeletePersistentRoom(roomID); err != nil {
+			return err
+		}
+		c.refreshOfflineRooms()
+		c.notify()
+		return nil
+	}
+
+	existing, err := core.LoadPersistentRooms(cfg.RoomsConfigPath)
+	if err != nil {
+		return err
+	}
+	filtered := make([]core.PersistentRoomConfig, 0, len(existing))
+	found := false
+	for _, r := range existing {
+		if r.RoomID == roomID {
+			found = true
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	if !found {
+		return core.ErrRoomNotFound
+	}
+	if err := core.SavePersistentRooms(cfg.RoomsConfigPath, filtered); err != nil {
+		return err
+	}
+	c.refreshOfflineRooms()
+	c.notify()
+	return nil
+}
+
+func (c *ServerController) prepareOfflineRoomConfig(cfg core.Config, req core.PersistentRoomConfig) (core.PersistentRoomConfig, error) {
+	req.WorldType = protocol.NormalizeRoomWorldType(req.WorldType)
+	if req.WorldType == protocol.WorldTypeUSD {
+		ws, err := core.NewWorldStore(cfg.WorldCacheDir, cfg.MaxWorldBytes, nil)
+		if err != nil {
+			return req, err
+		}
+		if strings.TrimSpace(req.USDZPath) != "" {
+			meta, err := ws.IndexLocalUSDZ(req.USDZPath)
+			if err != nil {
+				return req, err
+			}
+			req.WorldAssetHash = meta.BlobHash
+		} else if !core.IsValidSHA256(strings.ToLower(strings.TrimSpace(req.WorldAssetHash))) {
+			return req, core.ErrInvalidUSDZFile
+		}
+	} else {
+		req.USDZPath = ""
+		req.WorldAssetHash = ""
+	}
+
+	if strings.TrimSpace(req.CoverPath) != "" {
+		cs, err := core.NewCoverStore(cfg.CoverCacheDir, nil)
+		if err != nil {
+			return req, err
+		}
+		hash, _, _, err := cs.ImportFile(req.CoverPath)
+		if err != nil {
+			return req, err
+		}
+		req.CoverHash = hash
+	}
+	return req, nil
 }
 
 // PurgeUnusedAvatarCache deletes cached VRM blobs not currently used by any online player.
@@ -226,7 +508,7 @@ func (c *ServerController) Start() error {
 		Timestamp: time.Now(),
 		Level:     core.LevelInfo,
 		Category:  "host",
-		Message:   fmt.Sprintf("HTTP + WebSocket listening on %s", gw.Addr()),
+		Message:   fmt.Sprintf("HTTP + WebSocket listening on %s (USD worlds enabled)", gw.Addr()),
 	})
 	c.notify()
 	return nil
@@ -263,6 +545,7 @@ func (c *ServerController) Stop() error {
 		coreSrv.UnsubscribeEvents(subID)
 	}
 	c.refreshOfflineCacheStats()
+	c.refreshOfflineRooms()
 
 	c.appendLog(core.DebugEvent{
 		Timestamp: time.Now(),
@@ -275,7 +558,15 @@ func (c *ServerController) Stop() error {
 }
 
 func (c *ServerController) SaveConfig(cfg core.Config) error {
-	cfg.Normalize()
+	c.mu.Lock()
+	prevRoomsPath := c.cfg.RoomsConfigPath
+	c.mu.Unlock()
+
+	if strings.TrimSpace(cfg.RoomsConfigPath) == "" {
+		cfg.RoomsConfigPath = prevRoomsPath
+	}
+	resolveStandalonePaths(c.configPath, &cfg)
+
 	if err := core.SaveConfig(c.configPath, cfg); err != nil {
 		c.mu.Lock()
 		c.lastError = err.Error()
@@ -283,7 +574,6 @@ func (c *ServerController) SaveConfig(cfg core.Config) error {
 		c.notify()
 		return err
 	}
-	cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
 	lanAddrs := detectLANAddresses("", cfg.ListenAddr)
 	c.mu.Lock()
 	c.cfg = cfg
@@ -386,20 +676,23 @@ func (c *ServerController) Snapshot() DashboardSnapshot {
 	rxP, txP, rxKB, txKB := c.rxPktsSec, c.txPktsSec, c.rxKBSec, c.txKBSec
 	logsCopy := make([]core.DebugEvent, len(c.logs))
 	copy(logsCopy, c.logs)
+	offlineRoomsCopy := append([]core.PersistentRoomConfig(nil), c.offlineRooms...)
 	c.mu.Unlock()
 
 	snap := DashboardSnapshot{
-		Running:      running,
-		ConfigPath:   c.configPath,
-		Config:       cfg,
-		BoundAddr:    boundAddr,
-		LANAddresses: lanAddrs,
-		RxPktsPerSec: rxP,
-		TxPktsPerSec: txP,
-		RxKBPerSec:   rxKB,
-		TxKBPerSec:   txKB,
-		Logs:         logsCopy,
-		LastError:    lastError,
+		Running:         running,
+		ConfigPath:      c.configPath,
+		RoomsConfigPath: cfg.RoomsConfigPath,
+		Config:          cfg,
+		BoundAddr:       boundAddr,
+		LANAddresses:    lanAddrs,
+		PersistentRooms: offlineRoomsCopy,
+		RxPktsPerSec:    rxP,
+		TxPktsPerSec:    txP,
+		RxKBPerSec:      rxKB,
+		TxKBPerSec:      txKB,
+		Logs:            logsCopy,
+		LastError:       lastError,
 	}
 
 	if coreSrv != nil {
@@ -409,13 +702,65 @@ func (c *ServerController) Snapshot() DashboardSnapshot {
 		if store := coreSrv.AvatarStore(); store != nil {
 			snap.AvatarCount, snap.AvatarBytes = store.Stats()
 		}
+		if ws := coreSrv.WorldStore(); ws != nil {
+			snap.WorldCount, snap.WorldBytes = ws.Stats()
+		}
 	} else {
 		c.mu.Lock()
 		snap.AvatarCount = c.cachedAvatarCount
 		snap.AvatarBytes = c.cachedAvatarBytes
+		snap.WorldCount = c.cachedWorldCount
+		snap.WorldBytes = c.cachedWorldBytes
 		c.mu.Unlock()
+		snap.Rooms = buildOfflineRoomSnapshots(cfg, offlineRoomsCopy)
 	}
 	return snap
+}
+
+func buildOfflineRoomSnapshots(cfg core.Config, persisted []core.PersistentRoomConfig) []core.RoomSnapshot {
+	byID := make(map[uint32]core.RoomSnapshot, len(persisted)+1)
+	byID[protocol.LobbyRoomID] = core.RoomSnapshot{
+		RoomID:      protocol.LobbyRoomID,
+		Name:        protocol.LobbyRoomName,
+		LayoutType:  cfg.DefaultRoomLayout,
+		RoundRadius: cfg.DefaultRoundRadius,
+		WorldType:   protocol.WorldTypeDefault,
+		MaxPlayers:  cfg.MaxPlayers,
+	}
+	for _, rc := range persisted {
+		maxP := rc.MaxPlayers
+		if maxP <= 0 {
+			maxP = cfg.MaxPlayers
+		}
+		var coverURL string
+		if rc.CoverHash != "" {
+			coverURL = "/api/v1/covers/" + rc.CoverHash
+		}
+		byID[rc.RoomID] = core.RoomSnapshot{
+			RoomID:         rc.RoomID,
+			Name:           rc.Name,
+			LayoutType:     protocol.NormalizeRoomLayout(rc.LayoutType),
+			RoundRadius:    protocol.NormalizeRoundRadius(rc.RoundRadius),
+			WorldType:      protocol.NormalizeRoomWorldType(rc.WorldType),
+			WorldAssetHash: rc.WorldAssetHash,
+			WorldAssetName: filepath.Base(rc.USDZPath),
+			USDZPath:       rc.USDZPath,
+			CoverHash:      rc.CoverHash,
+			CoverPath:      rc.CoverPath,
+			CoverURL:       coverURL,
+			Persistent:     rc.RoomID != protocol.LobbyRoomID,
+			MaxPlayers:     maxP,
+		}
+	}
+	out := make([]core.RoomSnapshot, 0, len(byID))
+	for _, r := range byID {
+		if r.USDZPath == "" {
+			r.WorldAssetName = ""
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].RoomID < out[j].RoomID })
+	return out
 }
 
 func (c *ServerController) metricsLoop() {

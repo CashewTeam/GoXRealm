@@ -43,10 +43,15 @@ type Server struct {
 
 	events      *eventBus
 	avatarStore *AvatarStore
+	worldStore  *WorldStore
+	coverStore  *CoverStore
 }
 
 func NewServer(cfg Config) *Server {
 	cfg.Normalize()
+	if !cfg.EnableUSDWorlds && cfg.DefaultRoomWorldType == protocol.WorldTypeUSD {
+		cfg.DefaultRoomWorldType = protocol.WorldTypeDefault
+	}
 	priv, pub, _ := vrmcrypto.GenerateKeyPair()
 
 	s := &Server{
@@ -85,11 +90,457 @@ func NewServer(cfg Config) *Server {
 	} else {
 		s.events.Publish(LevelError, "avatar", fmt.Sprintf("init avatar store failed: %v", err))
 	}
+
+	if cfg.EnableUSDWorlds {
+		ws, err := NewWorldStore(cfg.WorldCacheDir, cfg.MaxWorldBytes, func(level EventLevel, msg string) {
+			s.events.Publish(level, "world", msg)
+		})
+		if err == nil {
+			s.worldStore = ws
+		} else {
+			s.events.Publish(LevelError, "world", fmt.Sprintf("init world store failed: %v", err))
+		}
+	}
+
+	if cfg.EnableUSDWorlds || strings.TrimSpace(cfg.RoomsConfigPath) != "" {
+		cs, err := NewCoverStore(cfg.CoverCacheDir, func(level EventLevel, msg string) {
+			s.events.Publish(level, "cover", msg)
+		})
+		if err == nil {
+			s.coverStore = cs
+		} else {
+			s.events.Publish(LevelError, "cover", fmt.Sprintf("init cover store failed: %v", err))
+		}
+	}
+
+	if strings.TrimSpace(cfg.RoomsConfigPath) != "" {
+		s.loadPersistentRoomsOnInit()
+	}
 	return s
 }
 
 func (s *Server) AvatarStore() *AvatarStore {
 	return s.avatarStore
+}
+
+func (s *Server) WorldStore() *WorldStore {
+	return s.worldStore
+}
+
+func (s *Server) CoverStore() *CoverStore {
+	return s.coverStore
+}
+
+func (s *Server) USDWorldsEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.EnableUSDWorlds && s.worldStore != nil
+}
+
+func (s *Server) GetRoomInfo(roomID uint32) (protocol.RoomInfo, bool) {
+	s.mu.RLock()
+	r, ok := s.rooms[roomID]
+	s.mu.RUnlock()
+	if !ok || r == nil {
+		return protocol.RoomInfo{}, false
+	}
+	return r.Info(), true
+}
+
+func (s *Server) GetWorldAssetInfo(blobHash string) (protocol.WorldAssetInfoResponse, error) {
+	if !s.USDWorldsEnabled() {
+		return protocol.WorldAssetInfoResponse{}, ErrUSDWorldDisabled
+	}
+	h := strings.ToLower(strings.TrimSpace(blobHash))
+	if !IsValidSHA256(h) {
+		return protocol.WorldAssetInfoResponse{}, ErrInvalidWorldHash
+	}
+	meta, ok := s.worldStore.GetMeta(h)
+	if !ok {
+		return protocol.WorldAssetInfoResponse{}, ErrWorldAssetNotFound
+	}
+	resp := protocol.WorldAssetInfoResponse{
+		Hash:      meta.BlobHash,
+		Size:      meta.CipherSize,
+		PlainSize: meta.PlainSize,
+		Name:      meta.FileName,
+		Encrypted: true,
+		Format:    meta.Format,
+		ChunkSize: meta.ChunkSize,
+	}
+	s.mu.RLock()
+	pwd := s.cfg.RoomPassword
+	s.mu.RUnlock()
+	if pwd == "" {
+		resp.PlainHash = meta.PlainHash
+	} else {
+		plainSum, err := meta.PlainHashBytes()
+		if err != nil {
+			return protocol.WorldAssetInfoResponse{}, err
+		}
+		pskIV, err := vrmcrypto.SealConvergentPskPlainHash(pwd, plainSum)
+		if err != nil {
+			return protocol.WorldAssetInfoResponse{}, err
+		}
+		resp.PskIV = pskIV
+	}
+	return resp, nil
+}
+
+func (s *Server) loadPersistentRoomsOnInit() {
+	configs, err := LoadPersistentRooms(s.cfg.RoomsConfigPath)
+	if err != nil {
+		s.events.Publish(LevelError, "room", fmt.Sprintf("load persistent rooms failed: %v", err))
+		return
+	}
+	var maxID uint32
+	for _, rc := range configs {
+		if rc.RoomID > maxID {
+			maxID = rc.RoomID
+		}
+		if err := s.applyPersistentRoomOnInit(rc); err != nil {
+			s.events.Publish(LevelWarn, "room", fmt.Sprintf("restore persistent room #%d (%q) warning: %v", rc.RoomID, rc.Name, err))
+		}
+	}
+	for {
+		cur := s.nextRoomID.Load()
+		if cur >= maxID || s.nextRoomID.CompareAndSwap(cur, maxID) {
+			break
+		}
+	}
+}
+
+func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
+	name := strings.TrimSpace(rc.Name)
+	maxPlayers := rc.MaxPlayers
+	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
+		maxPlayers = s.cfg.MaxPlayers
+	}
+	layout := protocol.NormalizeRoomLayout(rc.LayoutType)
+	radius := protocol.NormalizeRoundRadius(rc.RoundRadius)
+	wt := protocol.NormalizeRoomWorldType(rc.WorldType)
+
+	var room *Room
+	if rc.RoomID == protocol.LobbyRoomID {
+		room = s.rooms[protocol.LobbyRoomID]
+		if name == "" {
+			name = protocol.LobbyRoomName
+		}
+		room.UpdateSettings(name, maxPlayers, layout, radius)
+	} else {
+		if name == "" {
+			name = fmt.Sprintf("Room #%d", rc.RoomID)
+		}
+		room = newRoomWithRadius(rc.RoomID, name, maxPlayers, layout, protocol.WorldTypeDefault, radius)
+		room.SetPersistent(true)
+		s.rooms[rc.RoomID] = room
+	}
+
+	// Restore cover image (prefer existing cached hash; re-import CoverPath if needed).
+	coverHash := strings.ToLower(strings.TrimSpace(rc.CoverHash))
+	if s.coverStore != nil {
+		if coverHash != "" {
+			if _, _, ok := s.coverStore.Has(coverHash); !ok && strings.TrimSpace(rc.CoverPath) != "" {
+				if imported, _, _, err := s.coverStore.ImportFile(rc.CoverPath); err == nil {
+					coverHash = imported
+				} else {
+					coverHash = ""
+				}
+			}
+		} else if strings.TrimSpace(rc.CoverPath) != "" {
+			if imported, _, _, err := s.coverStore.ImportFile(rc.CoverPath); err == nil {
+				coverHash = imported
+			}
+		}
+	}
+	if coverHash != "" {
+		room.SetCover(coverHash, rc.CoverPath)
+	}
+
+	if wt == protocol.WorldTypeUSD {
+		if !s.cfg.EnableUSDWorlds || s.worldStore == nil {
+			return ErrUSDWorldDisabled
+		}
+		var meta WorldAssetMeta
+		var err error
+		if strings.TrimSpace(rc.USDZPath) != "" {
+			meta, err = s.worldStore.IndexLocalUSDZ(rc.USDZPath)
+		} else if IsValidSHA256(strings.ToLower(strings.TrimSpace(rc.WorldAssetHash))) {
+			var ok bool
+			meta, ok = s.worldStore.GetMeta(rc.WorldAssetHash)
+			if !ok {
+				err = ErrWorldAssetNotFound
+			}
+		} else {
+			err = ErrInvalidUSDZFile
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := room.SetUSDWorldAsset(meta, rc.USDZPath, s.cfg.RoomPassword); err != nil {
+			return err
+		}
+	} else if wt == protocol.WorldTypeXR {
+		room.SetWorldType(protocol.WorldTypeXR, "")
+	}
+	return nil
+}
+
+// CreatePersistentRoom creates a standalone persistent room (surviving empty-room reaping & restarts),
+// optionally backed by a USDZ world model and/or room cover image.
+func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomInfo, error) {
+	wt := protocol.NormalizeRoomWorldType(req.WorldType)
+	if wt == protocol.WorldTypeUSD && !s.USDWorldsEnabled() {
+		return protocol.RoomInfo{}, ErrUSDWorldDisabled
+	}
+
+	var worldMeta *WorldAssetMeta
+	if wt == protocol.WorldTypeUSD {
+		meta, err := s.resolveUSDZForRoom(req.USDZPath, req.WorldAssetHash)
+		if err != nil {
+			return protocol.RoomInfo{}, err
+		}
+		worldMeta = &meta
+	}
+
+	coverHash, err := s.resolveCoverForRoom(req.CoverPath, req.CoverHash)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+
+	id := s.nextRoomID.Add(1)
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = fmt.Sprintf("Room #%d", id)
+	}
+	maxPlayers := req.MaxPlayers
+	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
+		maxPlayers = s.cfg.MaxPlayers
+	}
+	layout := protocol.NormalizeRoomLayout(req.LayoutType)
+	radius := req.RoundRadius
+	if radius <= 0 {
+		radius = s.cfg.DefaultRoundRadius
+	}
+	radius = protocol.NormalizeRoundRadius(radius)
+
+	room := newRoomWithRadius(id, name, maxPlayers, layout, wt, radius)
+	room.SetPersistent(true)
+	if coverHash != "" {
+		room.SetCover(coverHash, req.CoverPath)
+	}
+	if worldMeta != nil {
+		if _, err := room.SetUSDWorldAsset(*worldMeta, req.USDZPath, s.cfg.RoomPassword); err != nil {
+			return protocol.RoomInfo{}, err
+		}
+	}
+
+	s.mu.Lock()
+	s.rooms[id] = room
+	s.mu.Unlock()
+
+	if err := s.persistRoomsToDisk(); err != nil {
+		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
+	}
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created persistent room #%d %q (world=%s, cover=%v)",
+		id, name, wt.String(), coverHash != ""))
+	return room.Info(), nil
+}
+
+// UpdatePersistentRoom updates an existing room's metadata, cover image, and/or USDZ world live and persists to disk.
+func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomInfo, error) {
+	wt := protocol.NormalizeRoomWorldType(req.WorldType)
+	if wt == protocol.WorldTypeUSD && !s.USDWorldsEnabled() {
+		return protocol.RoomInfo{}, ErrUSDWorldDisabled
+	}
+
+	s.mu.RLock()
+	room, exists := s.rooms[req.RoomID]
+	pwd := s.cfg.RoomPassword
+	maxCap := s.cfg.MaxPlayers
+	defRadius := s.cfg.DefaultRoundRadius
+	s.mu.RUnlock()
+	if !exists || room == nil {
+		return protocol.RoomInfo{}, ErrRoomNotFound
+	}
+
+	var worldMeta *WorldAssetMeta
+	if wt == protocol.WorldTypeUSD {
+		meta, err := s.resolveUSDZForRoom(req.USDZPath, req.WorldAssetHash)
+		if err != nil {
+			return protocol.RoomInfo{}, err
+		}
+		worldMeta = &meta
+	}
+
+	coverHash, err := s.resolveCoverForRoom(req.CoverPath, req.CoverHash)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		if req.RoomID == protocol.LobbyRoomID {
+			name = protocol.LobbyRoomName
+		} else {
+			name = room.Info().Name
+		}
+	}
+	maxPlayers := req.MaxPlayers
+	if maxPlayers <= 0 || maxPlayers > maxCap {
+		maxPlayers = maxCap
+	}
+	layout := protocol.NormalizeRoomLayout(req.LayoutType)
+	radius := req.RoundRadius
+	if radius <= 0 {
+		radius = defRadius
+	}
+	radius = protocol.NormalizeRoundRadius(radius)
+
+	prevLayout := room.LayoutType()
+	prevRadius := room.RoundRadius()
+	seats := room.UpdateSettings(name, maxPlayers, layout, radius)
+	if req.RoomID != protocol.LobbyRoomID {
+		room.SetPersistent(true)
+	}
+	room.SetCover(coverHash, req.CoverPath)
+
+	var worldEv *protocol.RoomWorldUpdatedData
+	if worldMeta != nil {
+		ev, err := room.SetUSDWorldAsset(*worldMeta, req.USDZPath, pwd)
+		if err != nil {
+			return protocol.RoomInfo{}, err
+		}
+		worldEv = &ev
+	} else {
+		prevWT := room.WorldType()
+		if prevWT != wt {
+			ev := room.SetWorldType(wt, "")
+			worldEv = &ev
+		}
+	}
+
+	if (prevLayout != layout || prevRadius != radius) && room.Count() > 0 {
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdated, 0, protocol.RoomLayoutUpdatedData{
+			RoomID:      room.ID,
+			LayoutType:  layout,
+			RoundRadius: radius,
+			Seats:       seats,
+		}); err == nil {
+			s.broadcastText(room, out, 0)
+		}
+	}
+	if worldEv != nil && room.Count() > 0 {
+		s.broadcastRoomWorldUpdated(room, *worldEv)
+	}
+
+	if err := s.persistRoomsToDisk(); err != nil {
+		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
+	}
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("updated room #%d %q (world=%s, cover=%v)",
+		room.ID, name, wt.String(), coverHash != ""))
+	return room.Info(), nil
+}
+
+// DeletePersistentRoom removes a custom room (#1+), moving any online members back to social mode, and updates rooms.json.
+func (s *Server) DeletePersistentRoom(roomID uint32) error {
+	if roomID == protocol.LobbyRoomID {
+		return fmt.Errorf("cannot delete Public Lobby room #0")
+	}
+	s.mu.RLock()
+	room, exists := s.rooms[roomID]
+	s.mu.RUnlock()
+	if !exists || room == nil {
+		return ErrRoomNotFound
+	}
+
+	// Evict any players currently inside back to social mode before removing the room.
+	members := room.Targets(0)
+	for _, p := range members {
+		if left, err := s.LeaveRoom(p.ID, "room_deleted"); err == nil {
+			if out, mErr := protocol.MarshalEnvelope(protocol.TypeRoomLeft, 0, left); mErr == nil {
+				s.sendText(p, out)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	delete(s.rooms, roomID)
+	s.mu.Unlock()
+
+	if err := s.persistRoomsToDisk(); err != nil {
+		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
+	}
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("deleted room #%d (%s)", roomID, room.Name))
+	return nil
+}
+
+func (s *Server) resolveUSDZForRoom(usdzPath, existingBlobHash string) (WorldAssetMeta, error) {
+	if s.worldStore == nil {
+		return WorldAssetMeta{}, ErrUSDWorldDisabled
+	}
+	if trimmed := strings.TrimSpace(usdzPath); trimmed != "" {
+		return s.worldStore.IndexLocalUSDZ(trimmed)
+	}
+	if h := strings.ToLower(strings.TrimSpace(existingBlobHash)); IsValidSHA256(h) {
+		if meta, ok := s.worldStore.GetMeta(h); ok {
+			return meta, nil
+		}
+		return WorldAssetMeta{}, ErrWorldAssetNotFound
+	}
+	return WorldAssetMeta{}, ErrInvalidUSDZFile
+}
+
+func (s *Server) resolveCoverForRoom(coverPath, existingCoverHash string) (string, error) {
+	trimmedPath := strings.TrimSpace(coverPath)
+	trimmedHash := strings.ToLower(strings.TrimSpace(existingCoverHash))
+	if trimmedPath == "" && trimmedHash == "" {
+		return "", nil
+	}
+	if s.coverStore == nil {
+		return "", nil
+	}
+	if trimmedPath != "" {
+		hash, _, _, err := s.coverStore.ImportFile(trimmedPath)
+		if err != nil {
+			return "", err
+		}
+		return hash, nil
+	}
+	if IsValidSHA256(trimmedHash) {
+		if _, _, ok := s.coverStore.Has(trimmedHash); ok {
+			return trimmedHash, nil
+		}
+	}
+	return "", nil
+}
+
+func (s *Server) persistRoomsToDisk() error {
+	s.mu.RLock()
+	path := strings.TrimSpace(s.cfg.RoomsConfigPath)
+	if path == "" {
+		s.mu.RUnlock()
+		return nil
+	}
+	list := make([]PersistentRoomConfig, 0, len(s.rooms))
+	for id, r := range s.rooms {
+		if r == nil {
+			continue
+		}
+		pc := r.PersistentConfig()
+		if id == protocol.LobbyRoomID {
+			// Persist Lobby #0 if customized (USD world, cover, custom name, or custom layout).
+			if pc.WorldType == protocol.WorldTypeUSD || pc.CoverHash != "" || pc.Name != protocol.LobbyRoomName {
+				list = append(list, pc)
+			}
+			continue
+		}
+		if r.IsPersistent() {
+			list = append(list, pc)
+		}
+	}
+	s.mu.RUnlock()
+	return SavePersistentRooms(path, list)
 }
 
 func (s *Server) SetAvatarPlainProvider(p LocalPlainAvatarProvider) {
@@ -230,9 +681,12 @@ func (s *Server) Stop() error {
 	for id, r := range s.rooms {
 		r.mu.Lock()
 		r.players = make(map[uint32]*Player)
+		r.seats = make(map[int]uint32)
 		r.mu.Unlock()
-		if id == protocol.LobbyRoomID {
-			r.ResetWorldState()
+		if id == protocol.LobbyRoomID || r.IsPersistent() {
+			if r.WorldType() == protocol.WorldTypeXR {
+				r.ResetWorldState()
+			}
 		} else {
 			delete(s.rooms, id)
 		}
@@ -367,6 +821,9 @@ func (s *Server) CreateRoomWithOptions(
 	if worldType != nil {
 		wt = protocol.NormalizeRoomWorldType(*worldType)
 	}
+	if wt == protocol.WorldTypeUSD && !s.USDWorldsEnabled() {
+		return protocol.RoomInfo{}, ErrUSDWorldDisabled
+	}
 	radius := s.cfg.DefaultRoundRadius
 	if len(roundRadius) > 0 && roundRadius[0] != nil && *roundRadius[0] > 0 {
 		radius = protocol.NormalizeRoundRadius(*roundRadius[0])
@@ -499,7 +956,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		InRoom:         true,
 		ServerPubKey:   serverPub,
 		RoomKeyEnc:     roomKeyEnc,
-		Room:           room.Info(),
+		Room:           room.InfoForMember(),
 		SeatIndex:      seatIdx,
 		SpawnTransform: spawnTf,
 		Players:        existing,
@@ -556,7 +1013,7 @@ func (s *Server) JoinRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSw
 		player.ID, player.Name, targetRoomID, seatIdx))
 
 	return protocol.RoomSwitchedData{
-		Room:           targetRoom.Info(),
+		Room:           targetRoom.InfoForMember(),
 		SeatIndex:      seatIdx,
 		SpawnTransform: spawnTf,
 		Players:        existing,
@@ -645,7 +1102,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		}
 		curSeat := player.SeatIndex()
 		return protocol.RoomSwitchedData{
-			Room:           targetRoom.Info(),
+			Room:           targetRoom.InfoForMember(),
 			SeatIndex:      curSeat,
 			SpawnTransform: protocol.ComputeSeatTransformWithRadius(targetRoom.LayoutType(), curSeat, targetRoom.RoundRadius()),
 			Players:        others,
@@ -689,7 +1146,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		player.ID, player.Name, oldRoomID, targetRoomID, seatIdx))
 
 	return protocol.RoomSwitchedData{
-		Room:           targetRoom.Info(),
+		Room:           targetRoom.InfoForMember(),
 		SeatIndex:      seatIdx,
 		SpawnTransform: spawnTf,
 		Players:        existing,
@@ -703,7 +1160,7 @@ func (s *Server) reapEmptyRoomIfCustom(roomID uint32) {
 	}
 	s.mu.Lock()
 	r, ok := s.rooms[roomID]
-	if ok && r.Count() == 0 {
+	if ok && !r.IsPersistent() && r.Count() == 0 {
 		delete(s.rooms, roomID)
 		s.mu.Unlock()
 		s.events.Publish(LevelInfo, "room", fmt.Sprintf("reaped empty room #%d (%s)", roomID, r.Name))
@@ -1103,10 +1560,30 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 		switch action {
 		case protocol.RoomWorldActionSetType:
-			ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
-			s.broadcastRoomWorldUpdated(room, ev)
-			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
-				room.ID, ev.WorldType.String(), player.ID, player.Name))
+			if protocol.NormalizeRoomWorldType(req.WorldType) == protocol.WorldTypeUSD {
+				if !s.USDWorldsEnabled() {
+					s.sendError(player, "USD_WORLD_DISABLED", ErrUSDWorldDisabled.Error())
+					return
+				}
+				meta, ok := s.worldStore.GetMeta(req.WorldAssetHash)
+				if !ok {
+					s.sendError(player, "WORLD_ASSET_NOT_FOUND", ErrWorldAssetNotFound.Error())
+					return
+				}
+				ev, err := room.SetUSDWorldAsset(meta, meta.SourcePath, s.cfg.RoomPassword)
+				if err != nil {
+					s.sendError(player, "WORLD_UPDATE_FAILED", err.Error())
+					return
+				}
+				s.broadcastRoomWorldUpdated(room, ev)
+				s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to USD (%s) by player %d (%s)",
+					room.ID, meta.FileName, player.ID, player.Name))
+			} else {
+				ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
+				s.broadcastRoomWorldUpdated(room, ev)
+				s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
+					room.ID, ev.WorldType.String(), player.ID, player.Name))
+			}
 		case protocol.RoomWorldActionTakeover:
 			if player.ClientType != protocol.ClientTypeXR {
 				s.sendError(player, "FORBIDDEN", "仅 XR 客户端可接管房间世界")

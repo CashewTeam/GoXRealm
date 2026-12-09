@@ -55,7 +55,13 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/presence", s.handlePresence)
 	mux.HandleFunc("GET /api/v1/rooms", s.handleRooms)
+	mux.HandleFunc("GET /api/v1/rooms/{id}", s.handleRoomGet)
 	mux.HandleFunc("POST /api/v1/rooms", s.handleRoomCreate)
+	mux.HandleFunc("GET /api/v1/worlds/{hash}/info", s.handleWorldInfo)
+	mux.HandleFunc("HEAD /api/v1/worlds/{hash}", s.handleWorldHead)
+	mux.HandleFunc("GET /api/v1/worlds/{hash}", s.handleWorldGet)
+	mux.HandleFunc("HEAD /api/v1/covers/{hash}", s.handleCoverHead)
+	mux.HandleFunc("GET /api/v1/covers/{hash}", s.handleCoverGet)
 	mux.HandleFunc("HEAD /api/v1/avatars/{hash}", s.handleAvatarHead)
 	mux.HandleFunc("PUT /api/v1/avatars/{hash}", s.handleAvatarPut)
 	mux.HandleFunc("GET /api/v1/avatars/{hash}", s.handleAvatarGet)
@@ -160,7 +166,11 @@ func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := s.core.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, core.ErrUSDWorldDisabled) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusCreated, info)
@@ -241,7 +251,8 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, X-World-Format, X-World-Plain-Size")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

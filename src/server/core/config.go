@@ -35,6 +35,11 @@ type Config struct {
 	AdminUUIDs          []string `json:"adminUuids,omitempty"`
 	TLSCertFile         string  `json:"tlsCertFile,omitempty"`
 	TLSKeyFile          string  `json:"tlsKeyFile,omitempty"`
+	EnableUSDWorlds     bool    `json:"enableUsdWorlds,omitempty"`
+	WorldCacheDir       string  `json:"worldCacheDir,omitempty"`
+	CoverCacheDir       string  `json:"coverCacheDir,omitempty"`
+	MaxWorldBytes       int64   `json:"maxWorldBytes,omitempty"`
+	RoomsConfigPath     string  `json:"roomsConfigPath,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -71,6 +76,15 @@ func (c *Config) Normalize() {
 	c.DefaultRoomWorldType = protocol.NormalizeRoomWorldType(c.DefaultRoomWorldType)
 	if c.AvatarCacheDir == "" {
 		c.AvatarCacheDir = def.AvatarCacheDir
+	}
+	if c.WorldCacheDir == "" {
+		c.WorldCacheDir = filepath.Join(filepath.Dir(filepath.Clean(c.AvatarCacheDir)), "worlds")
+	}
+	if c.CoverCacheDir == "" {
+		c.CoverCacheDir = filepath.Join(filepath.Dir(filepath.Clean(c.AvatarCacheDir)), "covers")
+	}
+	if c.MaxWorldBytes <= 0 {
+		c.MaxWorldBytes = DefaultMaxWorldBytes
 	}
 	if c.MaxAvatarBytes <= 0 {
 		c.MaxAvatarBytes = def.MaxAvatarBytes
