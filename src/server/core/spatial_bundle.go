@@ -19,7 +19,14 @@ import (
 const (
 	WorldAssetKindUSDZ   = "usdz"
 	WorldAssetKindBundle = "bundle"
+	WorldAssetKindGLB    = "glb"
 )
+
+// IsGLBFile reports whether path has a .glb or .gltf suffix.
+func IsGLBFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	return ext == ".glb" || ext == ".gltf"
+}
 
 // IsSpatialBundleFile reports whether path appears to be a PICO Spatial Editor AssetBundle
 // (either by `.bundle` suffix or by inspecting the ZIP central directory for `BundleInfo.json` /

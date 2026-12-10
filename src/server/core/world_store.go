@@ -24,7 +24,7 @@ var (
 	ErrUSDWorldDisabled     = errors.New("USD worlds are only supported on standalone server")
 	ErrInvalidWorldHash     = errors.New("world asset hash must be 64 lowercase hex characters")
 	ErrWorldAssetNotFound   = errors.New("world asset not found")
-	ErrInvalidUSDZFile      = errors.New("world file must be an existing .usdz/.usd/.bundle file")
+	ErrInvalidUSDZFile      = errors.New("world file must be an existing .usdz/.usd/.bundle/.glb file")
 	ErrWorldAssetTooLarge   = errors.New("world asset exceeds maximum allowed file size")
 )
 
@@ -104,7 +104,7 @@ func normalizeSourceKey(path string) string {
 func isAllowedUSDExtension(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
-	case ".usdz", ".usd", ".usdc", ".usda", ".bundle":
+	case ".usdz", ".usd", ".usdc", ".usda", ".bundle", ".glb", ".gltf":
 		return true
 	default:
 		return false
@@ -139,7 +139,9 @@ func (w *WorldStore) loadIndex() {
 			meta.ChunkSize = vrmcrypto.DefaultChunkSize
 		}
 		if strings.TrimSpace(meta.AssetKind) == "" {
-			if strings.HasSuffix(strings.ToLower(strings.TrimSpace(meta.FileName)), ".bundle") {
+			if IsGLBFile(meta.FileName) {
+				meta.AssetKind = WorldAssetKindGLB
+			} else if strings.HasSuffix(strings.ToLower(strings.TrimSpace(meta.FileName)), ".bundle") {
 				meta.AssetKind = WorldAssetKindBundle
 			} else {
 				meta.AssetKind = WorldAssetKindUSDZ
@@ -236,7 +238,9 @@ func (w *WorldStore) IndexLocalUSDZ(sourcePath string) (WorldAssetMeta, error) {
 
 	assetKind := WorldAssetKindUSDZ
 	bundleScene := ""
-	if IsSpatialBundleFile(normPath) {
+	if IsGLBFile(normPath) {
+		assetKind = WorldAssetKindGLB
+	} else if IsSpatialBundleFile(normPath) {
 		assetKind = WorldAssetKindBundle
 		if scenes, sErr := InspectBundleScenes(normPath); sErr == nil && len(scenes) > 0 {
 			bundleScene = strings.TrimSpace(scenes[0])

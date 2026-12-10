@@ -22,9 +22,11 @@ type PersistentRoomConfig struct {
 	RoundRadius      float32                 `json:"roundRadius,omitempty"`
 	WorldType        protocol.RoomWorldType  `json:"worldType"`
 	USDZPath         string                  `json:"usdzPath,omitempty"`
+	GLBPath          string                  `json:"glbPath,omitempty"`
 	CoverPath        string                  `json:"coverPath,omitempty"`
 	CoverHash        string                  `json:"coverHash,omitempty"`
 	WorldAssetHash   string                  `json:"worldAssetHash,omitempty"`
+	WorldGlbHash     string                  `json:"worldGlbHash,omitempty"`
 	WorldRotationDeg [3]float32              `json:"worldRotationDeg,omitempty"`
 }
 

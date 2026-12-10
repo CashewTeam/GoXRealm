@@ -283,6 +283,13 @@ func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
 		if _, err := room.SetUSDWorldAsset(meta, rc.USDZPath, s.cfg.RoomPassword); err != nil {
 			return err
 		}
+		if glbMeta, resolvedGLBPath, glbErr := s.resolveGLBForRoom(rc.GLBPath, rc.USDZPath, rc.WorldGlbHash); glbErr != nil {
+			s.events.Publish(LevelWarn, "room", fmt.Sprintf("room #%d companion glb skipped: %v", rc.RoomID, glbErr))
+		} else if glbMeta != nil {
+			if _, err := room.SetUSDWorldGLB(*glbMeta, resolvedGLBPath, s.cfg.RoomPassword); err != nil {
+				s.events.Publish(LevelWarn, "room", fmt.Sprintf("room #%d attach companion glb failed: %v", rc.RoomID, err))
+			}
+		}
 	} else if wt == protocol.WorldTypeXR {
 		room.SetWorldType(protocol.WorldTypeXR, "")
 	}
@@ -298,12 +305,20 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 	}
 
 	var worldMeta *WorldAssetMeta
+	var glbMeta *WorldAssetMeta
+	var resolvedGLBPath string
 	if wt == protocol.WorldTypeUSD {
 		meta, err := s.resolveUSDZForRoom(req.USDZPath, req.WorldAssetHash)
 		if err != nil {
 			return protocol.RoomInfo{}, err
 		}
 		worldMeta = &meta
+		gm, gp, gErr := s.resolveGLBForRoom(req.GLBPath, req.USDZPath, req.WorldGlbHash)
+		if gErr != nil {
+			return protocol.RoomInfo{}, gErr
+		}
+		glbMeta = gm
+		resolvedGLBPath = gp
 	}
 
 	coverHash, err := s.resolveCoverForRoom(req.CoverPath, req.CoverHash)
@@ -337,6 +352,11 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 		if _, err := room.SetUSDWorldAsset(*worldMeta, req.USDZPath, s.cfg.RoomPassword); err != nil {
 			return protocol.RoomInfo{}, err
 		}
+		if glbMeta != nil {
+			if _, err := room.SetUSDWorldGLB(*glbMeta, resolvedGLBPath, s.cfg.RoomPassword); err != nil {
+				return protocol.RoomInfo{}, err
+			}
+		}
 	}
 
 	s.mu.Lock()
@@ -369,12 +389,20 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 	}
 
 	var worldMeta *WorldAssetMeta
+	var glbMeta *WorldAssetMeta
+	var resolvedGLBPath string
 	if wt == protocol.WorldTypeUSD {
 		meta, err := s.resolveUSDZForRoom(req.USDZPath, req.WorldAssetHash)
 		if err != nil {
 			return protocol.RoomInfo{}, err
 		}
 		worldMeta = &meta
+		gm, gp, gErr := s.resolveGLBForRoom(req.GLBPath, req.USDZPath, req.WorldGlbHash)
+		if gErr != nil {
+			return protocol.RoomInfo{}, gErr
+		}
+		glbMeta = gm
+		resolvedGLBPath = gp
 	}
 
 	coverHash, err := s.resolveCoverForRoom(req.CoverPath, req.CoverHash)
@@ -415,6 +443,14 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 		ev, err := room.SetUSDWorldAsset(*worldMeta, req.USDZPath, pwd)
 		if err != nil {
 			return protocol.RoomInfo{}, err
+		}
+		if glbMeta != nil {
+			ev, err = room.SetUSDWorldGLB(*glbMeta, resolvedGLBPath, pwd)
+			if err != nil {
+				return protocol.RoomInfo{}, err
+			}
+		} else {
+			ev = room.ClearUSDWorldGLB()
 		}
 		worldEv = &ev
 	} else {
@@ -494,6 +530,33 @@ func (s *Server) resolveUSDZForRoom(usdzPath, existingBlobHash string) (WorldAss
 		return WorldAssetMeta{}, ErrWorldAssetNotFound
 	}
 	return WorldAssetMeta{}, ErrInvalidUSDZFile
+}
+
+// resolveGLBForRoom locates and indexes a companion .glb file for a USD world room:
+// explicit glbPath (must be valid if non-empty), else auto-discovered sibling <stem>.glb
+// next to usdzPath, else cached worldGlbHash. Absence when unrequested is non-fatal.
+func (s *Server) resolveGLBForRoom(glbPath, usdzPath, existingGlbHash string) (*WorldAssetMeta, string, error) {
+	if s.worldStore == nil {
+		return nil, "", nil
+	}
+	if trimmed := strings.TrimSpace(glbPath); trimmed != "" {
+		meta, err := s.worldStore.IndexLocalUSDZ(trimmed)
+		if err != nil {
+			return nil, "", err
+		}
+		return &meta, trimmed, nil
+	}
+	if sibling := FindExistingCompanionGLB(usdzPath); sibling != "" {
+		if meta, err := s.worldStore.IndexLocalUSDZ(sibling); err == nil {
+			return &meta, sibling, nil
+		}
+	}
+	if h := strings.ToLower(strings.TrimSpace(existingGlbHash)); IsValidSHA256(h) {
+		if meta, ok := s.worldStore.GetMeta(h); ok {
+			return &meta, meta.SourcePath, nil
+		}
+	}
+	return nil, "", nil
 }
 
 func (s *Server) resolveCoverForRoom(coverPath, existingCoverHash string) (string, error) {

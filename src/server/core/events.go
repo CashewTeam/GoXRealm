@@ -65,8 +65,11 @@ type RoomSnapshot struct {
 	WorldAssetScene     string                  `json:"worldAssetScene,omitempty"`
 	WorldAssetSize      int64                   `json:"worldAssetSize,omitempty"`
 	WorldAssetPlainSize int64                   `json:"worldAssetPlainSize,omitempty"`
+	WorldGlbHash        string                  `json:"worldGlbHash,omitempty"`
+	WorldGlbSize        int64                   `json:"worldGlbSize,omitempty"`
 	WorldRotationDeg    [3]float32              `json:"worldRotationDeg,omitempty"`
 	USDZPath            string                  `json:"usdzPath,omitempty"`
+	GLBPath             string                  `json:"glbPath,omitempty"`
 	CoverHash           string                  `json:"coverHash,omitempty"`
 	CoverPath           string                  `json:"coverPath,omitempty"`
 	CoverURL            string                  `json:"coverUrl,omitempty"`

@@ -59,6 +59,14 @@ func NewAvatarCache(dir string) (*AvatarCache, error) {
 	}, nil
 }
 
+// Dir returns the root directory of the avatar cache.
+func (a *AvatarCache) Dir() string {
+	if a == nil {
+		return ""
+	}
+	return a.dir
+}
+
 func IsValidSHA256(hash string) bool {
 	if len(hash) != 64 {
 		return false

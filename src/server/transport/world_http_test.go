@@ -245,4 +245,49 @@ func TestHTTPWorldAndCoverStreamingAndStandaloneGuard(t *testing.T) {
 		bHead.Header.Get("X-World-Scene-Name") != "TestClassroom" {
 		t.Fatalf("unexpected bundle HEAD headers: status=%d hdr=%v", bHead.StatusCode, bHead.Header)
 	}
+
+	// 4. Verify companion .glb alongside USDZ is auto-discovered, served over HTTP, and decrypts cleanly.
+	glbPath := filepath.Join(tmp, "TestScene.glb")
+	glbPlain := append([]byte("glTF\x02\x00\x00\x00"), bytes.Repeat([]byte("GLB-HTTP-WORLD-PAYLOAD-"), 6000)...)
+	if err := os.WriteFile(glbPath, glbPlain, 0o644); err != nil {
+		t.Fatalf("write glb: %v", err)
+	}
+	glbRoom, err := stdCore.CreatePersistentRoom(core.PersistentRoomConfig{
+		Name:      "HTTP Dual GLB Room",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom(glb dual): %v", err)
+	}
+	if glbRoom.WorldGlbHash == "" || glbRoom.WorldGlbSize <= 0 {
+		t.Fatalf("expected sibling GLB metadata on glbRoom, got %+v", glbRoom)
+	}
+	gInfoResp, err := http.Get(base + "/api/v1/worlds/" + glbRoom.WorldGlbHash + "/info")
+	if err != nil {
+		t.Fatalf("GET glb info: %v", err)
+	}
+	defer gInfoResp.Body.Close()
+	var gInfo protocol.WorldAssetInfoResponse
+	if err := json.NewDecoder(gInfoResp.Body).Decode(&gInfo); err != nil {
+		t.Fatalf("decode glb info: %v", err)
+	}
+	if gInfo.AssetKind != core.WorldAssetKindGLB || gInfo.PlainHash == "" {
+		t.Fatalf("unexpected glb info: %+v", gInfo)
+	}
+	gDlResp, err := http.Get(base + "/api/v1/worlds/" + glbRoom.WorldGlbHash)
+	if err != nil {
+		t.Fatalf("GET glb blob: %v", err)
+	}
+	defer gDlResp.Body.Close()
+	var gPlainSum [32]byte
+	rawGPlain, _ := hex.DecodeString(gInfo.PlainHash)
+	copy(gPlainSum[:], rawGPlain)
+	var gDecrypted bytes.Buffer
+	if _, err := vrmcrypto.DecryptStreamConvergent(gDlResp.Body, gPlainSum, &gDecrypted); err != nil {
+		t.Fatalf("decrypt HTTP glb blob: %v", err)
+	}
+	if !bytes.Equal(gDecrypted.Bytes(), glbPlain) {
+		t.Fatalf("decrypted HTTP glb mismatch: got %d bytes, want %d", gDecrypted.Len(), len(glbPlain))
+	}
 }

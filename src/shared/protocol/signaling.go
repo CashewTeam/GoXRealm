@@ -57,6 +57,9 @@ type RoomInfo struct {
 	WorldAssetPlainHash string         `json:"worldAssetPlainHash,omitempty"`
 	WorldAssetPskIV     string         `json:"worldAssetPskIv,omitempty"`
 	WorldAssetURL       string         `json:"worldAssetUrl,omitempty"`
+	WorldGlbHash        string         `json:"worldGlbHash,omitempty"`
+	WorldGlbSize        int64          `json:"worldGlbSize,omitempty"`
+	WorldGlbIV          string         `json:"worldGlbIv,omitempty"`
 	WorldRotationDeg    *[3]float32    `json:"worldRotationDeg,omitempty"`
 	CoverHash           string         `json:"coverHash,omitempty"`
 	CoverURL            string         `json:"coverUrl,omitempty"`
@@ -300,6 +303,9 @@ type RoomWorldUpdatedData struct {
 	WorldAssetPlainHash string                 `json:"worldAssetPlainHash,omitempty"`
 	WorldAssetPskIV     string                 `json:"worldAssetPskIv,omitempty"`
 	WorldAssetURL       string                 `json:"worldAssetUrl,omitempty"`
+	WorldGlbHash        string                 `json:"worldGlbHash,omitempty"`
+	WorldGlbSize        int64                  `json:"worldGlbSize,omitempty"`
+	WorldGlbIV          string                 `json:"worldGlbIv,omitempty"`
 	WorldRotationDeg    *[3]float32            `json:"worldRotationDeg,omitempty"`
 	Seats               []PlayerSeatAssignment `json:"seats,omitempty"`
 }

@@ -410,9 +410,24 @@ func (c *ServerController) prepareOfflineRoomConfig(cfg core.Config, req core.Pe
 		} else if !core.IsValidSHA256(strings.ToLower(strings.TrimSpace(req.WorldAssetHash))) {
 			return req, core.ErrInvalidUSDZFile
 		}
+		// Index companion .glb (explicit GLBPath, else sibling <stem>.glb next to USDZPath)
+		glbCandidate := strings.TrimSpace(req.GLBPath)
+		if glbCandidate == "" {
+			glbCandidate = core.FindExistingCompanionGLB(req.USDZPath)
+		}
+		if glbCandidate != "" {
+			gMeta, err := ws.IndexLocalUSDZ(glbCandidate)
+			if err != nil {
+				return req, err
+			}
+			req.GLBPath = glbCandidate
+			req.WorldGlbHash = gMeta.BlobHash
+		}
 	} else {
 		req.USDZPath = ""
+		req.GLBPath = ""
 		req.WorldAssetHash = ""
+		req.WorldGlbHash = ""
 		req.WorldRotationDeg = [3]float32{}
 	}
 
@@ -795,8 +810,10 @@ func buildOfflineRoomSnapshots(cfg core.Config, persisted []core.PersistentRoomC
 			WorldAssetHash:   rc.WorldAssetHash,
 			WorldAssetName:   filepath.Base(rc.USDZPath),
 			WorldAssetKind:   assetKind,
+			WorldGlbHash:     rc.WorldGlbHash,
 			WorldRotationDeg: core.NormalizeWorldRotationDeg(rc.WorldRotationDeg),
 			USDZPath:         rc.USDZPath,
+			GLBPath:          rc.GLBPath,
 			CoverHash:      rc.CoverHash,
 			CoverPath:      rc.CoverPath,
 			CoverURL:       coverURL,

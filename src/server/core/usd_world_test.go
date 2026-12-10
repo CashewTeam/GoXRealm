@@ -492,3 +492,77 @@ func TestRealClassroomCompiledBundleInspection(t *testing.T) {
 		t.Fatalf("expected scene [Classroom], got %#v", scenes)
 	}
 }
+
+func TestCompanionGLBAutoDiscoveryAndPersistenceReload(t *testing.T) {
+	tmp := t.TempDir()
+	usdzPath := filepath.Join(tmp, "Gallery.usdz")
+	glbPath := filepath.Join(tmp, "Gallery.glb")
+	explicitGlbPath := filepath.Join(tmp, "CustomGallery.glb")
+
+	usdzPayload := bytes.Repeat([]byte("PK\x03\x04GALLERY-USDZ-"), 128)
+	glbPayload := append([]byte("glTF\x02\x00\x00\x00"), bytes.Repeat([]byte("BIN-GLB-AUTO-"), 256)...)
+	customGlbPayload := append([]byte("glTF\x02\x00\x00\x00"), bytes.Repeat([]byte("BIN-GLB-CUSTOM-"), 256)...)
+
+	if err := os.WriteFile(usdzPath, usdzPayload, 0o644); err != nil {
+		t.Fatalf("write usdz: %v", err)
+	}
+	if err := os.WriteFile(glbPath, glbPayload, 0o644); err != nil {
+		t.Fatalf("write sibling glb: %v", err)
+	}
+	if err := os.WriteFile(explicitGlbPath, customGlbPayload, 0o644); err != nil {
+		t.Fatalf("write explicit glb: %v", err)
+	}
+
+	if got := FindExistingCompanionGLB(usdzPath); got != filepath.Clean(glbPath) {
+		t.Fatalf("FindExistingCompanionGLB = %q, want %q", got, glbPath)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	cfg.RoomsConfigPath = filepath.Join(tmp, "rooms.json")
+	cfg.EnableUSDWorlds = true
+	cfg.RoomPassword = "secret-room-password"
+
+	srv := NewServer(cfg)
+	created, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:      "Auto GLB Room",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom: %v", err)
+	}
+	if created.WorldGlbHash == "" || created.WorldGlbSize <= 0 {
+		t.Fatalf("expected auto-discovered companion GLB on RoomInfo, got %+v", created)
+	}
+	glbInfo, err := srv.GetWorldAssetInfo(created.WorldGlbHash)
+	if err != nil {
+		t.Fatalf("GetWorldAssetInfo(glb): %v", err)
+	}
+	if glbInfo.AssetKind != WorldAssetKindGLB || glbInfo.PskIV == "" {
+		t.Fatalf("unexpected GLB WorldAssetInfo: %+v", glbInfo)
+	}
+
+	// Update to explicit GLBPath and verify persistence reload preserves both hashes
+	updated, err := srv.UpdatePersistentRoom(PersistentRoomConfig{
+		RoomID:    created.RoomID,
+		Name:      "Explicit GLB Room",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  usdzPath,
+		GLBPath:   explicitGlbPath,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePersistentRoom: %v", err)
+	}
+	if updated.WorldGlbHash == "" || updated.WorldGlbHash == created.WorldGlbHash {
+		t.Fatalf("expected updated WorldGlbHash for explicit GLB, got %q vs old %q", updated.WorldGlbHash, created.WorldGlbHash)
+	}
+
+	srvReloaded := NewServer(cfg)
+	found, ok := srvReloaded.GetRoomInfo(created.RoomID)
+	if !ok || found.WorldGlbHash != updated.WorldGlbHash || found.WorldAssetHash != updated.WorldAssetHash {
+		t.Fatalf("reloaded server room mismatch (ok=%v): %+v (want glb=%s asset=%s)", ok, found, updated.WorldGlbHash, updated.WorldAssetHash)
+	}
+}

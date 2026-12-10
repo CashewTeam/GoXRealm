@@ -43,6 +43,13 @@ type Room struct {
 	worldAssetPlainHash    string
 	worldAssetPskIV        string
 	worldSourcePath        string
+	worldGlbHash           string
+	worldGlbSize           int64
+	worldGlbPlainSize      int64
+	worldGlbIV             string
+	worldGlbPlainHash      string
+	worldGlbPskIV          string
+	worldGlbPath           string
 	worldRotationDeg       [3]float32
 	passwordProtected      bool
 	coverHash              string
@@ -285,22 +292,29 @@ func (r *Room) UpdateSettings(name string, maxPlayers int, layoutType protocol.R
 	return r.recomputeSeatsLocked()
 }
 
-// SetUSDWorldAsset configures the room as WorldTypeUSD backed by an indexed convergent-encrypted USDZ blob.
-func (r *Room) SetUSDWorldAsset(meta WorldAssetMeta, usdzPath string, roomPassword string) (protocol.RoomWorldUpdatedData, error) {
+func sealWorldAssetKeys(roomKey []byte, meta WorldAssetMeta, roomPassword string) (iv string, pskIV string, err error) {
 	plainSum, err := meta.PlainHashBytes()
 	if err != nil {
-		return protocol.RoomWorldUpdatedData{}, err
+		return "", "", err
 	}
-	iv, err := vrmcrypto.SealConvergentChunkedPlainHash(r.Key, plainSum)
+	iv, err = vrmcrypto.SealConvergentChunkedPlainHash(roomKey, plainSum)
 	if err != nil {
-		return protocol.RoomWorldUpdatedData{}, err
+		return "", "", err
 	}
-	var pskIV string
 	if roomPassword != "" {
 		pskIV, err = vrmcrypto.SealConvergentPskPlainHash(roomPassword, plainSum)
 		if err != nil {
-			return protocol.RoomWorldUpdatedData{}, err
+			return "", "", err
 		}
+	}
+	return iv, pskIV, nil
+}
+
+// SetUSDWorldAsset configures the room as WorldTypeUSD backed by an indexed convergent-encrypted USDZ blob.
+func (r *Room) SetUSDWorldAsset(meta WorldAssetMeta, usdzPath string, roomPassword string) (protocol.RoomWorldUpdatedData, error) {
+	iv, pskIV, err := sealWorldAssetKeys(r.Key, meta, roomPassword)
+	if err != nil {
+		return protocol.RoomWorldUpdatedData{}, err
 	}
 
 	r.mu.Lock()
@@ -327,6 +341,43 @@ func (r *Room) SetUSDWorldAsset(meta WorldAssetMeta, usdzPath string, roomPasswo
 	return r.worldStateEventLocked(nil), nil
 }
 
+// SetUSDWorldGLB attaches a companion .glb blob to an existing USD world room.
+func (r *Room) SetUSDWorldGLB(meta WorldAssetMeta, glbPath string, roomPassword string) (protocol.RoomWorldUpdatedData, error) {
+	iv, pskIV, err := sealWorldAssetKeys(r.Key, meta, roomPassword)
+	if err != nil {
+		return protocol.RoomWorldUpdatedData{}, err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.worldGlbHash = meta.BlobHash
+	r.worldGlbSize = meta.CipherSize
+	r.worldGlbPlainSize = meta.PlainSize
+	r.worldGlbIV = iv
+	r.worldGlbPlainHash = meta.PlainHash
+	r.worldGlbPskIV = pskIV
+	r.worldGlbPath = strings.TrimSpace(glbPath)
+	return r.worldStateEventLocked(nil), nil
+}
+
+// ClearUSDWorldGLB removes any companion .glb association from the room.
+func (r *Room) ClearUSDWorldGLB() protocol.RoomWorldUpdatedData {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.clearWorldGLBLocked()
+	return r.worldStateEventLocked(nil)
+}
+
+func (r *Room) clearWorldGLBLocked() {
+	r.worldGlbHash = ""
+	r.worldGlbSize = 0
+	r.worldGlbPlainSize = 0
+	r.worldGlbIV = ""
+	r.worldGlbPlainHash = ""
+	r.worldGlbPskIV = ""
+	r.worldGlbPath = ""
+}
+
 func (r *Room) clearWorldAssetLocked() {
 	r.worldAssetHash = ""
 	r.worldAssetSize = 0
@@ -339,6 +390,7 @@ func (r *Room) clearWorldAssetLocked() {
 	r.worldAssetPlainHash = ""
 	r.worldAssetPskIV = ""
 	r.worldSourcePath = ""
+	r.clearWorldGLBLocked()
 	r.worldRotationDeg = [3]float32{}
 }
 
@@ -357,9 +409,11 @@ func (r *Room) PersistentConfig() PersistentRoomConfig {
 		RoundRadius:      protocol.NormalizeRoundRadius(r.roundRadius),
 		WorldType:        r.worldType,
 		USDZPath:         r.worldSourcePath,
+		GLBPath:          r.worldGlbPath,
 		CoverPath:        r.coverPath,
 		CoverHash:        r.coverHash,
 		WorldAssetHash:   r.worldAssetHash,
+		WorldGlbHash:     r.worldGlbHash,
 		WorldRotationDeg: rot,
 	}
 }
@@ -385,6 +439,9 @@ func (r *Room) worldStateEventLocked(seats []protocol.PlayerSeatAssignment) prot
 		WorldAssetScene:     r.worldAssetScene,
 		WorldAssetEncrypted: r.worldAssetEncrypted,
 		WorldAssetIV:        r.worldAssetIV,
+		WorldGlbHash:        r.worldGlbHash,
+		WorldGlbSize:        r.worldGlbSize,
+		WorldGlbIV:          r.worldGlbIV,
 		Seats:               seats,
 	}
 	if r.worldType == protocol.WorldTypeUSD {
@@ -687,6 +744,13 @@ func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
 			info.WorldAssetPlainHash = r.worldAssetPlainHash
 		}
 	}
+	if r.worldGlbHash != "" {
+		info.WorldGlbHash = r.worldGlbHash
+		info.WorldGlbSize = r.worldGlbSize
+		if includeRoomKeyIV {
+			info.WorldGlbIV = r.worldGlbIV
+		}
+	}
 	if r.coverHash != "" {
 		info.CoverURL = "/api/v1/covers/" + r.coverHash
 	}
@@ -720,8 +784,11 @@ func (r *Room) Snapshot() RoomSnapshot {
 		WorldAssetScene:     r.worldAssetScene,
 		WorldAssetSize:      r.worldAssetSize,
 		WorldAssetPlainSize: r.worldAssetPlainSize,
+		WorldGlbHash:        r.worldGlbHash,
+		WorldGlbSize:        r.worldGlbSize,
 		WorldRotationDeg:    NormalizeWorldRotationDeg(r.worldRotationDeg),
 		USDZPath:            r.worldSourcePath,
+		GLBPath:             r.worldGlbPath,
 		CoverHash:           r.coverHash,
 		CoverPath:           r.coverPath,
 		CoverURL:            coverURL,

@@ -113,6 +113,10 @@ type localBridge struct {
 	localTf    protocol.Transform
 	hasLocalTf bool
 
+	worldMu     sync.Mutex
+	worldCancel context.CancelFunc
+	worldSeq    uint64
+
 	mu       sync.Mutex
 	listener net.Listener
 	httpSrv  *http.Server
@@ -693,6 +697,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/rooms/world", b.handleRoomWorldUpdate)
 	mux.HandleFunc("POST /bridge/xr/world-sync", b.handleXRWorldSync)
 	mux.HandleFunc("POST /bridge/world/subscribe", b.handleWorldSubscribe)
+	mux.HandleFunc("POST /bridge/world/ensure", b.handleWorldEnsure)
 	mux.HandleFunc("POST /bridge/players/role", b.handlePlayerRoleUpdate)
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
@@ -2467,6 +2472,91 @@ func (b *localBridge) handleWorldSubscribe(w http.ResponseWriter, r *http.Reques
 	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (b *localBridge) cancelWorldEnsure() {
+	b.worldMu.Lock()
+	cancel := b.worldCancel
+	b.worldCancel = nil
+	b.worldSeq++
+	b.worldMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (b *localBridge) handleWorldEnsure(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Hash string `json:"hash"`
+		IV   string `json:"iv"`
+		Size int64  `json:"size"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	hash := strings.ToLower(strings.TrimSpace(req.Hash))
+	if hash == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "hash is required"})
+		return
+	}
+	c := b.activeClient()
+	if _, plainPath, hit, err := c.CheckLocalWorldGLB(hash, req.IV); err == nil && hit {
+		b.cancelWorldEnsure()
+		st, _ := os.Stat(plainPath)
+		sz := int64(0)
+		if st != nil {
+			sz = st.Size()
+		}
+		b.emitEvent("world_asset_progress", clientcore.WorldAssetProgress{
+			Hash:       hash,
+			Phase:      "ready",
+			BytesDone:  sz,
+			BytesTotal: sz,
+			Percent:    100,
+			LocalPath:  plainPath,
+			CacheHit:   true,
+		})
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"ready":     true,
+			"cacheHit":  true,
+			"localPath": plainPath,
+			"hash":      hash,
+		})
+		return
+	}
+
+	b.worldMu.Lock()
+	if b.worldCancel != nil {
+		b.worldCancel()
+	}
+	dlCtx, cancel := context.WithCancel(context.Background())
+	b.worldCancel = cancel
+	b.worldSeq++
+	mySeq := b.worldSeq
+	b.worldMu.Unlock()
+
+	go func(seq uint64) {
+		defer func() {
+			b.worldMu.Lock()
+			if b.worldSeq == seq {
+				b.worldCancel = nil
+			}
+			b.worldMu.Unlock()
+			cancel()
+		}()
+		_, _, _ = c.EnsureWorldAsset(dlCtx, hash, req.IV, req.Size, func(p clientcore.WorldAssetProgress) {
+			b.emitEvent("world_asset_progress", p)
+		})
+	}(mySeq)
+
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"ready": false,
+		"hash":  hash,
+	})
+}
+
 func (b *localBridge) handlePlayerRoleUpdate(w http.ResponseWriter, r *http.Request) {
 	var req protocol.PlayerRoleUpdateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2481,6 +2571,7 @@ func (b *localBridge) handlePlayerRoleUpdate(w http.ResponseWriter, r *http.Requ
 }
 
 func (b *localBridge) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	b.cancelWorldEnsure()
 	if b.multiMgr != nil && b.multiMgr.ActiveRoomServerID() != "" {
 		if err := b.multiMgr.LeaveRoom(r.Context()); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

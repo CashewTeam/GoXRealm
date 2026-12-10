@@ -87,7 +87,9 @@ type ServerApp struct {
 	roomRoundRadius  string
 	roomWorldType    int // 0 = Default, 1 = XR, 2 = USD
 	roomUSDZPath     string
+	roomGLBPath      string
 	roomWorldHash    string
+	roomGlbHash      string
 	roomRotX         string
 	roomRotY         string
 	roomRotZ         string
@@ -178,7 +180,9 @@ func (a *ServerApp) openCreateRoomEditor(cfg core.Config) {
 	if len(a.presetUSDZPaths) > 0 {
 		a.roomUSDZPath = a.presetUSDZPaths[0]
 	}
+	a.roomGLBPath = core.FindExistingCompanionGLB(a.roomUSDZPath)
 	a.roomWorldHash = ""
+	a.roomGlbHash = ""
 	a.roomRotX = "0"
 	a.roomRotY = "0"
 	a.roomRotZ = "0"
@@ -205,7 +209,12 @@ func (a *ServerApp) openEditRoomEditor(room core.RoomSnapshot) {
 	a.roomRoundRadius = strconv.FormatFloat(float64(protocol.NormalizeRoundRadius(room.RoundRadius)), 'f', -1, 32)
 	a.roomWorldType = int(protocol.NormalizeRoomWorldType(room.WorldType))
 	a.roomUSDZPath = room.USDZPath
+	a.roomGLBPath = room.GLBPath
+	if a.roomGLBPath == "" {
+		a.roomGLBPath = core.FindExistingCompanionGLB(room.USDZPath)
+	}
 	a.roomWorldHash = room.WorldAssetHash
+	a.roomGlbHash = room.WorldGlbHash
 	rot := core.NormalizeWorldRotationDeg(room.WorldRotationDeg)
 	a.roomRotX = formatRotDeg(rot[0])
 	a.roomRotY = formatRotDeg(rot[1])
@@ -342,6 +351,45 @@ func (a *ServerApp) compileRoomUSDZToBundleAsync() {
 	}(srcPath)
 }
 
+func (a *ServerApp) convertRoomUSDZToGLBAsync() {
+	srcPath := strings.TrimSpace(a.roomUSDZPath)
+	if srcPath == "" {
+		a.setRoomFeedback("请先选择一个本地 .usdz 模型文件", true)
+		return
+	}
+	a.roomMu.Lock()
+	if a.roomSaving {
+		a.roomMu.Unlock()
+		return
+	}
+	a.roomSaving = true
+	a.roomFeedback = "正在调用 usdz_to_glb.py 生成 Godot .glb，请稍候..."
+	a.roomFeedbackErr = false
+	a.roomMu.Unlock()
+	a.ctrl.notify()
+
+	go func(inPath string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		outGLB, err := core.EnsureGLBFromUSDZ(ctx, inPath, "")
+		a.roomMu.Lock()
+		a.roomSaving = false
+		if err != nil {
+			a.roomFeedback = err.Error()
+			a.roomFeedbackErr = true
+			a.roomMu.Unlock()
+			a.ctrl.notify()
+			return
+		}
+		a.roomGLBPath = outGLB
+		a.roomGlbHash = ""
+		a.roomFeedback = fmt.Sprintf("Godot .glb 生成完成: %s（点击保存即可生效）", filepath.Base(outGLB))
+		a.roomFeedbackErr = false
+		a.roomMu.Unlock()
+		a.ctrl.notify()
+	}(srcPath)
+}
+
 func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
 	maxPlayers, err := strconv.Atoi(strings.TrimSpace(a.roomMaxPlayers))
 	if err != nil || maxPlayers <= 0 || maxPlayers > 1000 {
@@ -377,7 +425,9 @@ func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
 		RoundRadius:      float32(radius),
 		WorldType:        wt,
 		USDZPath:         usdzPath,
+		GLBPath:          strings.TrimSpace(a.roomGLBPath),
 		WorldAssetHash:   strings.TrimSpace(a.roomWorldHash),
+		WorldGlbHash:     strings.TrimSpace(a.roomGlbHash),
 		WorldRotationDeg: rot,
 		CoverPath:        strings.TrimSpace(a.roomCoverPath),
 		CoverHash:        strings.TrimSpace(a.roomCoverHash),
@@ -793,7 +843,11 @@ func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 										kindLabel = "PICO AssetBundle"
 									}
 								}
-								ui.Text(c, fmt.Sprintf("%s：%s%s%s%s", kindLabel, assetDesc, sizeInfo, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
+								glbTag := ""
+								if rm.WorldGlbHash != "" || rm.GLBPath != "" {
+									glbTag = " · Godot GLB ✓"
+								}
+								ui.Text(c, fmt.Sprintf("%s：%s%s%s%s%s", kindLabel, assetDesc, sizeInfo, glbTag, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
 							}
 						})
 
@@ -904,6 +958,8 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 								label := filepath.Base(presetPath)
 								if ui.Button(c, label).Disabled(saving).Clicked() {
 									a.roomUSDZPath = presetPath
+									a.roomGLBPath = core.FindExistingCompanionGLB(presetPath)
+									a.roomGlbHash = ""
 									a.refreshShaderGraphHintAsync(presetPath)
 									if strings.TrimSpace(a.roomName) == "" {
 										a.roomName = strings.TrimSuffix(label, filepath.Ext(label))
@@ -915,6 +971,19 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 					if sgCount := a.shaderGraphHintFor(a.roomUSDZPath); sgCount > 0 {
 						ui.Text(c, fmt.Sprintf("检测到 %d 个 Spatial Editor ShaderGraph 材质，直接加载 .usdz 在 PICO 端会丢失材质，建议编译为 .bundle", sgCount)).FontSize(11).TextColor(colAmber)
 					}
+					ui.Field(c, "Godot 配套模型 (.glb，可选，留空自动匹配同名 .glb)", func() {
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.TextInput(c, &a.roomGLBPath).Grow(1).Placeholder("可选：本地 .glb 文件路径（用于 Godot 桌面端）")
+							if ui.Button(c, "选择 .glb...").Disabled(saving).Clicked() && !a.disableDialogs {
+								go a.pickGLBFile()
+							}
+							if srcLow := strings.ToLower(strings.TrimSpace(a.roomUSDZPath)); strings.HasSuffix(srcLow, ".usdz") || strings.HasSuffix(srcLow, ".usd") || strings.HasSuffix(srcLow, ".usdc") || strings.HasSuffix(srcLow, ".usda") {
+								if ui.Button(c, "生成 Godot .glb").Disabled(saving).Clicked() {
+									a.convertRoomUSDZToGLBAsync()
+								}
+							}
+						})
+					})
 					ui.Field(c, "绕世界原点旋转矫正 (度 °)", func() {
 						ui.Column(c).FillWidth().Gap(6).Children(func() {
 							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -1022,11 +1091,38 @@ func (a *ServerApp) pickUSDZFile() {
 	chosen := paths[0]
 	mygo.RunOnMain(func() {
 		a.roomUSDZPath = chosen
+		a.roomGLBPath = core.FindExistingCompanionGLB(chosen)
+		a.roomGlbHash = ""
 		a.refreshShaderGraphHintAsync(chosen)
 		if strings.TrimSpace(a.roomName) == "" {
 			base := filepath.Base(chosen)
 			a.roomName = strings.TrimSuffix(base, filepath.Ext(base))
 		}
+		a.ctrl.notify()
+	})
+}
+
+func (a *ServerApp) pickGLBFile() {
+	defaultPath := ""
+	if strings.TrimSpace(a.roomUSDZPath) != "" {
+		defaultPath = filepath.Dir(strings.TrimSpace(a.roomUSDZPath))
+	} else if len(a.presetUSDZPaths) > 0 {
+		defaultPath = filepath.Dir(a.presetUSDZPaths[0])
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Title:       "选择 Godot 世界模型 (.glb / .gltf)",
+		DefaultPath: defaultPath,
+		Filters: []mygo.FileFilter{
+			{Name: "glTF 二进制世界模型 (.glb / .gltf)", Extensions: []string{"glb", "gltf"}},
+		},
+	})
+	if err != nil || len(paths) == 0 {
+		return
+	}
+	chosen := paths[0]
+	mygo.RunOnMain(func() {
+		a.roomGLBPath = chosen
+		a.roomGlbHash = ""
 		a.ctrl.notify()
 	})
 }
