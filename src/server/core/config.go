@@ -44,7 +44,7 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		ServerName:          "VRMLanServer",
+		ServerName:          "GoXRealm Server",
 		ListenAddr:          DefaultListenAddr,
 		MaxPlayers:          DefaultMaxPlayers,
 		DefaultRoomLayout:   protocol.RoomLayoutRound,

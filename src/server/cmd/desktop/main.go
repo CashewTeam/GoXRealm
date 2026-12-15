@@ -28,11 +28,11 @@ func main() {
 		_ = ctrl.Start()
 	}
 
-	mygo.App.SetName("VRMLanServer")
+	mygo.App.SetName("GoXRealm Server")
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "VRMLanServer · 服务端管理台",
+			Title:           "GoXRealm Server · 服务端管理台",
 			Width:           980,
 			Height:          680,
 			MinWidth:        760,

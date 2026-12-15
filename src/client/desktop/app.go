@@ -44,10 +44,10 @@ type LaunchOptions struct {
 // Run starts either the standalone Desktop client ("desktop" edition) or standalone AI Bot client ("bot" edition).
 func Run(opts LaunchOptions) error {
 	edition := "desktop"
-	winTitle := "VRMLanClient"
+	winTitle := "GoXRealm"
 	if opts.BotEdition {
 		edition = "bot"
-		winTitle = "VRMLanBot (AI Agent)"
+		winTitle = "GoXRealm Bot (AI Agent)"
 	}
 
 	defaultCfgName := "client_config.json"

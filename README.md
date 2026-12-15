@@ -1,4 +1,4 @@
-# VRMLanServer
+# GoXRealm (VRMLanServer)
 
 轻量级、纯 Go 驱动的局域网 / 自托管 VRM 多人联机服务端、SDK 与客户端生态（类 Minecraft 单端口开服与联机体验）。
 

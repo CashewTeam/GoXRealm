@@ -1221,7 +1221,7 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 			ui.Row(c).FillWidth().Gap(12).Children(func() {
 				ui.Column(c).Grow(1).Gap(10).Children(func() {
 					ui.Field(c, "服务器名称", func() {
-						ui.TextInput(c, &a.cfgServerName).FillWidth().Placeholder("VRMLanServer")
+						ui.TextInput(c, &a.cfgServerName).FillWidth().Placeholder("GoXRealm Server")
 					})
 					ui.Field(c, "监听端口 (HTTP + WebSocket)", func() {
 						ui.TextInput(c, &a.cfgListenPort).FillWidth().Placeholder("25545")

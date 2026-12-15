@@ -147,7 +147,7 @@ type EmbeddedServerConfig struct {
 
 func DefaultEmbeddedServerConfig() EmbeddedServerConfig {
 	return EmbeddedServerConfig{
-		ServerName:         "VRMLan Embedded",
+		ServerName:         "GoXRealm Embedded",
 		Port:               25545,
 		MaxPlayers:         7,
 		DefaultRoomLayout:  protocol.RoomLayoutRound,
