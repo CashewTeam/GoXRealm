@@ -473,7 +473,7 @@ func (m *botASRManager) startLocked(cfg clientcore.BotConfig) error {
 		fmt.Sprintf("--num-work-threads=%d", cfg.AsrNumThreads),
 		"--num-io-threads=2",
 		"--max-batch-size=8",
-		"--input-sample-rate=16000",
+		"--sample-rate=16000",
 		fmt.Sprintf("--tokens=%s", tokensPath),
 		fmt.Sprintf("--encoder=%s", encoderPath),
 		fmt.Sprintf("--decoder=%s", decoderPath),
