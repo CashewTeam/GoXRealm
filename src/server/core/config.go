@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	ServerVersion     = "0.2.0-phase5"
+	ServerVersion     = "1.0"
 	DefaultPort       = 25545
 	DefaultListenAddr = ":25545"
 	DefaultMaxPlayers = 7

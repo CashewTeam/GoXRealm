@@ -119,9 +119,9 @@ EOF
 	<key>CFBundleIdentifier</key>
 	<string>$bundle_id</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.0</string>
+	<string>1.0</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>1.0</string>
 	<key>CFBundleExecutable</key>
 	<string>$exe_name</string>
 $icon_plist
