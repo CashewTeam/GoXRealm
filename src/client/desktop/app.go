@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"vrmlanserver/src/shared/appicon"
 	"vrmlanserver/src/shared/apppath"
 )
 
@@ -102,6 +103,7 @@ func Run(opts LaunchOptions) error {
 	})
 
 	mygo.App.WhenReady(func() {
+		_ = mygo.App.Dock.SetIcon(appicon.PNG)
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           winTitle,
 			Width:           1280,
@@ -116,6 +118,7 @@ func Run(opts LaunchOptions) error {
 			},
 		})
 		if win != nil {
+			_ = win.SetIcon(appicon.PNG)
 			bridge.SetFilePicker(&mygoFilePicker{win: win})
 			bridge.SetWindow(win)
 			if page := win.Page(); page != nil {

@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"vrmlanserver/src/shared/appicon"
 	"vrmlanserver/src/shared/apppath"
 )
 
@@ -31,6 +32,7 @@ func main() {
 	mygo.App.SetName("GoXRealm Server")
 
 	mygo.App.WhenReady(func() {
+		_ = mygo.App.Dock.SetIcon(appicon.PNG)
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "GoXRealm Server · 服务端管理台",
 			Width:           980,
@@ -41,6 +43,7 @@ func main() {
 			Content:         ui.View(app.View),
 		})
 		if win != nil {
+			_ = win.SetIcon(appicon.PNG)
 			ctrl.SetOnChange(func() {
 				win.Invalidate()
 			})

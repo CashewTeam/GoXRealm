@@ -1266,7 +1266,7 @@ function clientTypeLabel(t: number): string {
 function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void {
   botStatus = st;
   if (!st) {
-    homeBrandIcon.textContent = "VRM";
+    homeBrandIcon.title = "GoXRealm";
     homeBrandTitle.textContent = "VRMLanClient";
     document.title = "VRMLanClient";
     homeBotPill.classList.add("hidden");
@@ -1282,7 +1282,7 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
   const takeover = st.manualTakeover;
 
   if (edition === "desktop") {
-    homeBrandIcon.textContent = "VRM";
+    homeBrandIcon.title = "GoXRealm";
     homeBrandTitle.textContent = "VRMLanClient";
     document.title = "VRMLanClient";
     botToolbarDivider.classList.add("hidden");
@@ -1290,7 +1290,7 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     btnHomeBotToggle.classList.add("hidden");
     btnOpenBotModal.classList.add("hidden");
   } else if (edition === "bot") {
-    homeBrandIcon.textContent = "BOT";
+    homeBrandIcon.title = "GoXRealm Bot";
     homeBrandTitle.textContent = "VRMLanBot";
     document.title = "VRMLanBot";
     botToolbarDivider.classList.remove("hidden");
@@ -1300,7 +1300,7 @@ function renderBotStatus(st: BotRuntimeStatus | null, syncInputs = false): void 
     btnOpenBotModal.classList.remove("hidden");
     btnBotModalToggle.classList.add("hidden");
   } else {
-    homeBrandIcon.textContent = "VRM";
+    homeBrandIcon.title = "GoXRealm";
     homeBrandTitle.textContent = "VRMLanClient";
     document.title = "VRMLanClient";
     botToolbarDivider.classList.remove("hidden");

@@ -68,6 +68,12 @@ package_macos_app() {
   cp "$bin_path" "$macos_dir/$exe_name"
   chmod +x "$macos_dir/$exe_name"
 
+  local icon_plist=""
+  if [ -f "$ROOT_DIR/src/shared/appicon/app_icon.icns" ]; then
+    cp "$ROOT_DIR/src/shared/appicon/app_icon.icns" "$res_dir/AppIcon.icns"
+    icon_plist=$'\t<key>CFBundleIconFile</key>\n\t<string>AppIcon</string>'
+  fi
+
   local mic_plist=""
   local vrm_uti_plist=""
   if [ "$needs_mic" = "true" ]; then
@@ -118,6 +124,7 @@ EOF
 	<string>0.2.0</string>
 	<key>CFBundleExecutable</key>
 	<string>$exe_name</string>
+$icon_plist
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key>
