@@ -234,7 +234,9 @@ func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.R
 		rotPtr = &rot
 		if strings.TrimSpace(req.USDZPath) != "" {
 			assetName = filepath.Base(req.USDZPath)
-			if core.IsSpatialBundleFile(req.USDZPath) {
+			if core.IsGLBFile(req.USDZPath) {
+				assetKind = core.WorldAssetKindGLB
+			} else if core.IsSpatialBundleFile(req.USDZPath) {
 				assetKind = core.WorldAssetKindBundle
 				if scenes, sErr := core.InspectBundleScenes(req.USDZPath); sErr == nil && len(scenes) > 0 {
 					assetScene = scenes[0]
@@ -254,6 +256,7 @@ func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.R
 		WorldAssetName:   assetName,
 		WorldAssetKind:   assetKind,
 		WorldAssetScene:  assetScene,
+		WorldGlbHash:     req.WorldGlbHash,
 		WorldRotationDeg: rotPtr,
 		CoverHash:        req.CoverHash,
 		Persistent:       true,
@@ -323,7 +326,9 @@ func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.R
 		rotPtr = &rot
 		if strings.TrimSpace(req.USDZPath) != "" {
 			assetName = filepath.Base(req.USDZPath)
-			if core.IsSpatialBundleFile(req.USDZPath) {
+			if core.IsGLBFile(req.USDZPath) {
+				assetKind = core.WorldAssetKindGLB
+			} else if core.IsSpatialBundleFile(req.USDZPath) {
 				assetKind = core.WorldAssetKindBundle
 				if scenes, sErr := core.InspectBundleScenes(req.USDZPath); sErr == nil && len(scenes) > 0 {
 					assetScene = scenes[0]
@@ -343,6 +348,7 @@ func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.R
 		WorldAssetName:   assetName,
 		WorldAssetKind:   assetKind,
 		WorldAssetScene:  assetScene,
+		WorldGlbHash:     req.WorldGlbHash,
 		WorldRotationDeg: rotPtr,
 		CoverHash:        req.CoverHash,
 		Persistent:       req.RoomID != protocol.LobbyRoomID,

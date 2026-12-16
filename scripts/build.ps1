@@ -30,5 +30,27 @@ Write-Host "==> Building bin/client/vrm-bot.exe (Standalone AI Bot WebUI, no con
 go build -ldflags="-H=windowsgui" -o (Join-Path $binClientDir "vrm-bot.exe") ./src/client/cmd/bot
 Pop-Location
 
+$toolkitSrc = Join-Path $root "tools\world-toolkit"
+$toolkitDst = Join-Path $binServerDir "world-toolkit"
+if (Test-Path $toolkitSrc) {
+    Write-Host "==> Bundling world-toolkit into $toolkitDst..." -ForegroundColor Cyan
+    if (Test-Path $toolkitDst) {
+        Remove-Item -Recurse -Force $toolkitDst
+    }
+    New-Item -ItemType Directory -Force $toolkitDst | Out-Null
+    Get-ChildItem -Path $toolkitSrc -Recurse -Force | Where-Object {
+        $_.FullName -notmatch '\\(\.venv|__pycache__|\.pytest_cache)(\\|$)' -and $_.Extension -notin @('.pyc', '.pyo')
+    } | ForEach-Object {
+        $rel = $_.FullName.Substring($toolkitSrc.Length).TrimStart('\', '/')
+        $target = Join-Path $toolkitDst $rel
+        if ($_.PSIsContainer) {
+            New-Item -ItemType Directory -Force $target | Out-Null
+        } else {
+            New-Item -ItemType Directory -Force (Split-Path $target -Parent) | Out-Null
+            Copy-Item -Force $_.FullName $target
+        }
+    }
+}
+
 Write-Host "==> Build complete:" -ForegroundColor Green
 Get-ChildItem -Path $binServerDir, $binClientDir -Filter "*.exe" | Select-Object DirectoryName, Name, Length, LastWriteTime

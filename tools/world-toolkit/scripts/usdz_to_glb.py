@@ -1318,7 +1318,7 @@ class GLBBuilder:
     def to_glb_bytes(self, root_nodes: List[int]) -> bytes:
         self._pad4()
         gltf: Dict[str, Any] = {
-            "asset": {"version": "2.0", "generator": "VRMLanServer usdz_to_glb.py"},
+            "asset": {"version": "2.0", "generator": "GoXRealm usdz_to_glb.py"},
             "scene": 0,
             "scenes": [{"nodes": root_nodes}],
             "nodes": self.nodes,

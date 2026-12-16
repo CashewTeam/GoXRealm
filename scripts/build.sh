@@ -42,6 +42,15 @@ echo "==> Building bin/client/vrm-bot (Standalone AI Bot WebUI)..."
 go build -o "$BIN_CLIENT_DIR/vrm-bot" ./src/client/cmd/bot
 popd >/dev/null
 
+TOOLKIT_SRC="$ROOT_DIR/tools/world-toolkit"
+TOOLKIT_DST="$BIN_SERVER_DIR/world-toolkit"
+if [ -d "$TOOLKIT_SRC" ]; then
+  echo "==> Bundling world-toolkit into $TOOLKIT_DST..."
+  rm -rf "$TOOLKIT_DST"
+  mkdir -p "$TOOLKIT_DST"
+  tar -C "$TOOLKIT_SRC" --exclude=".venv" --exclude="__pycache__" --exclude=".pytest_cache" --exclude="*.pyc" --exclude="*.pyo" -cf - . | tar -C "$TOOLKIT_DST" -xf -
+fi
+
 package_macos_app() {
   local bin_path="$1"
   local app_dir="$2"

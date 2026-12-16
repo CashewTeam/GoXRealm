@@ -1,0 +1,5 @@
+# GoXRealm World Toolkit Python dependencies
+# Required for USD/USDZ -> Godot GLB conversion (usdz_to_glb.py)
+usd-core>=24.8
+numpy>=1.24
+Pillow>=10.0

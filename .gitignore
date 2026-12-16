@@ -30,9 +30,10 @@ node_modules/
 vrm-bot-bridge/bridge.log
 vrm-bot-bridge/.check.cjs
 
-# Python bytecode
+# Python bytecode & local venvs
 __pycache__/
 *.py[cod]
+.venv/
 
 # OS & Editor
 .DS_Store

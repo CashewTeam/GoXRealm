@@ -1,14 +1,15 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,7 +103,7 @@ type ServerApp struct {
 	roomFeedback            string
 	roomFeedbackErr         bool
 	coverBitmaps            map[string]cachedBitmap
-	spatialBundleCLI        string
+	worldToolkitDir         string
 	checkedShaderGraphPath  string
 	checkedShaderGraphCount int
 }
@@ -117,14 +118,63 @@ func NewServerApp(ctrl *ServerController) *ServerApp {
 	theme.Radius = 8
 
 	app := &ServerApp{
-		ctrl:             ctrl,
-		theme:            theme,
-		coverBitmaps:     make(map[string]cachedBitmap),
-		presetUSDZPaths:  detectSampleUSDZPaths(),
-		spatialBundleCLI: core.FindSpatialBundleCLI(),
+		ctrl:            ctrl,
+		theme:           theme,
+		coverBitmaps:    make(map[string]cachedBitmap),
+		presetUSDZPaths: detectSampleUSDZPaths(),
+		worldToolkitDir: resolveWorldToolkitDir(),
 	}
 	app.syncFormFromConfig(ctrl.Snapshot().Config)
 	return app
+}
+
+func resolveWorldToolkitDir() string {
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "world-toolkit"),
+			filepath.Join(exeDir, "..", "..", "tools", "world-toolkit"),
+		)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		dir := wd
+		for i := 0; i < 6; i++ {
+			candidates = append(candidates,
+				filepath.Join(dir, "world-toolkit"),
+				filepath.Join(dir, "tools", "world-toolkit"),
+				filepath.Join(dir, "bin", "server", "world-toolkit"),
+			)
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			return filepath.Clean(cand)
+		}
+	}
+	return ""
+}
+
+func openDirectoryInOS(dir string) error {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return fmt.Errorf("未找到 world-toolkit 目录")
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("explorer", clean)
+	case "darwin":
+		cmd = exec.Command("open", clean)
+	default:
+		cmd = exec.Command("xdg-open", clean)
+	}
+	return cmd.Start()
 }
 
 func detectSampleUSDZPaths() []string {
@@ -309,85 +359,21 @@ func (a *ServerApp) refreshShaderGraphHintAsync(path string) {
 	}(trimmed)
 }
 
-func (a *ServerApp) compileRoomUSDZToBundleAsync() {
-	srcPath := strings.TrimSpace(a.roomUSDZPath)
-	if srcPath == "" {
-		a.setRoomFeedback("请先选择一个本地 .usdz 文件", true)
+func (a *ServerApp) openWorldToolkitDir() {
+	dir := strings.TrimSpace(a.worldToolkitDir)
+	if dir == "" {
+		dir = resolveWorldToolkitDir()
+		a.worldToolkitDir = dir
+	}
+	if dir == "" {
+		a.setRoomFeedback("未找到 world-toolkit 目录（请检查服务端同级目录或 tools/world-toolkit）", true)
 		return
 	}
-	a.roomMu.Lock()
-	if a.roomSaving {
-		a.roomMu.Unlock()
+	if err := openDirectoryInOS(dir); err != nil {
+		a.setRoomFeedback(fmt.Sprintf("打开 world-toolkit 目录失败: %v", err), true)
 		return
 	}
-	a.roomSaving = true
-	a.roomFeedback = "正在调用 spatialbundle 编译 PICO AssetBundle（约 1 分钟）..."
-	a.roomFeedbackErr = false
-	a.roomMu.Unlock()
-	a.ctrl.notify()
-
-	go func(inPath string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		outBundle, sceneName, err := core.CompileUSDZToBundle(ctx, inPath, "")
-		a.roomMu.Lock()
-		a.roomSaving = false
-		if err != nil {
-			a.roomFeedback = err.Error()
-			a.roomFeedbackErr = true
-			a.roomMu.Unlock()
-			a.ctrl.notify()
-			return
-		}
-		a.roomUSDZPath = outBundle
-		a.roomWorldHash = ""
-		a.checkedShaderGraphPath = outBundle
-		a.checkedShaderGraphCount = 0
-		a.presetUSDZPaths = detectSampleUSDZPaths()
-		a.roomFeedback = fmt.Sprintf("编译完成，已切换为 %s（场景 %q，点击保存即可生效）", filepath.Base(outBundle), sceneName)
-		a.roomFeedbackErr = false
-		a.roomMu.Unlock()
-		a.ctrl.notify()
-	}(srcPath)
-}
-
-func (a *ServerApp) convertRoomUSDZToGLBAsync() {
-	srcPath := strings.TrimSpace(a.roomUSDZPath)
-	if srcPath == "" {
-		a.setRoomFeedback("请先选择一个本地 .usdz 模型文件", true)
-		return
-	}
-	a.roomMu.Lock()
-	if a.roomSaving {
-		a.roomMu.Unlock()
-		return
-	}
-	a.roomSaving = true
-	a.roomFeedback = "正在调用 usdz_to_glb.py 生成 Godot .glb，请稍候..."
-	a.roomFeedbackErr = false
-	a.roomMu.Unlock()
-	a.ctrl.notify()
-
-	go func(inPath string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		outGLB, err := core.EnsureGLBFromUSDZ(ctx, inPath, "")
-		a.roomMu.Lock()
-		a.roomSaving = false
-		if err != nil {
-			a.roomFeedback = err.Error()
-			a.roomFeedbackErr = true
-			a.roomMu.Unlock()
-			a.ctrl.notify()
-			return
-		}
-		a.roomGLBPath = outGLB
-		a.roomGlbHash = ""
-		a.roomFeedback = fmt.Sprintf("Godot .glb 生成完成: %s（点击保存即可生效）", filepath.Base(outGLB))
-		a.roomFeedbackErr = false
-		a.roomMu.Unlock()
-		a.ctrl.notify()
-	}(srcPath)
+	a.setRoomFeedback(fmt.Sprintf("已打开地图工具包目录: %s", dir), false)
 }
 
 func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
@@ -404,7 +390,7 @@ func (a *ServerApp) parseRoomForm() (core.PersistentRoomConfig, error) {
 	var rot [3]float32
 	if wt == protocol.WorldTypeUSD {
 		if usdzPath == "" && strings.TrimSpace(a.roomWorldHash) == "" {
-			return core.PersistentRoomConfig{}, fmt.Errorf("USD 世界房间必须选择一个本地 .usdz 或 .bundle 模型文件")
+			return core.PersistentRoomConfig{}, fmt.Errorf("自定义 3D 世界房间必须选择一个本地 .bundle / .usdz / .glb 模型文件")
 		}
 		var rErr error
 		if rot[0], rErr = parseRotDegField(a.roomRotX, "X"); rErr != nil {
@@ -937,16 +923,14 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 
 			ui.Column(c).Grow(1).Gap(8).Children(func() {
 				if protocol.RoomWorldType(a.roomWorldType) == protocol.WorldTypeUSD {
-					ui.Field(c, "世界模型路径 (.usdz / .usd / .bundle)", func() {
+					ui.Field(c, "世界模型路径 (.bundle / .usdz / .usd / .glb)", func() {
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.TextInput(c, &a.roomUSDZPath).Grow(1).Placeholder("选择本地 .usdz 或 .bundle 文件路径")
+							ui.TextInput(c, &a.roomUSDZPath).Grow(1).Placeholder("选择本地 .bundle / .usdz / .glb 文件路径")
 							if ui.Button(c, "选择模型...").Disabled(saving).Clicked() && !a.disableDialogs {
 								go a.pickUSDZFile()
 							}
-							if a.spatialBundleCLI != "" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(a.roomUSDZPath)), ".usdz") {
-								if ui.Button(c, "编译为 .bundle").Disabled(saving).Clicked() {
-									a.compileRoomUSDZToBundleAsync()
-								}
+							if ui.Button(c, "打开 world-toolkit 目录").Disabled(saving).Clicked() && !a.disableDialogs {
+								go a.openWorldToolkitDir()
 							}
 						})
 					})
@@ -969,7 +953,7 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 						})
 					}
 					if sgCount := a.shaderGraphHintFor(a.roomUSDZPath); sgCount > 0 {
-						ui.Text(c, fmt.Sprintf("检测到 %d 个 Spatial Editor ShaderGraph 材质，直接加载 .usdz 在 PICO 端会丢失材质，建议编译为 .bundle", sgCount)).FontSize(11).TextColor(colAmber)
+						ui.Text(c, fmt.Sprintf("检测到 %d 个 Spatial Editor ShaderGraph 材质，直接加载 .usdz 在 PICO 端会丢失材质，请使用 world-toolkit 编译为 .bundle", sgCount)).FontSize(11).TextColor(colAmber)
 					}
 					ui.Field(c, "Godot 配套模型 (.glb，可选，留空自动匹配同名 .glb)", func() {
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -977,13 +961,13 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 							if ui.Button(c, "选择 .glb...").Disabled(saving).Clicked() && !a.disableDialogs {
 								go a.pickGLBFile()
 							}
-							if srcLow := strings.ToLower(strings.TrimSpace(a.roomUSDZPath)); strings.HasSuffix(srcLow, ".usdz") || strings.HasSuffix(srcLow, ".usd") || strings.HasSuffix(srcLow, ".usdc") || strings.HasSuffix(srcLow, ".usda") {
-								if ui.Button(c, "生成 Godot .glb").Disabled(saving).Clicked() {
-									a.convertRoomUSDZToGLBAsync()
-								}
-							}
 						})
 					})
+					if strings.TrimSpace(a.roomUSDZPath) != "" && !core.IsGLBFile(a.roomUSDZPath) && strings.TrimSpace(a.roomGLBPath) == "" && strings.TrimSpace(a.roomGlbHash) == "" {
+						ui.Text(c, "未匹配到同名 .glb（Godot 桌面端需配套 .glb），可使用 world-toolkit 中的 AI 工具包一键转换").FontSize(11).TextColor(colMuted)
+					} else if core.IsGLBFile(a.roomUSDZPath) {
+						ui.Text(c, "当前主模型为 .glb（仅 Godot 端可渲染；如需同时支持 PICO 端，请用 world-toolkit 生成 .bundle/.usdz）").FontSize(11).TextColor(colMuted)
+					}
 					ui.Field(c, "绕世界原点旋转矫正 (度 °)", func() {
 						ui.Column(c).FillWidth().Gap(6).Children(func() {
 							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -1079,10 +1063,10 @@ func (a *ServerApp) pickUSDZFile() {
 		defaultPath = filepath.Dir(a.presetUSDZPaths[0])
 	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择世界模型 (.usdz / .bundle)",
+		Title:       "选择世界模型 (.bundle / .usdz / .glb)",
 		DefaultPath: defaultPath,
 		Filters: []mygo.FileFilter{
-			{Name: "USDZ / PICO AssetBundle 世界模型", Extensions: []string{"bundle", "usdz", "usd", "usdc", "usda"}},
+			{Name: "3D 世界模型 (.bundle / .usdz / .usd / .glb)", Extensions: []string{"bundle", "usdz", "usd", "usdc", "usda", "glb", "gltf"}},
 		},
 	})
 	if err != nil || len(paths) == 0 {

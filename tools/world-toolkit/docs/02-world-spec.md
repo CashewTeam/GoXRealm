@@ -1,0 +1,87 @@
+# 02. GoXRealm 地图规范与服务端加载规则
+
+在制作或转换 GoXRealm 地图时，请遵循本规范以确保 **PICO XR 端** 与 **Godot 桌面 / PCVR 端** 表现一致。
+
+---
+
+## 一、双端文件格式与配对规则
+
+GoXRealm 服务端支持以下 3D 世界文件格式（纯加载，不做运行时转换）：
+
+| 文件后缀 | 适用客户端 | 说明 |
+|---|---|---|
+| `.bundle` | **PICO 端（强烈推荐）** | PICO Spatial Editor / `spatialbundle` 预编译产物，完整支持 MaterialX / `SHADER_GRAPH` 材质与纹理压缩 |
+| `.usdz` / `.usd` / `.usdc` / `.usda` | **PICO 端（标准 PBR）** | 仅含标准 `UsdPreviewSurface` 材质的 USDZ 可被 PICO 直接加载；若包含 `SHADER_GRAPH` 则必须编译为 `.bundle` |
+| `.glb` / `.gltf` | **Godot 端（桌面 & PCVR）** | Godot 端优先下载房间关联的 `worldGlbHash`（`.glb`）；服务端也可在仅用 Godot 端时直接将 `.glb` 选作主世界文件 |
+
+### 自动配对规则（核心）
+在服务端房间设置中选择主世界文件 `<MapName>.bundle`（或 `<MapName>.usdz`）且「Godot 配套模型 (.glb)」留空时，服务端会自动查找**同目录下的同名 `<MapName>.glb`**：
+```text
+D:\Worlds\SunsetCafe\
+├── SunsetCafe.bundle    # 主文件（供 PICO 端加载）
+└── SunsetCafe.glb       # 同名配套文件（服务端自动发现并分发给 Godot 端）
+```
+- **仅 Godot 端房间**：可直接把 `SunsetCafe.glb` 填入主世界模型路径，服务端会自动将其同时索引为主资产与 Godot GLB（不会重复加密存储两份）。
+
+---
+
+## 二、坐标系、比例与出生点规范
+
+1. **单位**：严格使用 **米制（1 单位 = 1 米）**。
+   - 室内层高通常在 `2.6m ~ 5.0m`；单间大厅长宽建议 `8m ~ 40m`。
+   - 避免导出成厘米/毫米（例如人物 1.65m 站在 300m 高的“房间”里，或房间缩小成 0.03m）。
+2. **坐标轴**：**右手坐标系 Y-Up**（`+Y` 向上）。
+   - 若第三方模型是 Z-Up 导致场景躺倒，优先在导出阶段勾选 Y-Up 修正；如已产出 `.bundle`/`.glb` 不便重导，也可在服务端房间配置中使用 `worldRotationDeg`（如 `[-90, 0, 0]`）做原点旋转矫正。
+3. **原点与活动/座位区**：
+   - 玩家默认出生在世界原点 `(0, 0, 0)` 附近：
+     - **Round 圆环布局**：默认半径 `1.125m ~ 3.5m`，共 7 个围坐位 + 正北焦点位。
+     - **Side by side 并排布局**：沿 X 轴每隔 `0.96m` 排布。
+   - **最佳实践**：确保原点 `(0, 0, 0)` 处地面高度贴近 `Y = 0.0`，并在半径 `≥ 2.5m`、高度 `≥ 2.2m` 范围内留出开阔平坦的站立/落座空间，不要把柱子、桌子或墙体正放在 `(0, 0, 0)` 上。
+4. **碰撞与落脚面**：
+   - Godot 端会为加载的 `.glb` 静态网格自动生成 Jolt 物理碰撞体（`StaticBody3D` / 三角网格碰撞），因此请确保地板、楼梯、地面有实体闭合几何体，避免缺失地板面导致掉出地图（若发生极端坠落，客户端兜底安全面会接住玩家）。
+
+---
+
+## 三、体积、性能与材质建议
+
+- **服务端单文件上限**：默认 `2 GiB`（超过将被拒绝索引）。
+- **推荐体积**：单个 `.bundle` / `.glb` 控制在 **`15 MB ~ 150 MB`** 以内，局域网首次进房几秒即可完成下载并写入客户端本地缓存（后续按内容哈希秒开）。
+- **场景面数（三角面预算）**：**推荐控制在 5 万面（50,000 三角面）以内，不建议超过 10 万面（100,000 三角面）**。过高面数会导致 PICO 一体机掉帧，并显著增加 Godot 端 Jolt 静态碰撞网格的生成耗时与内存占用（`inspect_world.py` 会自动统计 GLB 三角面数并在超限时告警）。
+- **贴图分辨率**：推荐 `--max-tex 2048`（移动端/轻量化场景可用 `--max-tex 1024`），避免单张 8K 无压缩 PNG 导致显存暴涨。
+- **材质规范**：
+  - 跨端最稳妥材质：**金属度-粗糙度 PBR**（Blender `Principled BSDF` -> glTF PBR / `UsdPreviewSurface`）。
+  - 含烘焙光照贴图（Lightmap）的 Spatial Editor / Reality Composer Pro `.usdz`（双 UV `st` + `UV1` + `SHADER_GRAPH`）已由 `usdz_to_glb.py` 支持自动烘焙为 Godot `.glb` 贴图，同时 PICO 端使用 `usd_to_bundle.py` 编译的 `.bundle`。
+
+---
+
+## 四、服务端 `rooms.json` 配置参考
+
+当使用无头服务端（`vrm-server`）或让 AI 助手直接写入持久化房间配置时，`rooms.json` 单条房间结构如下（`build_world.py` 也会在 `world_report.json` 中自动生成对应模板）：
+
+```json
+{
+  "version": 1,
+  "rooms": [
+    {
+      "roomId": 1,
+      "name": "SunsetCafe",
+      "maxPlayers": 7,
+      "layoutType": 0,
+      "roundRadius": 1.5,
+      "worldType": 2,
+      "usdzPath": "D:\\Worlds\\SunsetCafe\\SunsetCafe.bundle",
+      "glbPath": "D:\\Worlds\\SunsetCafe\\SunsetCafe.glb",
+      "worldRotationDeg": [0, 0, 0],
+      "coverPath": ""
+    }
+  ]
+}
+```
+
+关键字段说明：
+- `worldType`: `0` = 默认世界，`1` = XR 扫描空间，`2` = 自定义 3D 世界（USD/Bundle/GLB）。
+- `layoutType`: `0` = Round 圆环，`1` = Side by side 平行并排。
+- `usdzPath`: 主世界文件路径（支持 `.bundle` / `.usdz` / `.usd` / `.glb`）。
+- `glbPath`: 可选；留空时服务端会自动匹配 `usdzPath` 同目录同名 `.glb`。
+- `worldRotationDeg`: `[rx, ry, rz]` 绕原点旋转矫正角度（单位：度，范围 `-360 ~ 360`）。
+- 修改 `rooms.json` 后重启服务端生效（或通过 `vrm-server-ui` 界面新建/编辑房间实时生效）。

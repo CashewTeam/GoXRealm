@@ -566,3 +566,35 @@ func TestCompanionGLBAutoDiscoveryAndPersistenceReload(t *testing.T) {
 		t.Fatalf("reloaded server room mismatch (ok=%v): %+v (want glb=%s asset=%s)", ok, found, updated.WorldGlbHash, updated.WorldAssetHash)
 	}
 }
+
+func TestStandaloneGLBPrimaryWorldRoom(t *testing.T) {
+	tmp := t.TempDir()
+	glbPath := filepath.Join(tmp, "Cafe.glb")
+	glbPayload := append([]byte("glTF\x02\x00\x00\x00"), bytes.Repeat([]byte("BIN-GLB-PRIMARY-"), 256)...)
+	if err := os.WriteFile(glbPath, glbPayload, 0o644); err != nil {
+		t.Fatalf("write glb: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	cfg.RoomsConfigPath = filepath.Join(tmp, "rooms.json")
+	cfg.EnableUSDWorlds = true
+
+	srv := NewServer(cfg)
+	created, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:      "Cafe GLB Only",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  glbPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom(glb primary): %v", err)
+	}
+	if created.WorldAssetKind != WorldAssetKindGLB || created.WorldAssetName != "Cafe.glb" {
+		t.Fatalf("unexpected primary GLB room info: %+v", created)
+	}
+	if created.WorldAssetHash == "" || created.WorldGlbHash != created.WorldAssetHash {
+		t.Fatalf("expected primary GLB to populate matching WorldAssetHash & WorldGlbHash, got asset=%q glb=%q", created.WorldAssetHash, created.WorldGlbHash)
+	}
+}
