@@ -51,6 +51,15 @@ D:\Worlds\SunsetCafe\
 - **材质规范**：
   - 跨端最稳妥材质：**金属度-粗糙度 PBR**（Blender `Principled BSDF` -> glTF PBR / `UsdPreviewSurface`）。
   - 含烘焙光照贴图（Lightmap）的 Spatial Editor / Reality Composer Pro `.usdz`（双 UV `st` + `UV1` + `SHADER_GRAPH`）已由 `usdz_to_glb.py` 支持自动烘焙为 Godot `.glb` 贴图，同时 PICO 端使用 `usd_to_bundle.py` 编译的 `.bundle`。
+- **天空球与 IBL 环境光规范（双端自动染色）**：
+  - 为了让 USD 世界内的场景模型与 VRM 角色（含 Cel / PBR 材质）获得与天空球一致的环境光颜色与反射，请遵循以下 2:1 等距柱状投影全景贴图命名规范：
+    1. **首选标准文件名（不区分大小写，可放任意子目录）**：`env_ibl.(exr|hdr|png|jpg)`、`sky_ibl.(exr|hdr|png|jpg)` 或 `world_env.(exr|hdr|png|jpg)`（优先推荐 `.exr` / `.hdr`）。
+    2. **自动兜底识别**：若未提供标准文件名，编译工具与客户端会自动识别包内天空球贴图（如 `Sky_HDRI.exr`、`Sky_*.png` 等，自动排除玻璃/云层/法线/光照贴图）。
+  - **PICO 端读取机制**：
+    - `.bundle`：`usd_to_bundle.py` / `build_world.py` 编译时会自动将上述天空贴图以 PICO IBL 立方体贴图格式（`textureShape=2, mipmapMode=1`）内嵌到包内 `/textures/env_ibl.<ext>`（也可用 `--env-map <path>` 手动指定）；PICO 端加载 `.bundle` 时直接通过 `AssetBundle.loadTextureResource("/textures/env_ibl.*")` 挂载到 `StageEnvironmentLightingComponent`，零运行时烘焙耗时。
+    - `.usdz`：PICO 端直接从 `.usdz` ZIP 内提取约定天空贴图，通过 `TextureResource.load(..., ImageBasedLightingGenerationOption)` 生成 IBL 并挂载到 `StageEnvironmentLightingComponent`。
+  - **Godot 端读取机制**：
+    - 加载 `.glb` 时自动从天空球材质（`m_sky` / `Sky` / `Sky_Dome` 等）提取自发光/基础贴图，写入 `WorldEnvironment` 的 `PanoramaSkyMaterial`（启用天空环境光与反射）。
 
 ---
 

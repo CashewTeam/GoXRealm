@@ -24,7 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from usd_to_bundle import inspect_bundle_scenes, is_spatial_bundle_file
+from usd_to_bundle import find_env_ibl_in_usdz, inspect_bundle_env_ibl, inspect_bundle_scenes, is_spatial_bundle_file
 
 
 MAX_SERVER_WORLD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
@@ -239,12 +239,16 @@ def inspect_world(path: str) -> Dict[str, Any]:
         scenes = inspect_bundle_scenes(abs_path)
         details["scenes"] = scenes
         details["primary_scene"] = scenes[0] if scenes else p.stem
+        details["env_ibl"] = inspect_bundle_env_ibl(abs_path)
         if not scenes:
             warnings.append("未能从 AssetInfo.json 解析出主场景名（将回退使用文件名作为场景名）")
     elif ext in (".usdz", ".usd", ".usda", ".usdc"):
         kind = "usdz"
         sg_count = detect_usdz_shader_graph(abs_path) if ext == ".usdz" else 0
         details["shader_graph_materials"] = sg_count
+        if ext == ".usdz":
+            found_ibl = find_env_ibl_in_usdz(abs_path)
+            details["env_ibl"] = found_ibl[0] if found_ibl else ""
         if sg_count > 0:
             warnings.append(
                 f"检测到 {sg_count} 个 Spatial Editor ShaderGraph 材质，PICO 端直接加载 .usdz 会丢失材质，请运行 usd_to_bundle.py 或 build_world.py 编译为 .bundle"

@@ -28,6 +28,199 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 SUPPORTED_USD_EXTS = {".usdz", ".usd", ".usda", ".usdc"}
+ENV_IBL_EXT_PRIORITY = {".exr": 5, ".hdr": 4, ".ktx": 3, ".png": 2, ".jpg": 1, ".jpeg": 1}
+ENV_IBL_EXACT_STEMS = ("env_ibl", "sky_ibl", "world_env")
+ENV_IBL_FALLBACK_KEYWORDS = ("sky_hdri", "skybox", "skydome", "sky_dome", "sky_")
+ENV_IBL_EXCLUDE_KEYWORDS = (
+    "glass",
+    "window",
+    "cloud",
+    "normal",
+    "rough",
+    "metal",
+    "mask",
+    "alpha",
+    "backgroundgradient",
+    "lightmap",
+    "ao",
+)
+
+
+def _score_env_ibl_candidate(entry_name: str, has_cubemap_picometa: bool = False) -> int:
+    """Return >0 priority score if entry_name looks like a skybox/IBL environment texture."""
+    norm = entry_name.replace("\\", "/").strip()
+    low = norm.lower()
+    if low.endswith(".picometa") or "/." in low or low.startswith("."):
+        return 0
+    ext = Path(low).suffix
+    ext_rank = ENV_IBL_EXT_PRIORITY.get(ext, 0)
+    if ext_rank <= 0:
+        return 0
+    stem = Path(low).stem
+    if stem in ENV_IBL_EXACT_STEMS:
+        return 1000 + ext_rank * 10 + (50 if has_cubemap_picometa else 0)
+    if any(ex in low for ex in ENV_IBL_EXCLUDE_KEYWORDS):
+        return 0
+    if stem == "sky" or any(kw in stem for kw in ENV_IBL_FALLBACK_KEYWORDS):
+        dup_penalty = -5 if re.search(r"_\d+$", stem) else 0
+        return 200 + ext_rank * 10 + (80 if has_cubemap_picometa else 0) + dup_penalty
+    return 0
+
+
+def _build_ibl_picometa(source_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {
+        "authoredConfig": True,
+        "authoredConfig__origin": False,
+        "textureConverter": {
+            "anisotropy": 1,
+            "anisotropy__origin": 1,
+            "col": 1,
+            "col__origin": 1,
+            "compressionQuality": 0,
+            "compressionQuality__origin": 0,
+            "cubemapMode": 0,
+            "cubemapMode__origin": 0,
+            "externalMipmapOffsets": [],
+            "externalMipmapOffsets__origin": None,
+            "externalMipmapSizes": [],
+            "externalMipmapSizes__origin": None,
+            "generateMipmap": True,
+            "generateMipmap__origin": True,
+            "maxSize": 128,
+            "maxSize__origin": 1024,
+            "mipmapFilter": 1,
+            "mipmapFilter__origin": 1,
+            "mipmapMode": 1,
+            "mipmapMode__origin": 0,
+            "resizeFilter": 2,
+            "resizeFilter__origin": 2,
+            "row": 1,
+            "row__origin": 1,
+            "samplesPerPixel": 256,
+            "samplesPerPixel__origin": 1024,
+            "sharpPercentSlope": 20,
+            "sharpPercentSlope__origin": 20,
+            "sharpPercentStart": 50,
+            "sharpPercentStart__origin": 50,
+            "sharpRadius": 1,
+            "sharpRadius__origin": 1,
+            "sharpThreshold": 2,
+            "sharpThreshold__origin": 2,
+            "sharpnessLevel": 0,
+            "sharpnessLevel__origin": 0,
+            "sourceColorSpace": 17,
+            "sourceColorSpace__origin": 17,
+            "targetColorSpace": 273,
+            "targetColorSpace__origin": 273,
+            "textureFilterMode": 3,
+            "textureFilterMode__origin": 3,
+            "textureFormat": 29,
+            "textureFormat__origin": 30,
+            "textureShape": 2,
+            "textureShape__origin": 0,
+            "textureType": 0,
+            "textureType__origin": 0,
+            "textureWrapMode": 1,
+            "textureWrapMode__origin": 1,
+            "useExternalMipmapData": False,
+            "useExternalMipmapData__origin": False,
+            "yFlip": False,
+            "yFlip__origin": False,
+        },
+    }
+    if isinstance(source_meta, dict):
+        src_tc = source_meta.get("textureConverter")
+        if isinstance(src_tc, dict):
+            tc = meta["textureConverter"]
+            for k in ("sourceColorSpace", "targetColorSpace", "yFlip"):
+                if k in src_tc:
+                    tc[k] = src_tc[k]
+    return meta
+
+
+def find_env_ibl_in_usdz(usdz_path: str) -> Optional[Tuple[str, bytes, Optional[Dict[str, Any]]]]:
+    """Find and read the highest-priority skybox/IBL texture inside a .usdz ZIP."""
+    try:
+        with zipfile.ZipFile(usdz_path, "r") as zf:
+            names = [info.filename for info in zf.infolist() if info.file_size > 0]
+            name_set = set(names)
+            best_score = 0
+            best_name: Optional[str] = None
+            best_meta: Optional[Dict[str, Any]] = None
+            for nm in names:
+                meta_obj: Optional[Dict[str, Any]] = None
+                has_cubemap = False
+                meta_name = nm + ".picometa"
+                if meta_name in name_set:
+                    try:
+                        meta_obj = json.loads(zf.read(meta_name).decode("utf-8", "replace"))
+                        tc = meta_obj.get("textureConverter") if isinstance(meta_obj, dict) else None
+                        has_cubemap = isinstance(tc, dict) and tc.get("textureShape") == 2
+                    except Exception:
+                        meta_obj = None
+                sc = _score_env_ibl_candidate(nm, has_cubemap_picometa=has_cubemap)
+                if sc > best_score:
+                    best_score = sc
+                    best_name = nm
+                    best_meta = meta_obj
+            if best_name is None:
+                return None
+            return best_name, zf.read(best_name), best_meta
+    except Exception:
+        return None
+
+
+def find_env_ibl_in_dir(dir_path: str) -> Optional[str]:
+    """Find the highest-priority skybox/IBL texture file in a directory (depth <= 2)."""
+    root = Path(dir_path)
+    if not root.is_dir():
+        return None
+    best_score = 0
+    best_file: Optional[str] = None
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        try:
+            rel = p.relative_to(root)
+            if len(rel.parts) > 3:
+                continue
+        except ValueError:
+            continue
+        sc = _score_env_ibl_candidate(str(rel))
+        if sc > best_score:
+            best_score = sc
+            best_file = str(p)
+    return best_file
+
+
+def inspect_bundle_env_ibl(bundle_path: str) -> str:
+    """Return the embedded /textures/env_ibl.* path inside a compiled .bundle, if present."""
+    raw: bytes = b""
+    try:
+        with zipfile.ZipFile(bundle_path, "r") as zf:
+            if "AssetInfo.json" in zf.namelist():
+                try:
+                    raw = zf.read("AssetInfo.json")
+                except Exception:
+                    raw = b""
+    except Exception:
+        return ""
+    if not raw:
+        tar_bin = shutil.which("tar")
+        if tar_bin:
+            try:
+                proc = subprocess.run([tar_bin, "-xOf", bundle_path, "AssetInfo.json"], capture_output=True, timeout=15)
+                if proc.returncode == 0:
+                    raw = proc.stdout
+            except Exception:
+                raw = b""
+    if not raw:
+        return ""
+    for m in re.finditer(rb"(/textures/(?:env_ibl|sky_ibl|world_env)\.(?:exr|hdr|ktx|png|jpe?g))", raw, re.IGNORECASE):
+        cand = m.group(1).decode("ascii", "ignore")
+        if not cand.lower().endswith(".raw"):
+            return cand
+    return ""
 
 
 def _is_ascii(text: str) -> bool:
@@ -238,6 +431,7 @@ def compile_usd_to_bundle(
     output_path: Optional[str] = None,
     compress_textures: bool = True,
     timeout_sec: int = 300,
+    env_map_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.time()
     cli = find_spatialbundle_cli()
@@ -266,6 +460,41 @@ def compile_usd_to_bundle(
         staged_in = os.path.join(in_dir, f"{ascii_stem}{ext}")
         shutil.copy2(src, staged_in)
 
+        # Resolve optional skybox/IBL texture to prefilter natively into the .bundle
+        tex_dir: Optional[str] = None
+        env_ibl_source: str = ""
+        staged_env_ext: str = ""
+        staged_env_bytes: Optional[bytes] = None
+        staged_env_meta: Optional[Dict[str, Any]] = None
+
+        if env_map_path and os.path.isfile(env_map_path):
+            env_ibl_source = os.path.abspath(env_map_path)
+            staged_env_ext = Path(env_map_path).suffix.lower() or ".png"
+            staged_env_bytes = Path(env_map_path).read_bytes()
+        elif ext == ".usdz":
+            found = find_env_ibl_in_usdz(src)
+            if found is not None:
+                env_ibl_source, staged_env_bytes, staged_env_meta = found
+                staged_env_ext = Path(env_ibl_source).suffix.lower() or ".png"
+        else:
+            found_file = find_env_ibl_in_dir(os.path.dirname(src))
+            if found_file:
+                env_ibl_source = found_file
+                staged_env_ext = Path(found_file).suffix.lower() or ".png"
+                staged_env_bytes = Path(found_file).read_bytes()
+
+        if staged_env_bytes and staged_env_ext in ENV_IBL_EXT_PRIORITY:
+            tex_dir = os.path.join(stage_dir, "tex")
+            os.makedirs(tex_dir, exist_ok=True)
+            norm_ext = ".jpg" if staged_env_ext == ".jpeg" else staged_env_ext
+            staged_tex = os.path.join(tex_dir, f"env_ibl{norm_ext}")
+            Path(staged_tex).write_bytes(staged_env_bytes)
+            if norm_ext != ".ktx":
+                meta_out = _build_ibl_picometa(staged_env_meta)
+                Path(staged_tex + ".picometa").write_text(
+                    json.dumps(meta_out, indent=2) + "\n", encoding="utf-8"
+                )
+
         tmp_out = os.path.join(stage_dir, f"{ascii_stem}.bundle")
         cmd = [
             cli,
@@ -278,6 +507,8 @@ def compile_usd_to_bundle(
             fmt_arg,
             "--override-output",
         ]
+        if tex_dir:
+            cmd.extend(["--texture-dir", tex_dir])
         if compress_textures:
             cmd.append("--compress-textures")
 
@@ -298,6 +529,7 @@ def compile_usd_to_bundle(
 
         scenes = inspect_bundle_scenes(tmp_out)
         primary_scene = scenes[0] if scenes else ascii_stem
+        env_ibl_asset = inspect_bundle_env_ibl(tmp_out)
 
         os.makedirs(os.path.dirname(out_target), exist_ok=True)
         out_tmp = out_target + ".tmp"
@@ -311,6 +543,8 @@ def compile_usd_to_bundle(
             "bytes": os.path.getsize(out_target),
             "primary_scene": primary_scene,
             "scenes": scenes,
+            "env_ibl": env_ibl_asset,
+            "env_ibl_source": env_ibl_source,
             "spatialbundle_cli": cli,
             "elapsed_sec": round(time.time() - t0, 2),
         }
@@ -372,6 +606,7 @@ def main() -> int:
     parser.add_argument("--project", help="Package an existing PICO Spatial Editor .spatialproject via pico-cli")
     parser.add_argument("--bundle-name", help="Bundle base name when using --project")
     parser.add_argument("--no-compress-textures", action="store_true", help="Disable --compress-textures on spatialbundle")
+    parser.add_argument("--env-map", help="Optional 2:1 equirectangular sky/IBL texture (.exr/.hdr/.png/.jpg/.ktx) to embed as /textures/env_ibl.*")
     parser.add_argument("--timeout", type=int, default=300, help="Compile timeout in seconds (default 300)")
     parser.add_argument("--json", action="store_true", help="Print structured JSON output")
     args = parser.parse_args()
@@ -389,6 +624,7 @@ def main() -> int:
                 args.output,
                 compress_textures=not args.no_compress_textures,
                 timeout_sec=args.timeout,
+                env_map_path=args.env_map,
             )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))

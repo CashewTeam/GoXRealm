@@ -93,6 +93,7 @@ def build_world(
     scale: float = 1.0,
     keep_source: bool = False,
     source_usd: Optional[str] = None,
+    env_map: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.time()
     src = os.path.abspath(input_path)
@@ -207,7 +208,7 @@ def build_world(
             sb_cli = find_spatialbundle_cli()
             if sb_cli:
                 out_bundle = str(dest_dir / f"{world_name}.bundle")
-                b_res = compile_usd_to_bundle(usd_for_pipeline, out_bundle)
+                b_res = compile_usd_to_bundle(usd_for_pipeline, out_bundle, env_map_path=env_map)
                 outputs["bundle"] = b_res["output"]
                 steps.append({"step": "usd_to_bundle", "result": b_res})
             else:
@@ -291,6 +292,7 @@ def main() -> int:
     parser.add_argument("--max-tex", type=int, default=2048, help="Max texture dimension for Godot GLB (default: 2048)")
     parser.add_argument("--scale", type=float, default=1.0, help="Uniform scale multiplier when exporting via Blender (default: 1.0)")
     parser.add_argument("--source-usd", help="Original .usdz/.usd path when input is .bundle or .spatialproject")
+    parser.add_argument("--env-map", help="Optional 2:1 equirectangular sky/IBL texture to prefilter into .bundle")
     parser.add_argument("--keep-source", action="store_true", help="Also keep a copy of source .usdz in output dir")
     parser.add_argument("--json", action="store_true", help="Print structured JSON output")
     args = parser.parse_args()
@@ -305,6 +307,7 @@ def main() -> int:
             scale=args.scale,
             keep_source=args.keep_source,
             source_usd=args.source_usd,
+            env_map=args.env_map,
         )
         if args.json:
             print(json.dumps(rep, ensure_ascii=False, indent=2))
