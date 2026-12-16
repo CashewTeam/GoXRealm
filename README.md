@@ -90,7 +90,7 @@
 工具包内置标准 Agent 操作手册 [`AGENTS.md`](tools/world-toolkit/AGENTS.md) 与 Skill [`SKILL.md`](tools/world-toolkit/SKILL.md)（`goxrealm-world-toolkit`）。用 **Antigravity / Claude Code / Cursor / Codex** 等任意 AI 助手打开 `tools/world-toolkit/`，直接发送需求即可：
 - **一键装环境**：让 AI 阅读 `AGENTS.md` 和 `docs/01-env-setup.md`，自动体检并安装 Python 转换环境（`usd-core`）及官方 `@picoxr/pico-cli` / PICO Spatial Editor。
 - **已有模型转双端世界**：支持将 `.usdz` / `.usd` / `.fbx` / `.obj` / `.blend` / `.glb` 自动转换为 PICO `.bundle` + 同名 Godot `.glb`。
-- **AI 配合 Blender 从零建图**：按 `docs/02-world-spec.md`（米制单位、Y-Up、原点留出座位活动区、面数预算控制）自动生成室内外场景并导出双端产物。
+- **AI 配合 Blender 从零建图**：按 `docs/02-world-spec.md`（米制单位、Y-Up、网格物体与贴图使用英文命名、原点留出座位活动区、面数预算控制）自动生成室内外场景并导出双端产物。
 - **仅给 PC 端用**：支持 `--target godot` 仅导出或质检 `.glb`。
 
 ### 命令行手动使用示例

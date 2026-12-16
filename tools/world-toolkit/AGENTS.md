@@ -32,7 +32,7 @@ python scripts/check_env.py --json
 ### Step 3 — 地图制作或源文件预处理（按输入形态分支）
 详细决策树见 `docs/03-authoring-and-convert.md`，世界尺寸与坐标规范见 `docs/02-world-spec.md`：
 - **用户已有 `.usdz/.usd/.bundle/.glb`**：直接进入 Step 4。
-- **用户提供 `.blend/.fbx/.obj`**：优先确认单位为米（1 unit = 1m）、Y-Up、**场景面数推荐 ≤ 5 万面（不建议超过 10 万面）**、出生区 `(0, 0, 0)` 附近地面高度在 `Y = 0` 且半径 `2m~3.5m` 内无遮挡碰撞，然后可直接交由 `build_world.py`（自动调用 `blender_export_world.py`）处理。
+- **用户提供 `.blend/.fbx/.obj`**：优先确认单位为米（1 unit = 1m）、Y-Up、**所有网格物体（Mesh / Node）与贴图均使用英文命名**、**场景面数推荐 ≤ 5 万面（不建议超过 10 万面）**、出生区 `(0, 0, 0)` 附近地面高度在 `Y = 0` 且半径 `2m~3.5m` 内无遮挡碰撞，然后可直接交由 `build_world.py`（自动调用 `blender_export_world.py`）处理。
 - **用户希望 AI 从零创作地图**：
   - 可用 **Blender MCP** 或编写 headless Blender Python 脚本在 Blender 中建模/摆场、打包贴图后保存 `.blend` 或导出 `.glb` + `.usdz`；
   - 也可使用 `pico-cli editor start` / `pico-cli editor bootstrap` 接入 PICO Spatial Editor 制作空间场景，再执行 `build_world.py`。
@@ -66,6 +66,6 @@ python scripts/usdz_to_glb.py <input.usdz> <output.glb> --max-tex 2048
 
 ## 硬性约束与注意事项
 1. **双端命名绑定**：服务端自动发现 Godot 配套模型的规则是**同目录、同名不同后缀**（如 `Cafe.bundle` 自动匹配 `Cafe.glb`）。请保持主文件与 `.glb` 位于同一目录且文件名主干一致。
-2. **ASCII 文件名建议**：`usd_to_bundle.py` 已内置纯 ASCII 临时 staging 目录绕过 Windows 中文路径崩溃，但仍建议最终地图主文件名使用英文/数字/下划线（如 `SunsetCafe.bundle`、`SunsetCafe.glb`），便于 PICO 主场景名解析与跨平台同步。
+2. **英文（ASCII）命名要求（网格物体、贴图与文件名）**：场景内的**所有网格物体（Mesh / Object / Node / Prim）、材质名与贴图文件名/资源名必须使用英文**（仅限 ASCII 字母、数字、下划线 `_`），严禁使用中文或特殊符号，避免 USD / `spatialbundle` / glTF 解析异常或贴图丢失；最终地图主文件名也应使用英文（如 `SunsetCafe.bundle`、`SunsetCafe.glb`），便于 PICO 主场景名解析与跨平台同步。
 3. **ShaderGraph 必须编 `.bundle`**：若 `inspect_world.py` 报 `shader_graph_materials > 0`，PICO 端直接加载 `.usdz` 会丢失材质，必须编译为 `.bundle`。
 4. **切勿直接修改独立服务端 Go 源码来内嵌转换器**：所有格式转换、材质烘焙与环境安装均保持在 `world-toolkit/` 中独立演进。
