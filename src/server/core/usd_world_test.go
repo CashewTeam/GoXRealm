@@ -598,3 +598,125 @@ func TestStandaloneGLBPrimaryWorldRoom(t *testing.T) {
 		t.Fatalf("expected primary GLB to populate matching WorldAssetHash & WorldGlbHash, got asset=%q glb=%q", created.WorldAssetHash, created.WorldGlbHash)
 	}
 }
+
+func TestUSDWorldLockedAgainstPlayerUpdates(t *testing.T) {
+	tmp := t.TempDir()
+	usdzPath := filepath.Join(tmp, "LockedHall.usdz")
+	writeTestUSDZ(t, usdzPath, 64*1024)
+
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	cfg.RoomsConfigPath = filepath.Join(tmp, "rooms.json")
+	cfg.EnableUSDWorlds = true
+	cfg.AdminUUIDs = []string{"00000000-0000-4000-8000-0000000000aa"}
+
+	srv := NewServer(cfg)
+
+	// Clients must not be able to create USD rooms via CreateRoomWithOptions even on standalone server.
+	wtUSD := protocol.WorldTypeUSD
+	if _, err := srv.CreateRoomWithOptions("ClientUSD", 4, nil, &wtUSD); !errors.Is(err, ErrUSDWorldLocked) {
+		t.Fatalf("expected ErrUSDWorldLocked from CreateRoomWithOptions, got %v", err)
+	}
+
+	usdRoom, err := srv.CreatePersistentRoom(PersistentRoomConfig{
+		Name:      "Locked USD Hall",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom: %v", err)
+	}
+
+	xrAdminSender := &mockSender{}
+	xrAdmin, _, err := srv.RegisterPlayer(protocol.HelloData{
+		ProtocolVersion: protocol.ProtocolVersion,
+		UUID:            "00000000-0000-4000-8000-0000000000aa",
+		Name:            "XRAdmin",
+		ClientType:      protocol.ClientTypeXR,
+		RoomID:          usdRoom.RoomID,
+	}, xrAdminSender)
+	if err != nil {
+		t.Fatalf("register xr admin: %v", err)
+	}
+
+	expectLocked := func(name string, req protocol.RoomWorldUpdateRequest) {
+		t.Helper()
+		clearTexts(xrAdminSender)
+		raw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 1, req)
+		srv.HandleTextMessage(xrAdmin.ID, raw)
+		env := decodeLastEnvelope(t, xrAdminSender)
+		if env.Type != protocol.TypeError {
+			t.Fatalf("%s: expected error envelope, got %s", name, env.Type)
+		}
+		var errData protocol.ErrorData
+		_ = json.Unmarshal(env.Data, &errData)
+		if errData.Code != "WORLD_TYPE_LOCKED" {
+			t.Fatalf("%s: expected WORLD_TYPE_LOCKED, got %+v", name, errData)
+		}
+	}
+
+	// 1. Inside a USD room, every room_world_update action must be rejected and preserve USD state.
+	expectLocked("usd->default", protocol.RoomWorldUpdateRequest{
+		Action:    protocol.RoomWorldActionSetType,
+		WorldType: protocol.WorldTypeDefault,
+	})
+	expectLocked("usd->xr", protocol.RoomWorldUpdateRequest{
+		Action:    protocol.RoomWorldActionSetType,
+		WorldType: protocol.WorldTypeXR,
+	})
+	expectLocked("usd->usd", protocol.RoomWorldUpdateRequest{
+		Action:         protocol.RoomWorldActionSetType,
+		WorldType:      protocol.WorldTypeUSD,
+		WorldAssetHash: usdRoom.WorldAssetHash,
+	})
+	expectLocked("usd takeover", protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+	})
+	expectLocked("usd release", protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionRelease,
+	})
+	expectLocked("usd reset_origin", protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionResetOrigin,
+	})
+
+	info, ok := srv.GetRoomInfo(usdRoom.RoomID)
+	if !ok || info.WorldType != protocol.WorldTypeUSD || info.WorldAssetHash != usdRoom.WorldAssetHash {
+		t.Fatalf("USD room state was mutated despite lock: ok=%v info=%+v", ok, info)
+	}
+
+	// 2. Inside a Default room (lobby), switching to USD must be rejected even with a valid cached hash.
+	joinLobbyRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomJoin, 2, protocol.RoomJoinRequest{RoomID: protocol.LobbyRoomID})
+	srv.HandleTextMessage(xrAdmin.ID, joinLobbyRaw)
+
+	expectLocked("default->usd", protocol.RoomWorldUpdateRequest{
+		Action:         protocol.RoomWorldActionSetType,
+		WorldType:      protocol.WorldTypeUSD,
+		WorldAssetHash: usdRoom.WorldAssetHash,
+	})
+	lobbyInfo, _ := srv.GetRoomInfo(protocol.LobbyRoomID)
+	if lobbyInfo.WorldType != protocol.WorldTypeDefault {
+		t.Fatalf("expected lobby to remain Default, got %v", lobbyInfo.WorldType)
+	}
+
+	// 3. Inside an XR room, switching to USD must also be rejected, while switching back to Default still works.
+	clearTexts(xrAdminSender)
+	takeoverRaw, _ := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdate, 3, protocol.RoomWorldUpdateRequest{
+		Action: protocol.RoomWorldActionTakeover,
+	})
+	srv.HandleTextMessage(xrAdmin.ID, takeoverRaw)
+	if env := decodeLastEnvelope(t, xrAdminSender); env.Type != protocol.TypeRoomWorldUpdated {
+		t.Fatalf("expected XR takeover on lobby to succeed, got %s", env.Type)
+	}
+
+	expectLocked("xr->usd", protocol.RoomWorldUpdateRequest{
+		Action:         protocol.RoomWorldActionSetType,
+		WorldType:      protocol.WorldTypeUSD,
+		WorldAssetHash: usdRoom.WorldAssetHash,
+	})
+	lobbyInfo, _ = srv.GetRoomInfo(protocol.LobbyRoomID)
+	if lobbyInfo.WorldType != protocol.WorldTypeXR {
+		t.Fatalf("expected lobby to remain XR, got %v", lobbyInfo.WorldType)
+	}
+}

@@ -167,7 +167,7 @@ func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 	info, err := s.core.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, core.ErrUSDWorldDisabled) {
+		if errors.Is(err, core.ErrUSDWorldDisabled) || errors.Is(err, core.ErrUSDWorldLocked) {
 			status = http.StatusForbidden
 		}
 		writeJSON(w, status, map[string]string{"error": err.Error()})

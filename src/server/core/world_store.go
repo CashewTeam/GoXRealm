@@ -22,6 +22,7 @@ const (
 
 var (
 	ErrUSDWorldDisabled     = errors.New("USD worlds are only supported on standalone server")
+	ErrUSDWorldLocked       = errors.New("USD worlds are locked and can only be managed on standalone server")
 	ErrInvalidWorldHash     = errors.New("world asset hash must be 64 lowercase hex characters")
 	ErrWorldAssetNotFound   = errors.New("world asset not found")
 	ErrInvalidUSDZFile      = errors.New("world file must be an existing .usdz/.usd/.bundle/.glb file")

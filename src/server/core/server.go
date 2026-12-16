@@ -889,8 +889,11 @@ func (s *Server) CreateRoomWithOptions(
 	if worldType != nil {
 		wt = protocol.NormalizeRoomWorldType(*worldType)
 	}
-	if wt == protocol.WorldTypeUSD && !s.USDWorldsEnabled() {
-		return protocol.RoomInfo{}, ErrUSDWorldDisabled
+	if wt == protocol.WorldTypeUSD {
+		if !s.USDWorldsEnabled() {
+			return protocol.RoomInfo{}, ErrUSDWorldDisabled
+		}
+		return protocol.RoomInfo{}, ErrUSDWorldLocked
 	}
 	radius := s.cfg.DefaultRoundRadius
 	if len(roundRadius) > 0 && roundRadius[0] != nil && *roundRadius[0] > 0 {
@@ -1626,6 +1629,12 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		if action == "" {
 			action = protocol.RoomWorldActionSetType
 		}
+		if room.WorldType() == protocol.WorldTypeUSD {
+			s.events.Publish(LevelWarn, "room", fmt.Sprintf("rejected room_world_update (%s) on locked USD room #%d by player %d (%s)",
+				action, room.ID, player.ID, player.Name))
+			s.sendError(player, "WORLD_TYPE_LOCKED", "USD 世界房间已锁定，不允许玩家修改世界类型")
+			return
+		}
 		switch action {
 		case protocol.RoomWorldActionSetType:
 			if protocol.NormalizeRoomWorldType(req.WorldType) == protocol.WorldTypeUSD {
@@ -1633,25 +1642,15 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 					s.sendError(player, "USD_WORLD_DISABLED", ErrUSDWorldDisabled.Error())
 					return
 				}
-				meta, ok := s.worldStore.GetMeta(req.WorldAssetHash)
-				if !ok {
-					s.sendError(player, "WORLD_ASSET_NOT_FOUND", ErrWorldAssetNotFound.Error())
-					return
-				}
-				ev, err := room.SetUSDWorldAsset(meta, meta.SourcePath, s.cfg.RoomPassword)
-				if err != nil {
-					s.sendError(player, "WORLD_UPDATE_FAILED", err.Error())
-					return
-				}
-				s.broadcastRoomWorldUpdated(room, ev)
-				s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to USD (%s) by player %d (%s)",
-					room.ID, meta.FileName, player.ID, player.Name))
-			} else {
-				ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
-				s.broadcastRoomWorldUpdated(room, ev)
-				s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
-					room.ID, ev.WorldType.String(), player.ID, player.Name))
+				s.events.Publish(LevelWarn, "room", fmt.Sprintf("rejected switching room #%d to USD world by player %d (%s)",
+					room.ID, player.ID, player.Name))
+				s.sendError(player, "WORLD_TYPE_LOCKED", "不允许玩家将房间切换为 USD 世界，请在独立服务端管理面板配置")
+				return
 			}
+			ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
+			s.broadcastRoomWorldUpdated(room, ev)
+			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
+				room.ID, ev.WorldType.String(), player.ID, player.Name))
 		case protocol.RoomWorldActionTakeover:
 			if player.ClientType != protocol.ClientTypeXR {
 				s.sendError(player, "FORBIDDEN", "仅 XR 客户端可接管房间世界")
