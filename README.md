@@ -10,9 +10,9 @@
 
 | 组件 | 形态与获取方式 | 说明 |
 | :--- | :--- | :--- |
-| **GoXRealm PICO 客户端** | 本仓库 [Releases](https://github.com/CashewTeam/VRMLanServer/releases)（APK 安装包） | 专为 PICO OS 6 打造的原生 Spatial 客户端，支持 VRM、多模态动捕、扫描共享空间与原生 USD 世界 |
+| **GoXRealm PICO 客户端** | 本仓库 [Releases](https://github.com/CashewTeam/GoXRealm/releases)（APK 安装包） | 专为 PICO OS 6 打造的原生 Spatial 客户端，支持 VRM、多模态动捕、扫描共享空间与原生 USD 世界 |
 | **GoXRealm Server（独立服务端）** | 本开源仓库 · 详见 [`README.server.md`](README.server.md) | 纯 Go 单端口服务端（含图形管理台 `vrm-server-ui` 与无头版 `vrm-server`），托管房间、加密缓存与自定义 3D 世界 |
-| **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/VRMLanGodot](https://github.com/CashewTeam/VRMLanGodot) | 基于 Godot 4.7.2 的跨平台 PC 桌面 / PCVR / AI Bot 客户端，与 PICO 端实时互通 |
+| **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/GoXRealmGodot](https://github.com/CashewTeam/GoXRealmGodot) | 基于 Godot 4.7.2 的跨平台 PC 桌面 / PCVR / AI Bot 客户端，与 PICO 端实时互通 |
 | **World Toolkit（世界制作工具包）** | 本仓库 [`tools/world-toolkit/`](tools/world-toolkit/README.md) | 面向 AI Agent 与命令行的 3D 世界制作、多格式转双端地图（`.bundle` + `.glb`）与质检工具包 |
 
 ---
@@ -62,7 +62,7 @@
 
 ### 方式 2：独立服务端图形管理台（推荐，支持托管 USD / GLB 世界）
 适合长期稳定开房，或希望托管多个自定义 3D 世界房间：
-1. 从本仓库 [Releases](https://github.com/CashewTeam/VRMLanServer/releases) 下载服务端压缩包（或按 [`README.server.md`](README.server.md) 自行编译），运行 **`vrm-server-ui.exe`**。
+1. 从本仓库 [Releases](https://github.com/CashewTeam/GoXRealm/releases) 下载服务端压缩包（或按 [`README.server.md`](README.server.md) 自行编译），运行 **`vrm-server-ui.exe`**。
 2. 首次启动自动生成 `config.json` 并开始监听 `:25545`，界面顶部可直接一键复制局域网连接地址。
 3. 在「房间管理」中可新建持久化房间，设置房间名、人数上限、自定义封面图、`.bundle`/`.usdz`/`.glb` 世界文件路径以及绕世界原点的 X / Y / Z 旋转矫正角度。
 
@@ -108,7 +108,7 @@ python scripts/inspect_world.py "D:\Worlds\MyScene\MyScene.bundle"
 
 ## AI Bot 托管指南
 
-通过 **[GoXRealm Godot 客户端](https://github.com/CashewTeam/VRMLanGodot)** 的 Bot 模式，可以让大模型 Agent 化身自定义 VRM 角色进房，与 PICO 和 PC 好友聊天、语音互动、自由走动、做表情与播放 `.vrma` 动作。
+通过 **[GoXRealm Godot 客户端](https://github.com/CashewTeam/GoXRealmGodot)** 的 Bot 模式，可以让大模型 Agent 化身自定义 VRM 角色进房，与 PICO 和 PC 好友聊天、语音互动、自由走动、做表情与播放 `.vrma` 动作。
 
 ### 1. 启动 AI Bot 模式
 - **图形界面开启**：在 Godot 客户端「设置」中开启 Bot 模式；
@@ -137,7 +137,7 @@ python scripts/inspect_world.py "D:\Worlds\MyScene\MyScene.bundle"
 ## 文档导航
 
 - [**GoXRealm Server 详细文档 (`README.server.md`)**](README.server.md) — 独立服务端编译、部署、配置表与跨端产物构建
-- [**GoXRealm Godot 客户端仓库 (`CashewTeam/VRMLanGodot`)**](https://github.com/CashewTeam/VRMLanGodot) — PC 桌面端、PCVR 与 AI Bot 客户端
+- [**GoXRealm Godot 客户端仓库 (`CashewTeam/GoXRealmGodot`)**](https://github.com/CashewTeam/GoXRealmGodot) — PC 桌面端、PCVR 与 AI Bot 客户端
 - [**3D 世界制作与转换工具包 (`tools/world-toolkit/README.md`)**](tools/world-toolkit/README.md) — 面向 AI Agent 与命令行的地图制作、转换与质检指南
 - [**服务端模块与组件说明 (`docs/modules.md`)**](docs/modules.md) — Go 核心、USD 托管、Sidecar、Bot 网关与移动 AAR 拆解
 - [**系统架构设计 (`docs/architecture.md`)**](docs/architecture.md) · [**通信协议规范 (`docs/protocol.md`)**](docs/protocol.md) · [**Windows 开发环境说明 (`docs/Windows开发环境.md`)**](docs/Windows开发环境.md)

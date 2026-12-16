@@ -121,7 +121,7 @@ go test -count=1 ./...
 | `enableLanDiscovery` | `true` | 是否开启同端口 UDP 局域网自动发现 |
 | `tlsCertFile` / `tlsKeyFile` | `""` | 可选外部 TLS 证书与私钥路径 |
 
-> 注：原基于 MyGo WebUI + Three.js 的旧桌面端（`src/client/cmd/desktop`、`src/client/cmd/bot`）已归档，当前桌面端与 AI Bot 客户端请使用独立的 **[Godot 4.7.2 客户端（VRMLanGodot）](https://github.com/CashewTeam/VRMLanGodot)**。
+> 注：原基于 MyGo WebUI + Three.js 的旧桌面端（`src/client/cmd/desktop`、`src/client/cmd/bot`）已归档，当前桌面端与 AI Bot 客户端请使用独立的 **[Godot 4.7.2 客户端（GoXRealmGodot）](https://github.com/CashewTeam/GoXRealmGodot)**。
 
 ---
 
