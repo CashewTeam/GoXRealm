@@ -25,9 +25,11 @@ type PersistentRoomConfig struct {
 	GLBPath          string                  `json:"glbPath,omitempty"`
 	CoverPath        string                  `json:"coverPath,omitempty"`
 	CoverHash        string                  `json:"coverHash,omitempty"`
-	WorldAssetHash   string                  `json:"worldAssetHash,omitempty"`
-	WorldGlbHash     string                  `json:"worldGlbHash,omitempty"`
-	WorldRotationDeg [3]float32              `json:"worldRotationDeg,omitempty"`
+	WorldAssetHash          string                  `json:"worldAssetHash,omitempty"`
+	WorldGlbHash            string                  `json:"worldGlbHash,omitempty"`
+	WorldRotationDeg        [3]float32              `json:"worldRotationDeg,omitempty"`
+	DisableCompanionAutoGLB bool                    `json:"-"`
+	NonPersistent           bool                    `json:"-"`
 }
 
 // NormalizeWorldRotationDeg sanitizes X/Y/Z Euler angles (degrees around the world origin).

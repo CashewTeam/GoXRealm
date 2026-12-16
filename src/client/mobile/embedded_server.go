@@ -219,6 +219,173 @@ func (e *EmbeddedServer) RegisterDemoWorldRoom(
 	return err
 }
 
+type localEmbeddedRoomCreateReq struct {
+	Name             string                  `json:"name"`
+	MaxPlayers       int                     `json:"maxPlayers,omitempty"`
+	LayoutType       protocol.RoomLayoutType `json:"layoutType"`
+	RoundRadius      float32                 `json:"roundRadius,omitempty"`
+	WorldType        protocol.RoomWorldType  `json:"worldType"`
+	Persistent       bool                    `json:"persistent,omitempty"`
+	USDZPath         string                  `json:"usdzPath,omitempty"`
+	WorldAssetHash   string                  `json:"worldAssetHash,omitempty"`
+	GLBPath          string                  `json:"glbPath,omitempty"`
+	WorldGlbHash     string                  `json:"worldGlbHash,omitempty"`
+	ClearGLB         bool                    `json:"clearGlb,omitempty"`
+	CoverPath        string                  `json:"coverPath,omitempty"`
+	CoverHash        string                  `json:"coverHash,omitempty"`
+	WorldRotationDeg [3]float32              `json:"worldRotationDeg,omitempty"`
+}
+
+// CreateLocalRoomJSON creates a room directly on the in-process embedded server (supporting USDZ/GLB
+// world models, room cover images, world rotation, round radius, and persistent rooms) and returns
+// the created protocol.RoomInfo serialized as JSON.
+func (e *EmbeddedServer) CreateLocalRoomJSON(reqJSON string) (string, error) {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	running := e.running
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return "", errors.New("本地内置服务器未启动")
+	}
+
+	var req localEmbeddedRoomCreateReq
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return "", err
+	}
+	wt := protocol.NormalizeRoomWorldType(req.WorldType)
+	lay := protocol.NormalizeRoomLayout(req.LayoutType)
+
+	var created protocol.RoomInfo
+	var err error
+	if wt == protocol.WorldTypeUSD || req.Persistent || strings.TrimSpace(req.CoverPath) != "" {
+		created, err = coreSrv.CreatePersistentRoom(core.PersistentRoomConfig{
+			Name:             strings.TrimSpace(req.Name),
+			MaxPlayers:       req.MaxPlayers,
+			LayoutType:       lay,
+			RoundRadius:      req.RoundRadius,
+			WorldType:        wt,
+			USDZPath:         strings.TrimSpace(req.USDZPath),
+			WorldAssetHash:   strings.TrimSpace(req.WorldAssetHash),
+			GLBPath:          strings.TrimSpace(req.GLBPath),
+			WorldGlbHash:     strings.TrimSpace(req.WorldGlbHash),
+			CoverPath:        strings.TrimSpace(req.CoverPath),
+			CoverHash:        strings.TrimSpace(req.CoverHash),
+			WorldRotationDeg: req.WorldRotationDeg,
+		})
+	} else {
+		var rPtr *float32
+		if req.RoundRadius > 0 {
+			r := req.RoundRadius
+			rPtr = &r
+		}
+		created, err = coreSrv.CreateRoomWithOptions(
+			strings.TrimSpace(req.Name),
+			req.MaxPlayers,
+			&lay,
+			&wt,
+			rPtr,
+		)
+	}
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(created)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// GetLocalRoomJSON returns the full core.RoomSnapshot (including file paths, hashes, and rotation) for roomID.
+func (e *EmbeddedServer) GetLocalRoomJSON(roomID int) (string, error) {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	running := e.running
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return "", errors.New("本地内置服务器未启动")
+	}
+	if roomID < 0 {
+		return "", core.ErrRoomNotFound
+	}
+	snap, ok := coreSrv.GetRoomSnapshot(uint32(roomID))
+	if !ok {
+		return "", core.ErrRoomNotFound
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// UpdateLocalRoomJSON updates an existing local embedded server room live (including Lobby #0 or custom rooms)
+// and returns the updated protocol.RoomInfo serialized as JSON.
+func (e *EmbeddedServer) UpdateLocalRoomJSON(roomID int, reqJSON string) (string, error) {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	running := e.running
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return "", errors.New("本地内置服务器未启动")
+	}
+	if roomID < 0 {
+		return "", core.ErrRoomNotFound
+	}
+	var req localEmbeddedRoomCreateReq
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return "", err
+	}
+	wt := protocol.NormalizeRoomWorldType(req.WorldType)
+	lay := protocol.NormalizeRoomLayout(req.LayoutType)
+	glbPath := strings.TrimSpace(req.GLBPath)
+	glbHash := strings.TrimSpace(req.WorldGlbHash)
+	if req.ClearGLB {
+		glbPath = ""
+		glbHash = ""
+	}
+	updated, err := coreSrv.UpdatePersistentRoom(core.PersistentRoomConfig{
+		RoomID:                  uint32(roomID),
+		Name:                    strings.TrimSpace(req.Name),
+		MaxPlayers:              req.MaxPlayers,
+		LayoutType:              lay,
+		RoundRadius:             req.RoundRadius,
+		WorldType:               wt,
+		USDZPath:                strings.TrimSpace(req.USDZPath),
+		WorldAssetHash:          strings.TrimSpace(req.WorldAssetHash),
+		GLBPath:                 glbPath,
+		WorldGlbHash:            glbHash,
+		CoverPath:               strings.TrimSpace(req.CoverPath),
+		CoverHash:               strings.TrimSpace(req.CoverHash),
+		WorldRotationDeg:        req.WorldRotationDeg,
+		DisableCompanionAutoGLB: req.ClearGLB,
+		NonPersistent:           !req.Persistent && wt != protocol.WorldTypeUSD && uint32(roomID) != protocol.LobbyRoomID,
+	})
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(updated)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// DeleteLocalRoom removes custom roomID (#1+) from the local embedded server.
+func (e *EmbeddedServer) DeleteLocalRoom(roomID int) error {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	running := e.running
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return errors.New("本地内置服务器未启动")
+	}
+	if roomID <= 0 {
+		return errors.New("默认公共大厅不可删除")
+	}
+	return coreSrv.DeletePersistentRoom(uint32(roomID))
+}
+
 // LocalIPv4 returns the preferred non-loopback LAN "ip:port" address for display, or loopback fallback.
 func (e *EmbeddedServer) LocalIPv4() string {
 	bound := e.BoundAddr()

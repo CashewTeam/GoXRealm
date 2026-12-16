@@ -678,6 +678,9 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return "", err
 	}
+	if req.WorldType != nil && *req.WorldType == protocol.WorldTypeUSD {
+		return "", errors.New("USD 世界仅支持在本地内置服务器创建")
+	}
 	h.mu.RLock()
 	mc := h.conns[serverID]
 	if mc == nil {

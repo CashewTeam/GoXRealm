@@ -38,3 +38,27 @@ func FindExistingCompanionGLB(usdzPath string) string {
 	}
 	return cand
 }
+
+// FindExistingCompanionUSDZ returns a sibling <stem>.usdz / .bundle / .usd path
+// alongside glbPath if one exists as a non-empty regular file; otherwise returns empty string.
+func FindExistingCompanionUSDZ(glbPath string) string {
+	trimmed := strings.TrimSpace(glbPath)
+	if trimmed == "" {
+		return ""
+	}
+	ext := strings.ToLower(filepath.Ext(trimmed))
+	if ext != ".glb" && ext != ".gltf" {
+		return ""
+	}
+	base := strings.TrimSuffix(trimmed, filepath.Ext(trimmed))
+	if base == "" {
+		return ""
+	}
+	for _, candExt := range []string{".usdz", ".bundle", ".usd", ".usdc", ".usda"} {
+		cand := filepath.Clean(base + candExt)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Size() > 0 {
+			return cand
+		}
+	}
+	return ""
+}
