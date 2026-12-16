@@ -64,6 +64,8 @@ go build -o bin\server\vrm-server.exe .\src\server\cmd\headless
 .\bin\server\vrm-server.exe
 ```
 
+> **公网 / 异地部署提示**：公网联机推荐使用独立服务端（`vrm-server-ui` / `vrm-server`）配合 **路由器端口映射** 或 **FRP 内网穿透**（或直接部署至云服务器）。只需转发 **1 个 TCP 端口（默认 `25545`）** 即可承载全部 HTTP 与 WebSocket 流量（无需映射 UDP、无需 SSL 证书）；建议在公网开放时设置 `roomPassword` 防止陌生人进入。
+
 ### 2. 构建跨端配套产物
 
 ```powershell
