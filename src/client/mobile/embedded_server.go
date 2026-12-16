@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -61,14 +62,17 @@ func (e *EmbeddedServer) StartWithHost(
 	e.mu.Unlock()
 
 	cfg := core.DefaultConfig()
+	cfg.EnableUSDWorlds = true
 	if strings.TrimSpace(serverName) != "" {
 		cfg.ServerName = strings.TrimSpace(serverName)
 	}
 	if strings.TrimSpace(listenAddr) != "" {
 		cfg.ListenAddr = strings.TrimSpace(listenAddr)
 	}
-	if strings.TrimSpace(cacheDir) != "" {
-		cfg.AvatarCacheDir = strings.TrimSpace(cacheDir)
+	if trimmedCache := strings.TrimSpace(cacheDir); trimmedCache != "" {
+		cfg.AvatarCacheDir = trimmedCache
+		cfg.WorldCacheDir = filepath.Join(trimmedCache, "worlds")
+		cfg.CoverCacheDir = filepath.Join(trimmedCache, "covers")
 	}
 	if maxPlayers > 0 {
 		cfg.MaxPlayers = maxPlayers
@@ -76,6 +80,9 @@ func (e *EmbeddedServer) StartWithHost(
 	cfg.RoomPassword = roomPassword
 	cfg.DefaultRoomLayout = protocol.NormalizeRoomLayout(protocol.RoomLayoutType(defaultLayout))
 	cfg.DefaultRoomWorldType = protocol.NormalizeRoomWorldType(protocol.RoomWorldType(defaultWorld))
+	if cfg.DefaultRoomWorldType == protocol.WorldTypeUSD {
+		cfg.DefaultRoomWorldType = protocol.WorldTypeDefault
+	}
 	cfg.EnableLANDiscovery = true
 	if normHost := protocol.NormalizeUUID(hostUUID); normHost != "" {
 		cfg.AdminUUIDs = []string{normHost}
@@ -171,6 +178,45 @@ func (e *EmbeddedServer) SetPlayerAdmin(uuid string, isAdmin bool) bool {
 		return false
 	}
 	return coreSrv.SetAdmin(uuid, isAdmin)
+}
+
+// RegisterDemoWorldRoom creates a persistent built-in USD world room (idempotent by name + WorldTypeUSD).
+func (e *EmbeddedServer) RegisterDemoWorldRoom(
+	name string,
+	usdzPath string,
+	glbPath string,
+	coverPath string,
+	maxPlayers int,
+	layoutType int,
+) error {
+	e.mu.Lock()
+	coreSrv := e.coreSrv
+	running := e.running
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return errors.New("server is not running")
+	}
+
+	roomName := strings.TrimSpace(name)
+	if roomName == "" {
+		roomName = "春季教室 (演示)"
+	}
+	for _, r := range coreSrv.ListRooms() {
+		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
+			return nil
+		}
+	}
+
+	_, err := coreSrv.CreatePersistentRoom(core.PersistentRoomConfig{
+		Name:       roomName,
+		MaxPlayers: maxPlayers,
+		LayoutType: protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType)),
+		WorldType:  protocol.WorldTypeUSD,
+		USDZPath:   strings.TrimSpace(usdzPath),
+		GLBPath:    strings.TrimSpace(glbPath),
+		CoverPath:  strings.TrimSpace(coverPath),
+	})
+	return err
 }
 
 // LocalIPv4 returns the preferred non-loopback LAN "ip:port" address for display, or loopback fallback.

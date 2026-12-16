@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,6 +32,16 @@ type EmbeddedServerStatus struct {
 	LastError        string                          `json:"lastError,omitempty"`
 }
 
+// EmbeddedDemoWorldSpec describes an optional built-in USD demo world room registered on the embedded server.
+type EmbeddedDemoWorldSpec struct {
+	Name       string `json:"name"`
+	USDZPath   string `json:"usdzPath"`
+	GLBPath    string `json:"glbPath"`
+	CoverPath  string `json:"coverPath"`
+	MaxPlayers int    `json:"maxPlayers,omitempty"`
+	LayoutType int    `json:"layoutType,omitempty"`
+}
+
 // embeddedServerHost embeds server/core + transport inside the desktop client process
 // and shares the local client's AvatarCache so local models never create duplicate disk copies.
 type embeddedServerHost struct {
@@ -39,6 +50,7 @@ type embeddedServerHost struct {
 	cacheDir     string
 	cfg          clientcore.EmbeddedServerConfig
 	extraPathsFn func() []string
+	demoWorld    *EmbeddedDemoWorldSpec
 
 	coreSrv      *servercore.Server
 	gw           *transport.Server
@@ -85,6 +97,7 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 	}
 
 	srvCfg := servercore.DefaultConfig()
+	srvCfg.EnableUSDWorlds = true
 	srvCfg.ServerName = cfg.ServerName
 	srvCfg.ListenAddr = fmt.Sprintf(":%d", cfg.Port)
 	srvCfg.MaxPlayers = cfg.MaxPlayers
@@ -97,6 +110,9 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 		srvCfg.AdminUUIDs = []string{normHost}
 	}
 	srvCfg.AvatarCacheDir = e.cacheDir
+	cacheParent := filepath.Dir(filepath.Clean(e.cacheDir))
+	srvCfg.WorldCacheDir = filepath.Join(cacheParent, "embedded_server_worlds")
+	srvCfg.CoverCacheDir = filepath.Join(cacheParent, "embedded_server_covers")
 	srvCfg.Normalize()
 
 	coreSrv := servercore.NewServer(srvCfg)
@@ -107,6 +123,21 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 			e.avatarCache.SetOnBlobIndexed(func(blobHash string) {
 				store.RemoveCachedBlob(blobHash)
 			})
+		}
+	}
+
+	e.mu.Lock()
+	var demoSpec *EmbeddedDemoWorldSpec
+	if e.demoWorld != nil {
+		cp := *e.demoWorld
+		demoSpec = &cp
+	}
+	e.mu.Unlock()
+	if demoSpec != nil && demoSpec.USDZPath != "" {
+		if st, statErr := os.Stat(demoSpec.USDZPath); statErr == nil && !st.IsDir() {
+			if err := e.registerDemoWorld(coreSrv, *demoSpec, cfg.MaxPlayers); err != nil {
+				fmt.Fprintf(os.Stderr, "register embedded demo world failed: %v\n", err)
+			}
 		}
 	}
 
@@ -237,6 +268,58 @@ func (e *embeddedServerHost) Status() EmbeddedServerStatus {
 		}
 	}
 	return st
+}
+
+// SetDemoWorld saves the built-in demo world spec and registers it immediately if the embedded server is running.
+func (e *embeddedServerHost) SetDemoWorld(spec EmbeddedDemoWorldSpec) (EmbeddedServerStatus, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if spec.Name == "" {
+		spec.Name = "春季教室 (演示)"
+	}
+	spec.USDZPath = strings.TrimSpace(spec.USDZPath)
+	spec.GLBPath = strings.TrimSpace(spec.GLBPath)
+	spec.CoverPath = strings.TrimSpace(spec.CoverPath)
+
+	e.mu.Lock()
+	cp := spec
+	e.demoWorld = &cp
+	running := e.running
+	coreSrv := e.coreSrv
+	maxPlayers := e.cfg.MaxPlayers
+	e.mu.Unlock()
+
+	if running && coreSrv != nil && spec.USDZPath != "" {
+		if err := e.registerDemoWorld(coreSrv, spec, maxPlayers); err != nil {
+			return e.Status(), err
+		}
+	}
+	return e.Status(), nil
+}
+
+func (e *embeddedServerHost) registerDemoWorld(coreSrv *servercore.Server, spec EmbeddedDemoWorldSpec, fallbackMaxPlayers int) error {
+	roomName := strings.TrimSpace(spec.Name)
+	if roomName == "" {
+		roomName = "春季教室 (演示)"
+	}
+	for _, r := range coreSrv.ListRooms() {
+		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
+			return nil
+		}
+	}
+	maxP := spec.MaxPlayers
+	if maxP <= 0 {
+		maxP = fallbackMaxPlayers
+	}
+	_, err := coreSrv.CreatePersistentRoom(servercore.PersistentRoomConfig{
+		Name:       roomName,
+		MaxPlayers: maxP,
+		LayoutType: protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
+		WorldType:  protocol.WorldTypeUSD,
+		USDZPath:   spec.USDZPath,
+		GLBPath:    spec.GLBPath,
+		CoverPath:  spec.CoverPath,
+	})
+	return err
 }
 
 func detectEmbeddedLANAddresses(boundAddr string, fallbackPort int) []string {

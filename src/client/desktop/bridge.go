@@ -676,6 +676,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("PUT /bridge/embedded-server/config", b.handleEmbeddedServerConfig)
 	mux.HandleFunc("POST /bridge/embedded-server/start", b.handleEmbeddedServerStart)
 	mux.HandleFunc("POST /bridge/embedded-server/stop", b.handleEmbeddedServerStop)
+	mux.HandleFunc("POST /bridge/embedded-server/demo-world", b.handleEmbeddedServerDemoWorld)
 
 	mux.HandleFunc("GET /bridge/bot/status", b.handleBotStatus)
 	mux.HandleFunc("PUT /bridge/bot/config", b.handleBotConfigSave)
@@ -1833,6 +1834,29 @@ func (b *localBridge) handleEmbeddedServerStop(w http.ResponseWriter, r *http.Re
 		b.multiMgr.SyncFromStore()
 	}
 	status := b.embedded.Status()
+	b.emitEvent("embedded_status_updated", status)
+	writeBridgeJSON(w, http.StatusOK, status)
+}
+
+func (b *localBridge) handleEmbeddedServerDemoWorld(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	var req EmbeddedDemoWorldSpec
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	status, err := b.embedded.SetDemoWorld(req)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  err.Error(),
+			"status": status,
+		})
+		return
+	}
 	b.emitEvent("embedded_status_updated", status)
 	writeBridgeJSON(w, http.StatusOK, status)
 }
