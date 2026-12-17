@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"vrmlanserver/src/shared/protocol"
@@ -121,6 +123,50 @@ func (c *Config) Normalize() {
 		}
 		c.AdminUUIDs = cleaned
 	}
+}
+
+// ResolveRelativePaths resolves relative cache, rooms, and TLS paths against the directory
+// containing configPath so standalone servers launched via systemd/Docker or macOS .app
+// bundles (where cwd may be "/") do not attempt relative reads/writes under "/".
+func (c *Config) ResolveRelativePaths(configPath string) {
+	baseDir := filepath.Dir(strings.TrimSpace(configPath))
+	resolvePath := func(p string) string {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return ""
+		}
+		if runtime.GOOS != "windows" {
+			trimmed = strings.ReplaceAll(trimmed, "\\", "/")
+		}
+		cleaned := filepath.Clean(trimmed)
+		if filepath.IsAbs(cleaned) || baseDir == "" || baseDir == "." {
+			return cleaned
+		}
+		return filepath.Join(baseDir, cleaned)
+	}
+
+	if strings.TrimSpace(c.AvatarCacheDir) == "" {
+		c.AvatarCacheDir = DefaultConfig().AvatarCacheDir
+	}
+	c.AvatarCacheDir = resolvePath(c.AvatarCacheDir)
+	if strings.TrimSpace(c.WorldCacheDir) != "" {
+		c.WorldCacheDir = resolvePath(c.WorldCacheDir)
+	}
+	if strings.TrimSpace(c.CoverCacheDir) != "" {
+		c.CoverCacheDir = resolvePath(c.CoverCacheDir)
+	}
+	if strings.TrimSpace(c.RoomsConfigPath) == "" {
+		c.RoomsConfigPath = DefaultRoomsConfigPath(configPath)
+	} else {
+		c.RoomsConfigPath = resolvePath(c.RoomsConfigPath)
+	}
+	if strings.TrimSpace(c.TLSCertFile) != "" {
+		c.TLSCertFile = resolvePath(c.TLSCertFile)
+	}
+	if strings.TrimSpace(c.TLSKeyFile) != "" {
+		c.TLSKeyFile = resolvePath(c.TLSKeyFile)
+	}
+	c.Normalize()
 }
 
 // LoadOrCreateConfig loads config.json if present, or writes DefaultConfig to path.

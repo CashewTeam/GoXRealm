@@ -81,21 +81,22 @@ type ServerController struct {
 
 func resolveStandalonePaths(configPath string, cfg *core.Config) {
 	cfg.EnableUSDWorlds = true
-	cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
-	if strings.TrimSpace(cfg.WorldCacheDir) == "" {
-		cfg.WorldCacheDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.AvatarCacheDir)), "worlds")
-	} else {
-		cfg.WorldCacheDir = apppath.ResolveServerCacheDir(cfg.WorldCacheDir)
+	if apppath.IsMacOSAppBundle() {
+		// Inside a macOS .app bundle (cwd == "/"), keep caches under ~/Library/Caches
+		// while resolving relative rooms.json / TLS paths against config.json's directory.
+		cfg.AvatarCacheDir = apppath.ResolveServerCacheDir(cfg.AvatarCacheDir)
+		if strings.TrimSpace(cfg.WorldCacheDir) == "" {
+			cfg.WorldCacheDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.AvatarCacheDir)), "worlds")
+		} else {
+			cfg.WorldCacheDir = apppath.ResolveServerCacheDir(cfg.WorldCacheDir)
+		}
+		if strings.TrimSpace(cfg.CoverCacheDir) == "" {
+			cfg.CoverCacheDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.AvatarCacheDir)), "covers")
+		} else {
+			cfg.CoverCacheDir = apppath.ResolveServerCacheDir(cfg.CoverCacheDir)
+		}
 	}
-	if strings.TrimSpace(cfg.CoverCacheDir) == "" {
-		cfg.CoverCacheDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.AvatarCacheDir)), "covers")
-	} else {
-		cfg.CoverCacheDir = apppath.ResolveServerCacheDir(cfg.CoverCacheDir)
-	}
-	if strings.TrimSpace(cfg.RoomsConfigPath) == "" {
-		cfg.RoomsConfigPath = core.DefaultRoomsConfigPath(configPath)
-	}
-	cfg.Normalize()
+	cfg.ResolveRelativePaths(configPath)
 }
 
 func NewServerController(configPath string) (*ServerController, error) {

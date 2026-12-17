@@ -146,14 +146,18 @@ func NewServerApp(ctrl *ServerController) *ServerApp {
 
 func resolveWorldToolkitDir() string {
 	var candidates []string
+	if resDir := apppath.BundleResourcesDir(); resDir != "" {
+		candidates = append(candidates, filepath.Join(resDir, "world-toolkit"))
+	}
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		candidates = append(candidates,
 			filepath.Join(exeDir, "world-toolkit"),
+			filepath.Join(exeDir, "..", "Resources", "world-toolkit"),
 			filepath.Join(exeDir, "..", "..", "tools", "world-toolkit"),
 		)
 	}
-	if wd, err := os.Getwd(); err == nil {
+	if wd, err := os.Getwd(); err == nil && wd != "" && (runtime.GOOS != "darwin" || wd != "/") {
 		dir := wd
 		for i := 0; i < 6; i++ {
 			candidates = append(candidates,
@@ -190,7 +194,11 @@ func openDirectoryInOS(dir string) error {
 	default:
 		cmd = exec.Command("xdg-open", clean)
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func detectSampleUSDZPaths() []string {
@@ -1357,17 +1365,28 @@ func (a *ServerApp) pickUSDZFile() {
 	if len(a.presetUSDZPaths) > 0 {
 		defaultPath = filepath.Dir(a.presetUSDZPaths[0])
 	}
+	var filters []mygo.FileFilter
+	// On macOS, `.bundle` maps to the built-in package UTI (`com.apple.bundle`),
+	// which can gray out flat ZIP `.bundle` files in NSOpenPanel when strict content-type
+	// filters are applied; allow picking any file on darwin and validate extension below.
+	if runtime.GOOS != "darwin" {
+		filters = []mygo.FileFilter{
+			{Name: "3D 世界模型 (.bundle / .usdz / .usd / .glb)", Extensions: []string{"bundle", "usdz", "usd", "usdc", "usda", "glb", "gltf"}},
+		}
+	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Title:       "选择世界模型 (.bundle / .usdz / .glb)",
 		DefaultPath: defaultPath,
-		Filters: []mygo.FileFilter{
-			{Name: "3D 世界模型 (.bundle / .usdz / .usd / .glb)", Extensions: []string{"bundle", "usdz", "usd", "usdc", "usda", "glb", "gltf"}},
-		},
+		Filters:     filters,
 	})
 	if err != nil || len(paths) == 0 {
 		return
 	}
 	chosen := paths[0]
+	if !core.IsAllowedWorldExtension(chosen) {
+		a.setRoomFeedback("不支持的世界模型格式，请选择 .bundle / .usdz / .usd / .glb / .gltf 文件", true)
+		return
+	}
 	mygo.RunOnMain(func() {
 		a.roomUSDZPath = chosen
 		a.roomGLBPath = core.FindExistingCompanionGLB(chosen)
@@ -1388,17 +1407,26 @@ func (a *ServerApp) pickGLBFile() {
 	} else if len(a.presetUSDZPaths) > 0 {
 		defaultPath = filepath.Dir(a.presetUSDZPaths[0])
 	}
+	var filters []mygo.FileFilter
+	// Avoid dynamic/unregistered `.glb`/`.gltf` UTI filtering quirks in NSOpenPanel on macOS.
+	if runtime.GOOS != "darwin" {
+		filters = []mygo.FileFilter{
+			{Name: "glTF 二进制世界模型 (.glb / .gltf)", Extensions: []string{"glb", "gltf"}},
+		}
+	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Title:       "选择 Godot 世界模型 (.glb / .gltf)",
 		DefaultPath: defaultPath,
-		Filters: []mygo.FileFilter{
-			{Name: "glTF 二进制世界模型 (.glb / .gltf)", Extensions: []string{"glb", "gltf"}},
-		},
+		Filters:     filters,
 	})
 	if err != nil || len(paths) == 0 {
 		return
 	}
 	chosen := paths[0]
+	if !core.IsGLBFile(chosen) {
+		a.setRoomFeedback("不支持的 Godot 模型格式，请选择 .glb 或 .gltf 文件", true)
+		return
+	}
 	mygo.RunOnMain(func() {
 		a.roomGLBPath = chosen
 		a.roomGlbHash = ""

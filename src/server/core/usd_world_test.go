@@ -8,9 +8,12 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
@@ -490,6 +493,106 @@ func TestRealClassroomCompiledBundleInspection(t *testing.T) {
 	}
 	if len(scenes) == 0 || scenes[0] != "Classroom" {
 		t.Fatalf("expected scene [Classroom], got %#v", scenes)
+	}
+}
+
+func TestInspectBundleScenesPureGoZstd(t *testing.T) {
+	// Build a protobuf AssetInfo.json fixture compressed using ZIP method 93 (Zstd),
+	// matching real PICO Spatial Editor .bundle archives, and verify InspectBundleScenes
+	// decodes it purely in Go without needing external tar/bsdtar.
+	fixture := []byte("ProtoBuf\n\x9f\x86\x80\x80\x00")
+	fixture = append(fixture, []byte{0x0a, 0x05, 's', 'c', 'e', 'n', 'e', 0x10, 0x24, 0x1a, 0x0c}...)
+	fixture = append(fixture, []byte("SpringCampus")...)
+	fixture = append(fixture, []byte{0x22, 0x0d}...)
+	fixture = append(fixture, []byte("/SpringCampus")...)
+
+	tmp := t.TempDir()
+	bundlePath := filepath.Join(tmp, "RenamedFile.bundle")
+	f, err := os.Create(bundlePath)
+	if err != nil {
+		t.Fatalf("create zstd bundle: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	zw.RegisterCompressor(zipMethodZstd, func(w io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(w)
+	})
+	hdr := &zip.FileHeader{
+		Name:   "AssetInfo.json",
+		Method: zipMethodZstd,
+	}
+	ew, err := zw.CreateHeader(hdr)
+	if err != nil {
+		_ = zw.Close()
+		_ = f.Close()
+		t.Fatalf("create zstd entry: %v", err)
+	}
+	if _, err := ew.Write(fixture); err != nil {
+		_ = zw.Close()
+		_ = f.Close()
+		t.Fatalf("write zstd entry: %v", err)
+	}
+	if bw, err := zw.Create("BundleInfo.json"); err == nil {
+		_, _ = bw.Write([]byte(`{"archiveType":"Zip"}`))
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("close zip: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close file: %v", err)
+	}
+
+	scenes, err := InspectBundleScenes(bundlePath)
+	if err != nil {
+		t.Fatalf("InspectBundleScenes(zstd bundle): %v", err)
+	}
+	if len(scenes) != 1 || scenes[0] != "SpringCampus" {
+		t.Fatalf("expected [SpringCampus] from pure-Go Zstd bundle, got %#v", scenes)
+	}
+}
+
+func TestConfigResolveRelativePaths(t *testing.T) {
+	base := t.TempDir()
+	cfgPath := filepath.Join(base, "etc", "goxrealm", "config.json")
+	cfgDir := filepath.Dir(cfgPath)
+
+	cfg := DefaultConfig()
+	cfg.RoomsConfigPath = "rooms.json"
+	cfg.TLSCertFile = "certs/server.crt"
+	cfg.TLSKeyFile = "certs/server.key"
+	cfg.ResolveRelativePaths(cfgPath)
+
+	wantAvatars := filepath.Join(cfgDir, "cache", "avatars")
+	wantWorlds := filepath.Join(cfgDir, "cache", "worlds")
+	wantCovers := filepath.Join(cfgDir, "cache", "covers")
+	wantRooms := filepath.Join(cfgDir, "rooms.json")
+	wantCert := filepath.Join(cfgDir, "certs", "server.crt")
+	wantKey := filepath.Join(cfgDir, "certs", "server.key")
+
+	if cfg.AvatarCacheDir != wantAvatars {
+		t.Errorf("AvatarCacheDir = %q, want %q", cfg.AvatarCacheDir, wantAvatars)
+	}
+	if cfg.WorldCacheDir != wantWorlds {
+		t.Errorf("WorldCacheDir = %q, want %q", cfg.WorldCacheDir, wantWorlds)
+	}
+	if cfg.CoverCacheDir != wantCovers {
+		t.Errorf("CoverCacheDir = %q, want %q", cfg.CoverCacheDir, wantCovers)
+	}
+	if cfg.RoomsConfigPath != wantRooms {
+		t.Errorf("RoomsConfigPath = %q, want %q", cfg.RoomsConfigPath, wantRooms)
+	}
+	if cfg.TLSCertFile != wantCert || cfg.TLSKeyFile != wantKey {
+		t.Errorf("TLS paths = (%q, %q), want (%q, %q)", cfg.TLSCertFile, cfg.TLSKeyFile, wantCert, wantKey)
+	}
+
+	// Default config.json in cwd keeps relative paths unchanged.
+	cwdCfg := DefaultConfig()
+	cwdCfg.ResolveRelativePaths("config.json")
+	if cwdCfg.RoomsConfigPath != "rooms.json" {
+		t.Errorf("cwd RoomsConfigPath = %q, want rooms.json", cwdCfg.RoomsConfigPath)
+	}
+	if filepath.IsAbs(cwdCfg.AvatarCacheDir) {
+		t.Errorf("cwd AvatarCacheDir should stay relative, got %q", cwdCfg.AvatarCacheDir)
 	}
 }
 

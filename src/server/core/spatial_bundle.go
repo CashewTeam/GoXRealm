@@ -8,15 +8,42 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
 	WorldAssetKindUSDZ   = "usdz"
 	WorldAssetKindBundle = "bundle"
 	WorldAssetKindGLB    = "glb"
+
+	zipMethodZstd           uint16 = 93
+	maxBundleAssetInfoBytes        = 16 * 1024 * 1024
 )
+
+type zstdReadCloser struct {
+	*zstd.Decoder
+}
+
+func (z zstdReadCloser) Close() error {
+	z.Decoder.Close()
+	return nil
+}
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+// IsAllowedWorldExtension reports whether path has a supported 3D world model extension.
+func IsAllowedWorldExtension(path string) bool {
+	return isAllowedUSDExtension(path)
+}
 
 // IsGLBFile reports whether path has a .glb or .gltf suffix.
 func IsGLBFile(path string) bool {
@@ -84,39 +111,78 @@ func DetectUSDZShaderGraph(usdzPath string) (bool, int) {
 
 // InspectBundleScenes extracts scene model names (for `AssetBundle.loadModelSuspend(name)`)
 // from a `.bundle` file's `AssetInfo.json` protobuf index.
-// If `tar` is unavailable on the host, it validates the ZIP central directory and returns (nil, nil)
-// so callers can gracefully fall back to the `.bundle` filename stem.
+// Decompresses Store/Deflate/Zstd (ZIP method 93) entries purely in Go with zero external tools
+// required across Windows, Linux, and macOS.
 func InspectBundleScenes(bundlePath string) ([]string, error) {
 	trimmed := strings.TrimSpace(bundlePath)
 	zr, err := zip.OpenReader(trimmed)
 	if err != nil {
 		return nil, err
 	}
+	defer zr.Close()
+
+	zr.RegisterDecompressor(zipMethodZstd, func(r io.Reader) io.ReadCloser {
+		dec, zErr := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+		if zErr != nil {
+			return errReadCloser{err: zErr}
+		}
+		return zstdReadCloser{Decoder: dec}
+	})
+
 	hasSceneOrManifest := false
-	hasAssetInfo := false
+	var assetInfoFile *zip.File
 	for _, f := range zr.File {
 		name := strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/")
 		if name == "AssetInfo.json" {
-			hasAssetInfo = true
+			assetInfoFile = f
 			hasSceneOrManifest = true
 		} else if name == "BundleInfo.json" || strings.HasSuffix(name, ".scene.data") {
 			hasSceneOrManifest = true
 		}
 	}
-	_ = zr.Close()
 
 	if !hasSceneOrManifest {
 		return nil, errors.New("not a PICO AssetBundle archive")
 	}
-	if !hasAssetInfo {
+	if assetInfoFile == nil {
 		return nil, nil
 	}
 
-	raw, err := exec.Command("tar", "-xOf", trimmed, "AssetInfo.json").Output()
-	if err != nil || len(raw) == 0 {
+	raw, readErr := readZipEntryBytes(assetInfoFile, maxBundleAssetInfoBytes)
+	if errors.Is(readErr, zip.ErrAlgorithm) {
+		raw = extractAssetInfoViaLibarchive(trimmed)
+	}
+	if len(raw) == 0 {
 		return nil, nil
 	}
 	return parseAssetInfoScenes(raw), nil
+}
+
+func readZipEntryBytes(f *zip.File, maxBytes int64) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, maxBytes))
+}
+
+func extractAssetInfoViaLibarchive(bundlePath string) []byte {
+	candidates := []string{"bsdtar"}
+	// Windows 10+ and macOS ship libarchive bsdtar as `tar`; Linux `/usr/bin/tar` is GNU tar
+	// which cannot read ZIP archives.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		candidates = append(candidates, "tar")
+	}
+	for _, bin := range candidates {
+		if _, err := exec.LookPath(bin); err != nil {
+			continue
+		}
+		if raw, err := exec.Command(bin, "-xOf", bundlePath, "AssetInfo.json").Output(); err == nil && len(raw) > 0 {
+			return raw
+		}
+	}
+	return nil
 }
 
 // parseAssetInfoScenes extracts ordered unique scene names from the `spatial::asset::AssetInfo`
