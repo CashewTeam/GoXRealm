@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -395,4 +396,279 @@ func TestEmbeddedServerFloatBodyPartialConfigAndAutoStart(t *testing.T) {
 		}
 		return false
 	})
+}
+
+func TestBridgeAdminRoomEditDeleteUSDRestrictionAndRoomsBroadcast(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "client_config.json")
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:    cfgPath,
+		BotConfigPath: filepath.Join(tmp, "bot_config.json"),
+		Edition:       "sidecar",
+	})
+	bridgeAddr, err := b.Start()
+	if err != nil {
+		t.Fatalf("bridge start: %v", err)
+	}
+	defer b.Stop()
+	baseURL := "http://" + bridgeAddr
+
+	myUUID := b.activeProfileUUID()
+
+	// Start remote server where bridge's active profile is an admin, plus short EmptyRoomTTL for live reap verification
+	remoteCfg := servercore.DefaultConfig()
+	remoteCfg.ListenAddr = "127.0.0.1:0"
+	remoteCfg.ServerName = "RemoteAdminSrv"
+	remoteCfg.EnableLANDiscovery = false
+	remoteCfg.EnableUSDWorlds = true
+	remoteCfg.AvatarCacheDir = filepath.Join(tmp, "rem_avatars")
+	remoteCfg.WorldCacheDir = filepath.Join(tmp, "rem_worlds")
+	remoteCfg.CoverCacheDir = filepath.Join(tmp, "rem_covers")
+	remoteCfg.EmptyRoomTTL = 100 * time.Millisecond
+	remoteCfg.AdminUUIDs = []string{myUUID}
+
+	usdzPath := filepath.Join(tmp, "Sample.usdz")
+	if err := os.WriteFile(usdzPath, []byte("PK\x03\x04sample-usdz-data"), 0o600); err != nil {
+		t.Fatalf("write sample usdz: %v", err)
+	}
+
+	remoteCore := servercore.NewServer(remoteCfg)
+	remoteUSDRoom, err := remoteCore.CreatePersistentRoom(servercore.PersistentRoomConfig{
+		Name:      "RemoteUSD",
+		WorldType: protocol.WorldTypeUSD,
+		USDZPath:  usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom remote USD: %v", err)
+	}
+	remoteTr := transport.NewServer(remoteCore)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := remoteTr.Start(ctx); err != nil {
+		t.Fatalf("remote transport start: %v", err)
+	}
+	defer func() {
+		_ = remoteTr.Stop(context.Background())
+		_ = remoteCore.Stop()
+	}()
+
+	// Start local embedded server too
+	code, _ := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/embedded-server/start", map[string]any{
+		"serverName":         "LocalEmb",
+		"port":               0,
+		"enableLanDiscovery": false,
+	})
+	if code != http.StatusOK {
+		// port 0 normalizes to default port; find ephemeral free port if busy
+		code, _ = bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/embedded-server/start", map[string]any{
+			"serverName":         "LocalEmb",
+			"port":               26594,
+			"enableLanDiscovery": false,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("start embedded server failed: code=%d", code)
+		}
+	}
+
+	// Add remote server
+	_, addRemote := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/servers", map[string]any{
+		"name": "RemoteAdmin",
+		"host": "127.0.0.1",
+		"port": corePortFromAddr(t, remoteTr.Addr()),
+	})
+	remoteID := addRemote["server"].(map[string]any)["id"].(string)
+
+	// Wait for BOTH __embedded__ and remoteID to connect in social mode with isAdmin == true!
+	waitUntil(t, 5*time.Second, "embedded & remote admin social connections", func() bool {
+		_, st := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/connections", nil)
+		conns, _ := st["connections"].([]any)
+		var embAdmin, remAdmin bool
+		for _, cAny := range conns {
+			c := cAny.(map[string]any)
+			if c["id"] == "__embedded__" && c["state"] == "connected" && c["isAdmin"] == true {
+				embAdmin = true
+			}
+			if c["id"] == remoteID && c["state"] == "connected" && c["isAdmin"] == true {
+				remAdmin = true
+			}
+		}
+		return embAdmin && remAdmin
+	})
+
+	// 1. Create a local USD room on __embedded__ and verify PUT /bridge/servers/__embedded__/rooms/{usdId} is REJECTED (403)
+	wtUSD := protocol.WorldTypeUSD
+	code, localUSDResp := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/servers/__embedded__/rooms", map[string]any{
+		"name":      "LocalUSDRoom",
+		"worldType": wtUSD,
+		"usdzPath":  usdzPath,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create local USD room failed: %d %+v", code, localUSDResp)
+	}
+	localUSDRoomID := int(localUSDResp["room"].(map[string]any)["roomId"].(float64))
+
+	code, editLocalUSD := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/__embedded__/rooms/"+jsonNumberStr(localUSDRoomID), map[string]any{
+		"name":      "AttemptEditLocalUSD",
+		"worldType": 0,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden editing local USD room, got %d %+v", code, editLocalUSD)
+	}
+
+	// 1a. Built-in demo room on __embedded__ (including legacy upgrade via SetDemoWorld) MUST NOT be deletable (403 "内置演示世界房间不可删除"),
+	//     whereas user-created custom USD rooms on __embedded__ remain deletable!
+	code, legacyDemoResp := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/servers/__embedded__/rooms", map[string]any{
+		"name":      "春季教室 (演示)",
+		"worldType": wtUSD,
+		"usdzPath":  usdzPath,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create legacy demo room failed: %d %+v", code, legacyDemoResp)
+	}
+	demoRoomID := int(legacyDemoResp["room"].(map[string]any)["roomId"].(float64))
+	if _, err := b.embedded.SetDemoWorld(EmbeddedDemoWorldSpec{
+		Name:     "春季教室 (演示)",
+		USDZPath: usdzPath,
+	}); err != nil {
+		t.Fatalf("SetDemoWorld upgrade: %v", err)
+	}
+	code, getDemoResp := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/servers/__embedded__/rooms/"+jsonNumberStr(demoRoomID), nil)
+	if code != http.StatusOK || getDemoResp["room"].(map[string]any)["isBuiltInDemo"] != true {
+		t.Fatalf("expected GET upgraded demo room isBuiltInDemo=true, got code=%d %+v", code, getDemoResp)
+	}
+	code, delDemoResp := bridgeJSONReq(t, http.MethodDelete, baseURL+"/bridge/servers/__embedded__/rooms/"+jsonNumberStr(demoRoomID), nil)
+	if code != http.StatusForbidden || delDemoResp["error"] != "内置演示世界房间不可删除" {
+		t.Fatalf("expected 403 内置演示世界房间不可删除 deleting built-in demo room, got code=%d %+v", code, delDemoResp)
+	}
+	code, delCustomUSD := bridgeJSONReq(t, http.MethodDelete, baseURL+"/bridge/servers/__embedded__/rooms/"+jsonNumberStr(localUSDRoomID), nil)
+	if code != http.StatusOK || delCustomUSD["ok"] != true {
+		t.Fatalf("expected 200 OK deleting user-created custom local USD room, got code=%d %+v", code, delCustomUSD)
+	}
+
+	// 1b. Local __embedded__ non-USD room (Lobby #0) supports setting, preserving, replacing, and clearing coverPath/coverHash!
+	localCoverA := filepath.Join(tmp, "LocalCoverA.jpg")
+	localCoverB := filepath.Join(tmp, "LocalCoverB.jpg")
+	_ = os.WriteFile(localCoverA, []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xAA, 0xFF, 0xD9}, 0o600)
+	_ = os.WriteFile(localCoverB, []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xBB, 0xCC, 0xFF, 0xD9}, 0o600)
+
+	code, setCovResp := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/__embedded__/rooms/0", map[string]any{
+		"name":      "LocalLobbyCoverA",
+		"worldType": 0,
+		"coverPath": localCoverA,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("set local Lobby coverA failed: code=%d %+v", code, setCovResp)
+	}
+	covHashA, _ := setCovResp["room"].(map[string]any)["coverHash"].(string)
+	if covHashA == "" {
+		t.Fatalf("expected non-empty coverHash after setting localCoverA: %+v", setCovResp)
+	}
+
+	// Omitting coverPath/coverHash preserves covHashA
+	code, keepCovResp := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/__embedded__/rooms/0", map[string]any{
+		"name":      "LocalLobbyKeepCoverA",
+		"worldType": 0,
+	})
+	if code != http.StatusOK || keepCovResp["room"].(map[string]any)["coverHash"] != covHashA {
+		t.Fatalf("expected coverHash %s preserved when omitted, got code=%d %+v", covHashA, code, keepCovResp)
+	}
+
+	// Replacing with localCoverB updates coverHash and GCs covHashA from embedded CoverStore
+	code, repCovResp := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/__embedded__/rooms/0", map[string]any{
+		"name":      "LocalLobbyCoverB",
+		"worldType": 0,
+		"coverPath": localCoverB,
+	})
+	covHashB, _ := repCovResp["room"].(map[string]any)["coverHash"].(string)
+	if code != http.StatusOK || covHashB == "" || covHashB == covHashA {
+		t.Fatalf("replace local Lobby coverB failed: code=%d %+v", code, repCovResp)
+	}
+
+	// Clearing cover with coverPath:"" & coverHash:"" removes coverHash
+	code, clrCovResp := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/__embedded__/rooms/0", map[string]any{
+		"name":      "LocalLobbyNoCover",
+		"worldType": 0,
+		"coverPath": "",
+		"coverHash": "",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("clear local Lobby cover failed: code=%d %+v", code, clrCovResp)
+	}
+	if gotCleared, _ := clrCovResp["room"].(map[string]any)["coverHash"].(string); gotCleared != "" {
+		t.Fatalf("expected empty coverHash after clear, got %q", gotCleared)
+	}
+
+	// 2. Edit Lobby #0 on remote server via PUT /bridge/servers/{remoteID}/rooms/0 and read via GET
+	code, editRemoteLobby := bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/"+remoteID+"/rooms/0", map[string]any{
+		"name":        "RemoteMainHall",
+		"maxPlayers":  6,
+		"layoutType":  1,
+		"roundRadius": 1.75,
+		"worldType":   1,
+	})
+	if code != http.StatusOK || editRemoteLobby["ok"] != true {
+		t.Fatalf("edit remote Lobby #0 failed: code=%d %+v", code, editRemoteLobby)
+	}
+	code, getRemoteLobby := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/servers/"+remoteID+"/rooms/0", nil)
+	if code != http.StatusOK || getRemoteLobby["room"].(map[string]any)["name"] != "RemoteMainHall" {
+		t.Fatalf("GET remote Lobby #0 mismatch: code=%d %+v", code, getRemoteLobby)
+	}
+
+	// Remote USD room edit & delete MUST be rejected with 403
+	code, _ = bridgeJSONReq(t, http.MethodPut, baseURL+"/bridge/servers/"+remoteID+"/rooms/"+jsonNumberStr(int(remoteUSDRoom.RoomID)), map[string]any{
+		"name": "IllegalRemoteUSDEdit",
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 editing remote USD room, got %d", code)
+	}
+	code, _ = bridgeJSONReq(t, http.MethodDelete, baseURL+"/bridge/servers/"+remoteID+"/rooms/"+jsonNumberStr(int(remoteUSDRoom.RoomID)), nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting remote USD room, got %d", code)
+	}
+
+	// Lobby #0 cannot be deleted on either embedded or remote
+	if c0, _ := bridgeJSONReq(t, http.MethodDelete, baseURL+"/bridge/servers/__embedded__/rooms/0", nil); c0 == http.StatusOK {
+		t.Fatal("expected DELETE __embedded__ Lobby #0 to fail")
+	}
+	if c0, _ := bridgeJSONReq(t, http.MethodDelete, baseURL+"/bridge/servers/"+remoteID+"/rooms/0", nil); c0 == http.StatusOK {
+		t.Fatal("expected DELETE remote Lobby #0 to fail")
+	}
+
+	// 3. Create a custom non-USD room on remote server, verify immediate delete removes it, and verify another empty non-USD room auto-reaps after 100ms!
+	remoteRoom1, err := remoteCore.CreateRoom("RemoteCustom1", 6)
+	if err != nil {
+		t.Fatalf("CreateRoom RemoteCustom1: %v", err)
+	}
+	// Keep RemoteCustom1 occupied briefly or delete right away before 100ms TTL
+	code, delResp := bridgeJSONReq(t, http.MethodDelete, baseURL+"/bridge/servers/"+remoteID+"/rooms/"+jsonNumberStr(int(remoteRoom1.RoomID)), nil)
+	if code != http.StatusOK || delResp["ok"] != true {
+		t.Fatalf("DELETE remote custom room failed: code=%d %+v", code, delResp)
+	}
+
+	remoteRoom2, err := remoteCore.CreateRoom("RemoteAutoReap", 6)
+	if err != nil {
+		t.Fatalf("CreateRoom RemoteAutoReap: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "RemoteAutoReap removed from bridge connections after 100ms EmptyRoomTTL", func() bool {
+		_, st := bridgeJSONReq(t, http.MethodGet, baseURL+"/bridge/connections", nil)
+		for _, cAny := range st["connections"].([]any) {
+			c := cAny.(map[string]any)
+			if c["id"] != remoteID {
+				continue
+			}
+			for _, rAny := range c["rooms"].([]any) {
+				rm := rAny.(map[string]any)
+				if uint32(rm["roomId"].(float64)) == remoteRoom2.RoomID {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	})
+}
+
+func jsonNumberStr(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

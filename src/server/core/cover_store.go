@@ -270,3 +270,89 @@ func (c *CoverStore) Open(hash string) (*os.File, string, int64, time.Time, erro
 	}
 	return f, entry.contentType, st.Size(), st.ModTime(), nil
 }
+
+// Stats returns the number and total byte size of cached cover images.
+func (c *CoverStore) Stats() (count int, totalBytes int64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, e := range c.entries {
+		count++
+		totalBytes += e.size
+	}
+	return count, totalBytes
+}
+
+// PruneUnreferenced removes from memory and deletes from disk any cached cover image
+// (including orphan files in cover_cache) whose lowercase hash is not in keepHashes.
+func (c *CoverStore) PruneUnreferenced(keepHashes map[string]bool) (removed int, freedBytes int64) {
+	if c == nil {
+		return 0, 0
+	}
+	keep := make(map[string]bool, len(keepHashes))
+	for k, v := range keepHashes {
+		if !v {
+			continue
+		}
+		if h := strings.ToLower(strings.TrimSpace(k)); h != "" {
+			keep[h] = true
+		}
+	}
+
+	c.mu.Lock()
+	removedKeys := make(map[string]bool)
+	for h, entry := range c.entries {
+		normH := strings.ToLower(strings.TrimSpace(h))
+		if keep[normH] {
+			continue
+		}
+		delete(c.entries, h)
+		removedKeys[normH] = true
+		removed++
+
+		fp := c.filePath(entry)
+		if st, err := os.Stat(fp); err == nil && !st.IsDir() {
+			if os.Remove(fp) == nil {
+				freedBytes += st.Size()
+			}
+		}
+	}
+
+	if dirEntries, err := os.ReadDir(c.dir); err == nil {
+		for _, de := range dirEntries {
+			if de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			ext := filepath.Ext(name)
+			if _, _, ok := coverContentTypeForExt(ext); !ok {
+				continue
+			}
+			stem := strings.ToLower(strings.TrimSuffix(name, ext))
+			if IsValidSHA256(stem) && keep[stem] {
+				continue
+			}
+			fp := filepath.Join(c.dir, name)
+			var sz int64
+			if info, iErr := de.Info(); iErr == nil && info != nil {
+				sz = info.Size()
+			}
+			if os.Remove(fp) == nil {
+				freedBytes += sz
+				if !removedKeys[stem] {
+					removedKeys[stem] = true
+					removed++
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if removed > 0 && c.onEventFn != nil {
+		c.onEventFn(LevelInfo, fmt.Sprintf("pruned %d unreferenced room cover(s) (freed %.1f KB)",
+			removed, float64(freedBytes)/1024))
+	}
+	return removed, freedBytes
+}

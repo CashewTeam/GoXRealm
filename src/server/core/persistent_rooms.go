@@ -28,6 +28,7 @@ type PersistentRoomConfig struct {
 	WorldAssetHash          string                  `json:"worldAssetHash,omitempty"`
 	WorldGlbHash            string                  `json:"worldGlbHash,omitempty"`
 	WorldRotationDeg        [3]float32              `json:"worldRotationDeg,omitempty"`
+	IsBuiltInDemo           bool                    `json:"isBuiltInDemo,omitempty"`
 	DisableCompanionAutoGLB bool                    `json:"-"`
 	NonPersistent           bool                    `json:"-"`
 }

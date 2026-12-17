@@ -20,6 +20,32 @@ type EmbeddedServerListener interface {
 	OnLog(level string, category string, message string)
 }
 
+var (
+	activeEmbMu sync.RWMutex
+	activeEmb   *EmbeddedServer
+)
+
+func setActiveEmbeddedServer(e *EmbeddedServer) {
+	activeEmbMu.Lock()
+	activeEmb = e
+	activeEmbMu.Unlock()
+}
+
+func clearActiveEmbeddedServer(e *EmbeddedServer) {
+	activeEmbMu.Lock()
+	if activeEmb == e {
+		activeEmb = nil
+	}
+	activeEmbMu.Unlock()
+}
+
+func currentActiveEmbeddedServer() *EmbeddedServer {
+	activeEmbMu.RLock()
+	e := activeEmb
+	activeEmbMu.RUnlock()
+	return e
+}
+
 // EmbeddedServer wraps core.Server and transport.Server inside the unified vrmclient.aar
 // so PICO headsets can host a LAN server in-process without a second gomobile binary.
 type EmbeddedServer struct {
@@ -107,6 +133,7 @@ func (e *EmbeddedServer) StartWithHost(
 	e.subID = subID
 	e.running = true
 	e.mu.Unlock()
+	setActiveEmbeddedServer(e)
 
 	go func() {
 		for ev := range evCh {
@@ -137,6 +164,7 @@ func (e *EmbeddedServer) Stop() error {
 	e.coreSrv = nil
 	e.cancel = nil
 	e.mu.Unlock()
+	clearActiveEmbeddedServer(e)
 
 	if cancel != nil {
 		cancel()
@@ -203,18 +231,22 @@ func (e *EmbeddedServer) RegisterDemoWorldRoom(
 	}
 	for _, r := range coreSrv.ListRooms() {
 		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
+			if !r.IsBuiltInDemo {
+				coreSrv.MarkRoomBuiltInDemo(r.RoomID, true)
+			}
 			return nil
 		}
 	}
 
 	_, err := coreSrv.CreatePersistentRoom(core.PersistentRoomConfig{
-		Name:       roomName,
-		MaxPlayers: maxPlayers,
-		LayoutType: protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType)),
-		WorldType:  protocol.WorldTypeUSD,
-		USDZPath:   strings.TrimSpace(usdzPath),
-		GLBPath:    strings.TrimSpace(glbPath),
-		CoverPath:  strings.TrimSpace(coverPath),
+		Name:          roomName,
+		MaxPlayers:    maxPlayers,
+		LayoutType:    protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType)),
+		WorldType:     protocol.WorldTypeUSD,
+		USDZPath:      strings.TrimSpace(usdzPath),
+		GLBPath:       strings.TrimSpace(glbPath),
+		CoverPath:     strings.TrimSpace(coverPath),
+		IsBuiltInDemo: true,
 	})
 	return err
 }
@@ -319,8 +351,23 @@ func (e *EmbeddedServer) GetLocalRoomJSON(roomID int) (string, error) {
 	return string(b), nil
 }
 
-// UpdateLocalRoomJSON updates an existing local embedded server room live (including Lobby #0 or custom rooms)
-// and returns the updated protocol.RoomInfo serialized as JSON.
+type localEmbeddedRoomUpdateReq struct {
+	Name           string                   `json:"name"`
+	MaxPlayers     int                      `json:"maxPlayers,omitempty"`
+	LayoutType     *protocol.RoomLayoutType `json:"layoutType,omitempty"`
+	RoundRadius    *float32                 `json:"roundRadius,omitempty"`
+	WorldType      *protocol.RoomWorldType  `json:"worldType,omitempty"`
+	USDZPath       string                   `json:"usdzPath,omitempty"`
+	WorldAssetHash string                   `json:"worldAssetHash,omitempty"`
+	GLBPath        string                   `json:"glbPath,omitempty"`
+	WorldGlbHash   string                   `json:"worldGlbHash,omitempty"`
+	CoverPath      *string                  `json:"coverPath,omitempty"`
+	CoverHash      *string                  `json:"coverHash,omitempty"`
+}
+
+// UpdateLocalRoomJSON updates an existing non-USD local embedded server room live (including Lobby #0 or custom rooms,
+// plus optional room cover set/replace/clear with CoverStore GC) and returns the updated protocol.RoomInfo serialized as JSON.
+// Strictly rejects USD rooms and switching to WorldTypeUSD.
 func (e *EmbeddedServer) UpdateLocalRoomJSON(roomID int, reqJSON string) (string, error) {
 	e.mu.Lock()
 	coreSrv := e.coreSrv
@@ -332,35 +379,38 @@ func (e *EmbeddedServer) UpdateLocalRoomJSON(roomID int, reqJSON string) (string
 	if roomID < 0 {
 		return "", core.ErrRoomNotFound
 	}
-	var req localEmbeddedRoomCreateReq
+	var req localEmbeddedRoomUpdateReq
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return "", err
 	}
-	wt := protocol.NormalizeRoomWorldType(req.WorldType)
-	lay := protocol.NormalizeRoomLayout(req.LayoutType)
-	glbPath := strings.TrimSpace(req.GLBPath)
-	glbHash := strings.TrimSpace(req.WorldGlbHash)
-	if req.ClearGLB {
-		glbPath = ""
-		glbHash = ""
+	if (req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD) ||
+		strings.TrimSpace(req.USDZPath) != "" ||
+		strings.TrimSpace(req.GLBPath) != "" ||
+		strings.TrimSpace(req.WorldAssetHash) != "" ||
+		strings.TrimSpace(req.WorldGlbHash) != "" {
+		return "", core.ErrUSDWorldLocked
 	}
-	updated, err := coreSrv.UpdatePersistentRoom(core.PersistentRoomConfig{
-		RoomID:                  uint32(roomID),
-		Name:                    strings.TrimSpace(req.Name),
-		MaxPlayers:              req.MaxPlayers,
-		LayoutType:              lay,
-		RoundRadius:             req.RoundRadius,
-		WorldType:               wt,
-		USDZPath:                strings.TrimSpace(req.USDZPath),
-		WorldAssetHash:          strings.TrimSpace(req.WorldAssetHash),
-		GLBPath:                 glbPath,
-		WorldGlbHash:            glbHash,
-		CoverPath:               strings.TrimSpace(req.CoverPath),
-		CoverHash:               strings.TrimSpace(req.CoverHash),
-		WorldRotationDeg:        req.WorldRotationDeg,
-		DisableCompanionAutoGLB: req.ClearGLB,
-		NonPersistent:           !req.Persistent && wt != protocol.WorldTypeUSD && uint32(roomID) != protocol.LobbyRoomID,
-	})
+	updateCover := req.CoverPath != nil || req.CoverHash != nil
+	var coverPath, coverHash string
+	if req.CoverPath != nil {
+		coverPath = strings.TrimSpace(*req.CoverPath)
+	}
+	if req.CoverHash != nil {
+		coverHash = strings.TrimSpace(*req.CoverHash)
+	}
+	updated, err := coreSrv.UpdateLocalClientRoom(
+		protocol.RoomUpdateRequest{
+			RoomID:      uint32(roomID),
+			Name:        strings.TrimSpace(req.Name),
+			MaxPlayers:  req.MaxPlayers,
+			LayoutType:  req.LayoutType,
+			RoundRadius: req.RoundRadius,
+			WorldType:   req.WorldType,
+		},
+		updateCover,
+		coverPath,
+		coverHash,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -383,7 +433,7 @@ func (e *EmbeddedServer) DeleteLocalRoom(roomID int) error {
 	if roomID <= 0 {
 		return errors.New("默认公共大厅不可删除")
 	}
-	return coreSrv.DeletePersistentRoom(uint32(roomID))
+	return coreSrv.DeleteClientRoom(uint32(roomID))
 }
 
 // LocalIPv4 returns the preferred non-loopback LAN "ip:port" address for display, or loopback fallback.

@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	clientcore "vrmlanserver/src/client/core"
+	servercore "vrmlanserver/src/server/core"
 	"vrmlanserver/src/shared/apppath"
 	"vrmlanserver/src/shared/protocol"
 )
@@ -509,6 +510,19 @@ func (b *localBridge) makeClientCallbacks(serverID string, ownerFn func() *clien
 				return
 			}
 			b.emitEvent("player_role_updated", ev)
+		},
+		OnRoomsUpdated: func(ev protocol.RoomsUpdatedData) {
+			if serverID != "" || !isActive() {
+				return
+			}
+			rooms := ev.Rooms
+			if rooms == nil {
+				rooms = []protocol.RoomInfo{}
+			}
+			b.emitEvent("rooms_updated", map[string]any{
+				"rooms":         rooms,
+				"deletedRoomId": ev.DeletedRoomID,
+			})
 		},
 		OnChat: func(msg protocol.ChatBroadcastData) {
 			if !isActive() {
@@ -2636,6 +2650,7 @@ func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"connected": inRoom,
 		"inRoom":    inRoom,
+		"isAdmin":   cl != nil && cl.IsAdmin(),
 		"serverId":  srvID,
 		"room":      cl.Room(),
 		"playerId":  cl.PlayerID(),
@@ -3063,63 +3078,135 @@ func (b *localBridge) handleServerRoomCreate(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (b *localBridge) handleServerRoomDetailGet(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id != embeddedServerConnID {
-		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "仅本地内置服务器支持读取房间编辑详情"})
-		return
+func normalizeBridgeServerID(raw string) string {
+	id := strings.TrimSpace(raw)
+	if norm := protocol.NormalizeUUID(id); norm != "" {
+		return norm
 	}
+	return id
+}
+
+func roomAdminHTTPStatus(err error) int {
+	switch {
+	case errors.Is(err, servercore.ErrUSDWorldLocked),
+		errors.Is(err, servercore.ErrAdminRequired),
+		errors.Is(err, servercore.ErrBuiltInDemoRoomProtected):
+		return http.StatusForbidden
+	case errors.Is(err, servercore.ErrRoomNotFound):
+		return http.StatusNotFound
+	default:
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "not found") {
+			return http.StatusNotFound
+		}
+		if strings.Contains(msg, "forbidden") || strings.Contains(msg, "locked") {
+			return http.StatusForbidden
+		}
+		return http.StatusBadRequest
+	}
+}
+
+func (b *localBridge) handleServerRoomDetailGet(w http.ResponseWriter, r *http.Request) {
+	id := normalizeBridgeServerID(r.PathValue("id"))
 	rid64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("roomId")), 10, 32)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid roomId"})
 		return
 	}
-	if b.embedded == nil {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
+	if id == embeddedServerConnID {
+		if b.embedded == nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
+			return
+		}
+		snap, err := b.embedded.GetLocalRoom(uint32(rid64))
+		if err != nil {
+			writeBridgeJSON(w, roomAdminHTTPStatus(err), map[string]string{"error": err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"serverId": id,
+			"room":     snap,
+		})
 		return
 	}
-	snap, err := b.embedded.GetLocalRoom(uint32(rid64))
+	if b.multiMgr == nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": "multi-server manager unavailable"})
+		return
+	}
+	info, err := b.multiMgr.GetServerRoomInfo(r.Context(), id, uint32(rid64))
 	if err != nil {
-		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		writeBridgeJSON(w, roomAdminHTTPStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"serverId": id,
-		"room":     snap,
+		"room":     info,
 	})
 }
 
 func (b *localBridge) handleServerRoomUpdate(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id != embeddedServerConnID {
-		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "仅本地内置服务器支持编辑房间配置"})
-		return
-	}
+	id := normalizeBridgeServerID(r.PathValue("id"))
 	rid64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("roomId")), 10, 32)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid roomId"})
 		return
 	}
-	var req LocalRoomCreateRequest
+	var req LocalRoomUpdateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	if b.embedded == nil {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
+	if (req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD) ||
+		strings.TrimSpace(req.USDZPath) != "" ||
+		strings.TrimSpace(req.GLBPath) != "" ||
+		strings.TrimSpace(req.WorldAssetHash) != "" ||
+		strings.TrimSpace(req.WorldGlbHash) != "" {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": servercore.ErrUSDWorldLocked.Error()})
 		return
 	}
-	updated, err := b.embedded.UpdateLocalRoom(uint32(rid64), req)
-	if err != nil {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	rooms := []protocol.RoomInfo{}
-	if b.multiMgr != nil {
-		if refreshed, rErr := b.multiMgr.RefreshServerRooms(r.Context(), id); rErr == nil && refreshed != nil {
-			rooms = refreshed
+
+	if id == embeddedServerConnID {
+		if b.embedded == nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
+			return
 		}
+		updated, err := b.embedded.UpdateLocalRoom(uint32(rid64), req)
+		if err != nil {
+			writeBridgeJSON(w, roomAdminHTTPStatus(err), map[string]string{"error": err.Error()})
+			return
+		}
+		rooms := []protocol.RoomInfo{}
+		if b.multiMgr != nil {
+			if refreshed, rErr := b.multiMgr.RefreshServerRooms(r.Context(), id); rErr == nil && refreshed != nil {
+				rooms = refreshed
+			}
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"serverId": id,
+			"room":     updated,
+			"rooms":    rooms,
+		})
+		return
+	}
+
+	if b.multiMgr == nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": "multi-server manager unavailable"})
+		return
+	}
+	updated, rooms, err := b.multiMgr.UpdateServerRoom(r.Context(), id, protocol.RoomUpdateRequest{
+		RoomID:      uint32(rid64),
+		Name:        strings.TrimSpace(req.Name),
+		MaxPlayers:  req.MaxPlayers,
+		LayoutType:  req.LayoutType,
+		RoundRadius: req.RoundRadius,
+		WorldType:   req.WorldType,
+	})
+	if err != nil {
+		writeBridgeJSON(w, roomAdminHTTPStatus(err), map[string]string{"error": err.Error()})
+		return
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -3130,34 +3217,55 @@ func (b *localBridge) handleServerRoomUpdate(w http.ResponseWriter, r *http.Requ
 }
 
 func (b *localBridge) handleServerRoomDelete(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id != embeddedServerConnID {
-		writeBridgeJSON(w, http.StatusForbidden, map[string]string{"error": "仅本地内置服务器支持删除房间"})
-		return
-	}
+	id := normalizeBridgeServerID(r.PathValue("id"))
 	rid64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("roomId")), 10, 32)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid roomId"})
 		return
 	}
-	if b.embedded == nil {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
+	if uint32(rid64) == protocol.LobbyRoomID {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "默认公共大厅不可删除"})
 		return
 	}
-	if err := b.embedded.DeleteLocalRoom(uint32(rid64)); err != nil {
-		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	rooms := []protocol.RoomInfo{}
-	if b.multiMgr != nil {
-		if refreshed, rErr := b.multiMgr.RefreshServerRooms(r.Context(), id); rErr == nil && refreshed != nil {
-			rooms = refreshed
+
+	if id == embeddedServerConnID {
+		if b.embedded == nil {
+			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
+			return
 		}
+		if err := b.embedded.DeleteLocalRoom(uint32(rid64)); err != nil {
+			writeBridgeJSON(w, roomAdminHTTPStatus(err), map[string]string{"error": err.Error()})
+			return
+		}
+		rooms := []protocol.RoomInfo{}
+		if b.multiMgr != nil {
+			if refreshed, rErr := b.multiMgr.RefreshServerRooms(r.Context(), id); rErr == nil && refreshed != nil {
+				rooms = refreshed
+			}
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"serverId":      id,
+			"deletedRoomId": uint32(rid64),
+			"rooms":         rooms,
+		})
+		return
+	}
+
+	if b.multiMgr == nil {
+		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": "multi-server manager unavailable"})
+		return
+	}
+	rooms, err := b.multiMgr.DeleteServerRoom(r.Context(), id, uint32(rid64))
+	if err != nil {
+		writeBridgeJSON(w, roomAdminHTTPStatus(err), map[string]string{"error": err.Error()})
+		return
 	}
 	writeBridgeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"serverId": id,
-		"rooms":    rooms,
+		"ok":            true,
+		"serverId":      id,
+		"deletedRoomId": uint32(rid64),
+		"rooms":         rooms,
 	})
 }
 

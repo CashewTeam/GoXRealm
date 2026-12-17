@@ -74,6 +74,7 @@ type RoomSnapshot struct {
 	CoverPath           string                  `json:"coverPath,omitempty"`
 	CoverURL            string                  `json:"coverUrl,omitempty"`
 	Persistent          bool                    `json:"persistent,omitempty"`
+	IsBuiltInDemo       bool                    `json:"isBuiltInDemo,omitempty"`
 	MaxPlayers          int                     `json:"maxPlayers"`
 	Players             []PlayerSnapshot        `json:"players"`
 }

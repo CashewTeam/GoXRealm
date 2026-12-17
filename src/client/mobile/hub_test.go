@@ -370,3 +370,230 @@ gotEvent:
 		}
 	}
 }
+
+func TestMobileHubAdminSnapshotRoomEditDeleteAndLiveRoomsBroadcast(t *testing.T) {
+	const (
+		adminUUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		guestUUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	)
+
+	tmpSrv := t.TempDir()
+	usdzPath := filepath.Join(tmpSrv, "ServerUSD.usdz")
+	if err := os.WriteFile(usdzPath, []byte("PK\x03\x04remote-usd-scene-payload"), 0o600); err != nil {
+		t.Fatalf("write usdz: %v", err)
+	}
+
+	cfg := servercore.DefaultConfig()
+	cfg.ServerName = "AdminHubSrv"
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.EnableLANDiscovery = false
+	cfg.EnableUSDWorlds = true
+	cfg.AvatarCacheDir = filepath.Join(tmpSrv, "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmpSrv, "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmpSrv, "covers")
+	cfg.EmptyRoomTTL = 80 * time.Millisecond
+	cfg.AdminUUIDs = []string{adminUUID}
+
+	srv := servercore.NewServer(cfg)
+	usdRoom, err := srv.CreatePersistentRoom(servercore.PersistentRoomConfig{
+		Name:      "RemoteUSDHall",
+		WorldType: 2,
+		USDZPath:  usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreatePersistentRoom(USD): %v", err)
+	}
+
+	gw := transport.NewServer(srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("start gateway: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = gw.Stop(stopCtx)
+		stopCancel()
+	}()
+
+	adminHub := mobile.NewMobileHub()
+	defer adminHub.Close()
+	adminListener := newTestHubListener()
+	adminHub.SetListener(adminListener)
+	_ = adminHub.SetDataDir(t.TempDir(), t.TempDir())
+	adminHub.SetIdentity(adminUUID, "PicoAdmin", "")
+
+	guestHub := mobile.NewMobileHub()
+	defer guestHub.Close()
+	guestListener := newTestHubListener()
+	guestHub.SetListener(guestListener)
+	_ = guestHub.SetDataDir(t.TempDir(), t.TempDir())
+	guestHub.SetIdentity(guestUUID, "PicoGuest", "")
+
+	srvJSON, _ := json.Marshal([]map[string]any{
+		{"id": "remote-1", "name": "RemoteOne", "address": gw.Addr(), "password": "", "autoConnect": true},
+	})
+	if err := adminHub.SyncServersJSON(string(srvJSON), false, "", "", ""); err != nil {
+		t.Fatalf("adminHub SyncServersJSON: %v", err)
+	}
+	if err := guestHub.SyncServersJSON(string(srvJSON), false, "", "", ""); err != nil {
+		t.Fatalf("guestHub SyncServersJSON: %v", err)
+	}
+
+	parseConn := func(hub *mobile.MobileHub) (connected bool, isAdmin bool, rooms []struct {
+		RoomID uint32 `json:"roomId"`
+		Name   string `json:"name"`
+	}) {
+		var snap struct {
+			Connections []struct {
+				ID      string `json:"id"`
+				State   string `json:"state"`
+				IsAdmin bool   `json:"isAdmin"`
+				Rooms   []struct {
+					RoomID uint32 `json:"roomId"`
+					Name   string `json:"name"`
+				} `json:"rooms"`
+			} `json:"connections"`
+		}
+		if json.Unmarshal([]byte(hub.GetConnectionsJSON()), &snap) == nil && len(snap.Connections) == 1 {
+			c := snap.Connections[0]
+			return c.State == "connected", c.IsAdmin, c.Rooms
+		}
+		return false, false, nil
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c1, a1, r1 := parseConn(adminHub)
+		c2, _, r2 := parseConn(guestHub)
+		if c1 && a1 && c2 && len(r1) >= 2 && len(r2) >= 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if c1, a1, _ := parseConn(adminHub); !c1 || !a1 {
+		t.Fatalf("expected adminHub connected with isAdmin=true, got %s", adminHub.GetConnectionsJSON())
+	}
+	if c2, a2, _ := parseConn(guestHub); !c2 || a2 {
+		t.Fatalf("expected guestHub connected with isAdmin=false, got %s", guestHub.GetConnectionsJSON())
+	}
+
+	// Dynamic admin grant & revoke in social mode updates guestHub.GetConnectionsJSON() live
+	srv.SetAdmin(guestUUID, true)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, isAdm, _ := parseConn(guestHub); isAdm {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, isAdm, _ := parseConn(guestHub); !isAdm {
+		t.Fatalf("expected guestHub isAdmin=true after SetAdmin(true), got %s", guestHub.GetConnectionsJSON())
+	}
+	srv.SetAdmin(guestUUID, false)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, isAdm, _ := parseConn(guestHub); !isAdm {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Create a custom non-USD room and immediately join it on guestHub so it stays alive >80ms while we test edit/delete
+	createdRaw, err := adminHub.CreateServerRoomJSON("remote-1", `{"name":"CafeToEdit","maxPlayers":6}`, 4000)
+	if err != nil {
+		t.Fatalf("CreateServerRoomJSON: %v", err)
+	}
+	var created struct {
+		RoomID int `json:"roomId"`
+	}
+	_ = json.Unmarshal([]byte(createdRaw), &created)
+	if _, err := guestHub.JoinServerRoomJSON("remote-1", created.RoomID, gw.Addr(), "", 4000); err != nil {
+		t.Fatalf("guestHub JoinServerRoomJSON: %v", err)
+	}
+
+	// Non-admin hub cannot edit or delete
+	if _, err := guestHub.UpdateServerRoomJSON("remote-1", created.RoomID, `{"name":"Illegal"}`, 3000); err == nil {
+		t.Fatal("expected non-admin UpdateServerRoomJSON to fail")
+	}
+	if err := guestHub.DeleteServerRoom("remote-1", created.RoomID, 3000); err == nil {
+		t.Fatal("expected non-admin DeleteServerRoom to fail")
+	}
+
+	// Admin hub CANNOT edit USD room or switch non-USD room to worldType=2
+	if _, err := adminHub.UpdateServerRoomJSON("remote-1", int(usdRoom.RoomID), `{"name":"TryEditUSD","worldType":0}`, 3000); err == nil {
+		t.Fatal("expected UpdateServerRoomJSON on USD room to fail with ErrUSDWorldLocked")
+	}
+	if _, err := adminHub.UpdateServerRoomJSON("remote-1", created.RoomID, `{"name":"TrySwitchUSD","worldType":2}`, 3000); err == nil {
+		t.Fatal("expected switching non-USD room to worldType=2 to fail")
+	}
+
+	// Admin hub edits remote custom non-USD room from social mode!
+	updatedRaw, err := adminHub.UpdateServerRoomJSON("remote-1", created.RoomID, `{"name":"RenamedRemoteCafe","maxPlayers":7,"layoutType":1,"roundRadius":1.6,"worldType":1}`, 4000)
+	if err != nil {
+		t.Fatalf("adminHub UpdateServerRoomJSON: %v", err)
+	}
+	var updatedRoom struct {
+		Name       string `json:"name"`
+		LayoutType int    `json:"layoutType"`
+		WorldType  int    `json:"worldType"`
+	}
+	if err := json.Unmarshal([]byte(updatedRaw), &updatedRoom); err != nil || updatedRoom.Name != "RenamedRemoteCafe" || updatedRoom.LayoutType != 1 || updatedRoom.WorldType != 1 {
+		t.Fatalf("unexpected updatedRoom: %s (%v)", updatedRaw, err)
+	}
+
+	// Admin hub deletes custom room -> guestHub is evicted to social mode AND guestHub's room list removes the room (no ghost room!)
+	if err := adminHub.DeleteServerRoom("remote-1", 0, 3000); err == nil {
+		t.Fatal("expected deleting Lobby #0 to fail")
+	}
+	if err := adminHub.DeleteServerRoom("remote-1", created.RoomID, 4000); err != nil {
+		t.Fatalf("adminHub DeleteServerRoom: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, guestRooms := parseConn(guestHub)
+		found := false
+		for _, r := range guestRooms {
+			if int(r.RoomID) == created.RoomID {
+				found = true
+			}
+		}
+		if !found && !guestHub.IsInRoom() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_, _, finalGuestRooms := parseConn(guestHub)
+	for _, r := range finalGuestRooms {
+		if int(r.RoomID) == created.RoomID {
+			t.Fatalf("ghost room #%d remained in guestHub connections snapshot after admin delete!", created.RoomID)
+		}
+	}
+
+	// Create an empty custom non-USD room and verify EmptyRoomTTL (80ms) auto-destroys it and pushes rooms_updated to guestHub!
+	ephemeralRaw, err := adminHub.CreateServerRoomJSON("remote-1", `{"name":"Ephemeral60sTest","maxPlayers":4}`, 4000)
+	if err != nil {
+		t.Fatalf("CreateServerRoomJSON ephemeral: %v", err)
+	}
+	var ephemeral struct {
+		RoomID uint32 `json:"roomId"`
+	}
+	_ = json.Unmarshal([]byte(ephemeralRaw), &ephemeral)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, guestRooms := parseConn(guestHub)
+		stillPresent := false
+		for _, r := range guestRooms {
+			if r.RoomID == ephemeral.RoomID {
+				stillPresent = true
+			}
+		}
+		if !stillPresent {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected auto-destroyed empty room #%d to be removed from guestHub via rooms_updated", ephemeral.RoomID)
+}

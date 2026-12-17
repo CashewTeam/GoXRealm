@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -302,5 +303,223 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 	}
 	if len(ctrl2.Snapshot().Rooms) != 1 {
 		t.Fatalf("expected only Lobby remaining after delete, got %+v", ctrl2.Snapshot().Rooms)
+	}
+}
+
+func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	usdzPath := filepath.Join(tmp, "Gallery.usdz")
+	if err := os.WriteFile(usdzPath, bytes.Repeat([]byte("USDZ-SCROLL-TEST-"), 1024), 0o644); err != nil {
+		t.Fatalf("write usdz: %v", err)
+	}
+
+	ctrl, err := NewServerController(cfgPath)
+	if err != nil {
+		t.Fatalf("new controller: %v", err)
+	}
+	defer ctrl.Close()
+
+	cfg := core.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	if err := ctrl.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Populate 12 persistent rooms so the Rooms tab has a deep scrollable list.
+	var createdIDs []uint32
+	for i := 1; i <= 12; i++ {
+		wt := protocol.WorldTypeDefault
+		uPath := ""
+		if i >= 9 {
+			wt = protocol.WorldTypeUSD
+			uPath = usdzPath
+		}
+		rm, err := ctrl.CreateRoom(core.PersistentRoomConfig{
+			Name:        fmt.Sprintf("DeepRoom-%02d", i),
+			MaxPlayers:  8,
+			LayoutType:  protocol.RoomLayoutRound,
+			RoundRadius: 1.25,
+			WorldType:   wt,
+			USDZPath:    uPath,
+		})
+		if err != nil {
+			t.Fatalf("create room %d: %v", i, err)
+		}
+		createdIDs = append(createdIDs, rm.RoomID)
+	}
+
+	app := NewServerApp(ctrl)
+	app.disableClipboard = true
+	app.disableDialogs = true
+	tester := ui.NewTester(app.View, 980, 680)
+	tester.Frame()
+
+	if app.roomsScroll.MaxY < 400 {
+		t.Fatalf("expected scrollable room list (MaxY >= 400), got MaxY=%v", app.roomsScroll.MaxY)
+	}
+
+	// Scroll down near the bottom of the room list.
+	tester.Move(480, 460)
+	tester.Scroll(480, 460, 0, app.roomsScroll.MaxY)
+	tester.Frame()
+	scrolledY := app.roomsScroll.Y
+	if scrolledY < 350 {
+		t.Fatalf("expected roomsScroll.Y >= 350 after scrolling down, got %v (MaxY=%v)", scrolledY, app.roomsScroll.MaxY)
+	}
+
+	// Verify tab switches & conditional banners preserve roomsScroll.Y.
+	app.activeTab = 1
+	tester.Frame()
+	app.activeTab = 2
+	tester.Frame()
+	app.activeTab = 0
+	tester.Frame()
+	if app.roomsScroll.Y != scrolledY {
+		t.Fatalf("expected roomsScroll.Y preserved across tab switches (%v), got %v", scrolledY, app.roomsScroll.Y)
+	}
+
+	// Click "编辑" on room #10 (near the bottom of the scrolled list).
+	targetRoomA := createdIDs[9]  // Room #10 (USD world)
+	targetRoomB := createdIDs[10] // Room #11 (USD world)
+	if err := tester.Click(fmt.Sprintf("编辑房间 #%d", targetRoomA)); err != nil {
+		t.Fatalf("click edit on room #%d: %v", targetRoomA, err)
+	}
+	tester.Frame()
+
+	if !app.roomEditorOpen || !app.roomEditing || app.roomEditID != targetRoomA {
+		t.Fatalf("expected inline editor open for room #%d, got open=%v editing=%v id=%d",
+			targetRoomA, app.roomEditorOpen, app.roomEditing, app.roomEditID)
+	}
+	if app.roomsScroll.Y < 350 {
+		t.Fatalf("editing room #%d jumped toward top: roomsScroll.Y=%v (was %v)", targetRoomA, app.roomsScroll.Y, scrolledY)
+	}
+	if !tester.HasText("收起编辑") || !tester.HasText("编辑中") {
+		t.Fatal("expected active card to show '收起编辑' button and '编辑中' pill")
+	}
+	if !tester.HasText("基础信息") || !tester.HasText("空间与排布") || !tester.HasText("USD 世界资源") || !tester.HasText("房间封面预览与选择") {
+		t.Fatal("expected polished editor sections rendered inline")
+	}
+
+	// Verify inline editor is rendered directly BELOW room #10's card header (not at the top of the list).
+	cardHeaderRect, okHeader := tester.Find(fmt.Sprintf("房间 #%d · DeepRoom-10", targetRoomA))
+	editorTitleRect, okEditor := tester.Find(fmt.Sprintf("编辑房间 #%d", targetRoomA))
+	if !okHeader || !okEditor {
+		t.Fatalf("expected both card header (%v) and inline editor title (%v) found", okHeader, okEditor)
+	}
+	if editorTitleRect.Y <= cardHeaderRect.Y {
+		t.Fatalf("expected inline editor (Y=%v) to render below room #%d header (Y=%v)",
+			editorTitleRect.Y, targetRoomA, cardHeaderRect.Y)
+	}
+
+	// Smoothly switch inline editing from room #10 directly to room #11 below it without jumping to top!
+	// Scroll down past the expanded #10 card so room #11's edit button is visible in the viewport.
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := tester.Click(fmt.Sprintf("编辑房间 #%d", targetRoomB)); err == nil {
+			break
+		} else if attempt == 2 {
+			t.Fatalf("switch inline edit to room #%d: %v", targetRoomB, err)
+		}
+		tester.Move(480, 460)
+		tester.Scroll(480, 460, 0, 260)
+		tester.Frame()
+	}
+	tester.Frame()
+
+	if !app.roomEditorOpen || !app.roomEditing || app.roomEditID != targetRoomB {
+		t.Fatalf("expected inline editor switched to room #%d, got open=%v editing=%v id=%d",
+			targetRoomB, app.roomEditorOpen, app.roomEditing, app.roomEditID)
+	}
+	if app.roomsScroll.Y < 350 {
+		t.Fatalf("switching inline edit to room #%d jumped toward top: roomsScroll.Y=%v", targetRoomB, app.roomsScroll.Y)
+	}
+	cardBRect, okCardB := tester.Find(fmt.Sprintf("房间 #%d · DeepRoom-11", targetRoomB))
+	if !okCardB || cardBRect.Y < 200 || cardBRect.Y > 650 {
+		t.Fatalf("expected room #%d header anchored inside visible viewport after collapse of upper card, got rect=%+v ok=%v",
+			targetRoomB, cardBRect, okCardB)
+	}
+
+	// Trigger inline validation error and verify feedback is shown right inside the inline action bar without jumping.
+	app.roomMaxPlayers = "0"
+	app.submitRoomFormAsync()
+	tester.Frame()
+	if !tester.HasText("房间最大人数必须为 1~1000 的整数") {
+		t.Fatal("expected inline validation error feedback rendered inside editor")
+	}
+	if app.roomsScroll.Y < 350 {
+		t.Fatalf("validation error caused scroll jump: roomsScroll.Y=%v", app.roomsScroll.Y)
+	}
+
+	// Fix form, save room #11, and verify scroll stays down at room #11 while toolbar shows success summary.
+	app.roomMaxPlayers = "9"
+	app.roomName = "DeepRoom-11-InlineSaved"
+	app.submitRoomFormAsync()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		saving, _, _ := app.roomStatus()
+		if !saving && !app.roomEditorOpen {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tester.Frame()
+	if app.roomEditorOpen {
+		t.Fatal("expected inline editor closed after successful save")
+	}
+	if app.roomsScroll.Y < 300 {
+		t.Fatalf("saving inline room edit jumped scroll to top: roomsScroll.Y=%v", app.roomsScroll.Y)
+	}
+	if !tester.HasText("DeepRoom-11-InlineSaved") {
+		t.Fatal("expected updated room name visible after save")
+	}
+
+	// Finally, verify clicking "+ 新建房间" in the pinned toolbar opens "新建持久化房间" right under the top toolbar,
+	// AND scrolling down from an open top create-editor to click "编辑" on a bottom room compensates the
+	// collapsed top panel height so the clicked bottom card stays anchored in view without jumping!
+	if err := tester.Click("+ 新建房间"); err != nil {
+		t.Fatalf("click '+ 新建房间' from pinned toolbar while scrolled: %v", err)
+	}
+	tester.Frame()
+	if !app.roomEditorOpen || app.roomEditing || app.roomsScroll.Y != 0 {
+		t.Fatalf("expected create-room editor open at top (Y=0), got open=%v editing=%v Y=%v",
+			app.roomEditorOpen, app.roomEditing, app.roomsScroll.Y)
+	}
+	if !tester.HasText("新建持久化房间") {
+		t.Fatal("expected '新建持久化房间' header visible right below toolbar")
+	}
+
+	// Scroll down to bottom while create-room editor is still open at the top, then click edit on room #10.
+	tester.Move(480, 460)
+	tester.Scroll(480, 460, 0, app.roomsScroll.MaxY)
+	tester.Frame()
+	if err := tester.Click(fmt.Sprintf("编辑房间 #%d", targetRoomA)); err != nil {
+		t.Fatalf("switch from top create-editor directly to bottom room #%d: %v", targetRoomA, err)
+	}
+	tester.Frame()
+	if !app.roomEditorOpen || !app.roomEditing || app.roomEditID != targetRoomA || app.roomsScroll.Y < 300 {
+		t.Fatalf("expected smooth switch to room #%d without jumping to top, got open=%v editing=%v id=%d Y=%v",
+			targetRoomA, app.roomEditorOpen, app.roomEditing, app.roomEditID, app.roomsScroll.Y)
+	}
+	cardARect, okCardA := tester.Find(fmt.Sprintf("房间 #%d · DeepRoom-10", targetRoomA))
+	if !okCardA || cardARect.Y < 180 || cardARect.Y > 650 {
+		t.Fatalf("expected room #%d anchored in viewport after top create-editor collapsed, got rect=%+v ok=%v",
+			targetRoomA, cardARect, okCardA)
+	}
+
+	// Clicking "收起编辑" collapses inline editing in-place without resetting scroll to 0.
+	if err := tester.Click(fmt.Sprintf("收起编辑房间 #%d", targetRoomA)); err != nil {
+		t.Fatalf("click '收起编辑' on room #%d: %v", targetRoomA, err)
+	}
+	tester.Frame()
+	if app.roomEditorOpen || app.roomEditing || app.roomsScroll.Y < 300 {
+		t.Fatalf("expected collapsed inline editor with preserved scroll (Y>=300), got open=%v editing=%v Y=%v",
+			app.roomEditorOpen, app.roomEditing, app.roomsScroll.Y)
 	}
 }

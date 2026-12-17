@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,6 +16,13 @@ import (
 	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
 )
+
+var ErrAdminRequired = errors.New("admin privileges required")
+
+type emptyRoomTimerEntry struct {
+	gen   uint64
+	timer *time.Timer
+}
 
 // Server is the pure-Go core engine managing rooms, player sessions, crypto key distribution, and realtime relay.
 type Server struct {
@@ -31,6 +39,8 @@ type Server struct {
 	players       map[uint32]*Player
 	playersByUUID map[string]*Player
 	adminUUIDs    map[string]struct{}
+	emptyTimers   map[uint32]emptyRoomTimerEntry
+	emptyTimerSeq uint64
 
 	nextPlayerID  atomic.Uint32
 	nextRoomID    atomic.Uint32
@@ -62,6 +72,7 @@ func NewServer(cfg Config) *Server {
 		players:       make(map[uint32]*Player),
 		playersByUUID: make(map[string]*Player),
 		adminUUIDs:    make(map[string]struct{}, len(cfg.AdminUUIDs)),
+		emptyTimers:   make(map[uint32]emptyRoomTimerEntry),
 		events:        newEventBus(),
 	}
 	for _, u := range cfg.AdminUUIDs {
@@ -210,6 +221,12 @@ func (s *Server) loadPersistentRoomsOnInit() {
 			break
 		}
 	}
+	s.pruneUnreferencedAssets()
+	for _, rc := range configs {
+		if rc.RoomID != protocol.LobbyRoomID {
+			s.armEmptyRoomTimerIfEmpty(rc.RoomID, true)
+		}
+	}
 }
 
 func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
@@ -235,6 +252,9 @@ func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
 		}
 		room = newRoomWithRadius(rc.RoomID, name, maxPlayers, layout, protocol.WorldTypeDefault, radius)
 		room.SetPersistent(true)
+		if rc.IsBuiltInDemo {
+			room.SetBuiltInDemo(true)
+		}
 		s.rooms[rc.RoomID] = room
 	}
 
@@ -340,6 +360,9 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 
 	room := newRoomWithRadius(id, name, maxPlayers, layout, wt, radius)
 	room.SetPersistent(true)
+	if req.IsBuiltInDemo {
+		room.SetBuiltInDemo(true)
+	}
 	if coverHash != "" {
 		room.SetCover(coverHash, req.CoverPath)
 	}
@@ -362,8 +385,12 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 	if err := s.persistRoomsToDisk(); err != nil {
 		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
 	}
+	if wt != protocol.WorldTypeUSD {
+		s.armEmptyRoomTimerIfEmpty(id, true)
+	}
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created persistent room #%d %q (world=%s, cover=%v)",
 		id, name, wt.String(), coverHash != ""))
+	s.broadcastRoomsUpdated(0)
 	return room.Info(), nil
 }
 
@@ -434,6 +461,9 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 	seats := room.UpdateSettings(name, maxPlayers, layout, radius)
 	if req.RoomID != protocol.LobbyRoomID {
 		room.SetPersistent(!req.NonPersistent || wt == protocol.WorldTypeUSD)
+		if req.IsBuiltInDemo {
+			room.SetBuiltInDemo(true)
+		}
 	}
 	room.SetCover(coverHash, req.CoverPath)
 
@@ -478,9 +508,213 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 	if err := s.persistRoomsToDisk(); err != nil {
 		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
 	}
+	s.pruneUnreferencedAssets()
+	if room.ID != protocol.LobbyRoomID {
+		if room.WorldType() == protocol.WorldTypeUSD {
+			s.disarmEmptyRoomTimer(room.ID)
+		} else {
+			s.armEmptyRoomTimerIfEmpty(room.ID, false)
+		}
+	}
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("updated room #%d %q (world=%s, cover=%v)",
 		room.ID, name, wt.String(), coverHash != ""))
+	s.broadcastRoomsUpdated(0)
 	return room.Info(), nil
+}
+
+// UpdateClientRoom edits non-USD room settings (name, maxPlayers, layoutType, roundRadius, worldType 0/1)
+// from a client admin or embedded client endpoint. Strictly rejects WorldTypeUSD targets or switching to WorldTypeUSD.
+func (s *Server) UpdateClientRoom(req protocol.RoomUpdateRequest) (protocol.RoomInfo, error) {
+	return s.UpdateLocalClientRoom(req, false, "", "")
+}
+
+// UpdateLocalClientRoom edits a non-USD room with optional local room cover image update/clear + CoverStore GC.
+// Strictly rejects WorldTypeUSD targets or switching to WorldTypeUSD, and preserves 60s EmptyRoomTTL on custom rooms.
+func (s *Server) UpdateLocalClientRoom(
+	req protocol.RoomUpdateRequest,
+	updateCover bool,
+	coverPath string,
+	coverHash string,
+) (protocol.RoomInfo, error) {
+	s.mu.RLock()
+	room, exists := s.rooms[req.RoomID]
+	maxCap := s.cfg.MaxPlayers
+	defRadius := s.cfg.DefaultRoundRadius
+	s.mu.RUnlock()
+	if !exists || room == nil {
+		return protocol.RoomInfo{}, ErrRoomNotFound
+	}
+
+	curWT := room.WorldType()
+	if curWT == protocol.WorldTypeUSD {
+		return protocol.RoomInfo{}, ErrUSDWorldLocked
+	}
+	wt := curWT
+	if req.WorldType != nil {
+		wt = protocol.NormalizeRoomWorldType(*req.WorldType)
+	}
+	if wt == protocol.WorldTypeUSD {
+		return protocol.RoomInfo{}, ErrUSDWorldLocked
+	}
+
+	var resolvedCoverHash string
+	if updateCover {
+		var err error
+		resolvedCoverHash, err = s.resolveCoverForRoom(coverPath, coverHash)
+		if err != nil {
+			return protocol.RoomInfo{}, err
+		}
+	}
+
+	curInfo := room.Info()
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = curInfo.Name
+		if name == "" && req.RoomID == protocol.LobbyRoomID {
+			name = protocol.LobbyRoomName
+		}
+	}
+	maxPlayers := req.MaxPlayers
+	if maxPlayers <= 0 {
+		maxPlayers = curInfo.MaxPlayers
+	}
+	if maxPlayers <= 0 || maxPlayers > maxCap {
+		maxPlayers = maxCap
+	}
+	layout := room.LayoutType()
+	if req.LayoutType != nil {
+		layout = protocol.NormalizeRoomLayout(*req.LayoutType)
+	}
+	radius := room.RoundRadius()
+	if req.RoundRadius != nil && *req.RoundRadius > 0 {
+		radius = protocol.NormalizeRoundRadius(*req.RoundRadius)
+	} else if radius <= 0 {
+		radius = protocol.NormalizeRoundRadius(defRadius)
+	}
+
+	prevLayout := room.LayoutType()
+	prevRadius := room.RoundRadius()
+	seats := room.UpdateSettings(name, maxPlayers, layout, radius)
+	if updateCover {
+		room.SetCover(resolvedCoverHash, coverPath)
+	}
+
+	var worldEv *protocol.RoomWorldUpdatedData
+	if curWT != wt {
+		ev := room.SetWorldType(wt, "")
+		worldEv = &ev
+	}
+
+	if (prevLayout != layout || prevRadius != radius) && room.Count() > 0 {
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdated, 0, protocol.RoomLayoutUpdatedData{
+			RoomID:      room.ID,
+			LayoutType:  layout,
+			RoundRadius: radius,
+			Seats:       seats,
+		}); err == nil {
+			s.broadcastText(room, out, 0)
+		}
+	}
+	if worldEv != nil && room.Count() > 0 {
+		s.broadcastRoomWorldUpdated(room, *worldEv)
+	}
+
+	if err := s.persistRoomsToDisk(); err != nil {
+		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
+	}
+	if updateCover {
+		s.pruneUnreferencedAssets()
+	}
+	if room.ID != protocol.LobbyRoomID {
+		s.armEmptyRoomTimerIfEmpty(room.ID, false)
+	}
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("client admin updated room #%d %q (max=%d, layout=%s, radius=%.2fm, world=%s)",
+		room.ID, name, maxPlayers, layout.String(), radius, wt.String()))
+	s.broadcastRoomsUpdated(0)
+	return room.Info(), nil
+}
+
+// AdminUpdateRoom validates that playerID is an authenticated server admin (in-room or social mode)
+// and edits a non-USD room via UpdateClientRoom.
+func (s *Server) AdminUpdateRoom(playerID uint32, req protocol.RoomUpdateRequest) (protocol.RoomInfo, error) {
+	s.mu.RLock()
+	player, ok := s.players[playerID]
+	s.mu.RUnlock()
+	if !ok || player == nil {
+		return protocol.RoomInfo{}, errors.New("player not found")
+	}
+	if !player.IsAdmin() {
+		return protocol.RoomInfo{}, ErrAdminRequired
+	}
+	return s.UpdateClientRoom(req)
+}
+
+// AdminDeleteRoom validates that playerID is an authenticated server admin and deletes a custom non-USD room (#1+).
+func (s *Server) AdminDeleteRoom(playerID uint32, roomID uint32) error {
+	s.mu.RLock()
+	player, ok := s.players[playerID]
+	room, roomExists := s.rooms[roomID]
+	s.mu.RUnlock()
+	if !ok || player == nil {
+		return errors.New("player not found")
+	}
+	if !player.IsAdmin() {
+		return ErrAdminRequired
+	}
+	if roomID == protocol.LobbyRoomID {
+		return errors.New("cannot delete Public Lobby #0")
+	}
+	if !roomExists || room == nil {
+		return ErrRoomNotFound
+	}
+	if room.IsBuiltInDemo() {
+		return ErrBuiltInDemoRoomProtected
+	}
+	if room.WorldType() == protocol.WorldTypeUSD {
+		return ErrUSDWorldLocked
+	}
+	return s.DeletePersistentRoom(roomID)
+}
+
+// MarkRoomBuiltInDemo marks an existing custom room (#1+) as a protected built-in demo room
+// (e.g. upgrading a demo room loaded from an older rooms.json) and persists/broadcasts when changed.
+func (s *Server) MarkRoomBuiltInDemo(roomID uint32, v bool) bool {
+	if roomID == protocol.LobbyRoomID {
+		return false
+	}
+	s.mu.RLock()
+	room, ok := s.rooms[roomID]
+	s.mu.RUnlock()
+	if !ok || room == nil {
+		return false
+	}
+	if room.IsBuiltInDemo() == v {
+		return true
+	}
+	room.SetBuiltInDemo(v)
+	if err := s.persistRoomsToDisk(); err != nil {
+		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
+	}
+	s.broadcastRoomsUpdated(0)
+	return true
+}
+
+// DeleteClientRoom deletes a custom room (#1+) from a local embedded client endpoint,
+// rejecting Public Lobby #0 and protected built-in demo rooms.
+func (s *Server) DeleteClientRoom(roomID uint32) error {
+	if roomID == protocol.LobbyRoomID {
+		return errors.New("默认公共大厅不可删除")
+	}
+	s.mu.RLock()
+	room, exists := s.rooms[roomID]
+	s.mu.RUnlock()
+	if !exists || room == nil {
+		return ErrRoomNotFound
+	}
+	if room.IsBuiltInDemo() {
+		return ErrBuiltInDemoRoomProtected
+	}
+	return s.DeletePersistentRoom(roomID)
 }
 
 // DeletePersistentRoom removes a custom room (#1+), moving any online members back to social mode, and updates rooms.json.
@@ -494,11 +728,16 @@ func (s *Server) DeletePersistentRoom(roomID uint32) error {
 	if !exists || room == nil {
 		return ErrRoomNotFound
 	}
+	if room.IsBuiltInDemo() {
+		return ErrBuiltInDemoRoomProtected
+	}
+
+	s.disarmEmptyRoomTimer(roomID)
 
 	// Evict any players currently inside back to social mode before removing the room.
 	members := room.Targets(0)
 	for _, p := range members {
-		if left, err := s.LeaveRoom(p.ID, "room_deleted"); err == nil {
+		if left, err := s.leaveRoomInternal(p.ID, "room_deleted", false); err == nil {
 			if out, mErr := protocol.MarshalEnvelope(protocol.TypeRoomLeft, 0, left); mErr == nil {
 				s.sendText(p, out)
 			}
@@ -512,7 +751,9 @@ func (s *Server) DeletePersistentRoom(roomID uint32) error {
 	if err := s.persistRoomsToDisk(); err != nil {
 		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
 	}
+	s.pruneUnreferencedAssets()
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("deleted room #%d (%s)", roomID, room.Name))
+	s.broadcastRoomsUpdated(roomID)
 	return nil
 }
 
@@ -694,6 +935,41 @@ func (s *Server) persistRoomsToDisk() error {
 	return SavePersistentRooms(path, list)
 }
 
+func (s *Server) pruneUnreferencedAssets() {
+	s.mu.RLock()
+	ws := s.worldStore
+	cs := s.coverStore
+	if ws == nil && cs == nil {
+		s.mu.RUnlock()
+		return
+	}
+	keepWorlds := make(map[string]bool)
+	keepCovers := make(map[string]bool)
+	for _, r := range s.rooms {
+		if r == nil {
+			continue
+		}
+		pc := r.PersistentConfig()
+		if h := strings.ToLower(strings.TrimSpace(pc.WorldAssetHash)); h != "" {
+			keepWorlds[h] = true
+		}
+		if h := strings.ToLower(strings.TrimSpace(pc.WorldGlbHash)); h != "" {
+			keepWorlds[h] = true
+		}
+		if h := strings.ToLower(strings.TrimSpace(pc.CoverHash)); h != "" {
+			keepCovers[h] = true
+		}
+	}
+	s.mu.RUnlock()
+
+	if ws != nil {
+		ws.PruneUnreferenced(keepWorlds)
+	}
+	if cs != nil {
+		cs.PruneUnreferenced(keepCovers)
+	}
+}
+
 func (s *Server) SetAvatarPlainProvider(p LocalPlainAvatarProvider) {
 	if s.avatarStore != nil {
 		s.avatarStore.SetPlainProvider(p)
@@ -771,15 +1047,19 @@ func (s *Server) SetAdmin(uuid string, isAdmin bool) bool {
 	}
 	s.mu.Unlock()
 
-	if player != nil && room != nil {
+	if player != nil {
 		if out, err := protocol.MarshalEnvelope(protocol.TypePlayerRoleUpdated, 0, protocol.PlayerRoleUpdatedData{
 			PlayerID: player.ID,
 			UUID:     player.UUID,
 			IsAdmin:  isAdmin,
 		}); err == nil {
-			s.broadcastText(room, out, 0)
+			if room != nil {
+				s.broadcastText(room, out, 0)
+			} else {
+				s.sendText(player, out)
+			}
 		}
-		if !isAdmin {
+		if room != nil && !isAdmin {
 			if worldEv, released := room.ReleaseXRWorld(player.ID, false); released {
 				s.broadcastRoomWorldUpdated(room, worldEv)
 			}
@@ -815,6 +1095,7 @@ func (s *Server) Start(ctx context.Context) error {
 // Stop disconnects all players and halts core background routines.
 func (s *Server) Stop() error {
 	s.mu.Lock()
+	s.clearAllEmptyRoomTimersLocked()
 	if !s.running {
 		s.mu.Unlock()
 		return nil
@@ -851,6 +1132,11 @@ func (s *Server) Stop() error {
 	}
 	s.events.Publish(LevelInfo, "server", "core engine stopped")
 	return nil
+}
+
+// Close stops background timers and active sessions (alias for Stop).
+func (s *Server) Close() error {
+	return s.Stop()
 }
 
 func (s *Server) SubscribeEvents() (uint64, <-chan DebugEvent) {
@@ -989,8 +1275,10 @@ func (s *Server) CreateRoomWithOptions(
 	s.rooms[id] = room
 	s.mu.Unlock()
 
+	s.armEmptyRoomTimerIfEmpty(id, true)
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("created room #%d %q (max=%d, layout=%s, radius=%.2fm, world=%s)",
 		id, trimmed, maxPlayers, layout.String(), radius, wt.String()))
+	s.broadcastRoomsUpdated(0)
 	return room.Info(), nil
 }
 
@@ -1012,15 +1300,24 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 
 	var room *Room
 	if !socialMode {
-		s.mu.RLock()
+		s.mu.Lock()
 		var ok bool
 		room, ok = s.rooms[hello.RoomID]
 		if !ok {
 			room = s.rooms[protocol.LobbyRoomID]
 		}
-		s.mu.RUnlock()
+		if room != nil {
+			s.disarmEmptyRoomTimerLocked(room.ID)
+		}
+		s.mu.Unlock()
 		if room == nil {
 			return nil, protocol.WelcomeData{}, ErrRoomNotFound
+		}
+	}
+
+	rearmOnRegisterFail := func() {
+		if !socialMode && room != nil && room.ID != protocol.LobbyRoomID {
+			s.armEmptyRoomTimerIfEmpty(room.ID, false)
 		}
 	}
 
@@ -1030,6 +1327,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	if hello.ClientPubKey != "" && s.serverPrivKey != nil {
 		derived, err := vrmcrypto.DeriveSessionKey(s.serverPrivKey, hello.ClientPubKey, s.cfg.RoomPassword)
 		if err != nil {
+			rearmOnRegisterFail()
 			return nil, protocol.WelcomeData{}, fmt.Errorf("key exchange failed: %w", err)
 		}
 		sessionKey = derived
@@ -1037,6 +1335,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		if !socialMode && room != nil {
 			wrapped, err := vrmcrypto.SealBox(derived, room.Key)
 			if err != nil {
+				rearmOnRegisterFail()
 				return nil, protocol.WelcomeData{}, fmt.Errorf("seal room key: %w", err)
 			}
 			roomKeyEnc = wrapped
@@ -1095,6 +1394,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	player.SetInRoom(true)
 	existing, seatIdx, spawnTf, err := room.Add(player)
 	if err != nil {
+		rearmOnRegisterFail()
 		return nil, protocol.WelcomeData{}, err
 	}
 
@@ -1128,25 +1428,29 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 
 // JoinRoom upgrades a social-mode player into targetRoomID (or switches rooms if already in a room).
 func (s *Server) JoinRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSwitchedData, error) {
-	s.mu.RLock()
+	s.mu.Lock()
 	player, ok := s.players[playerID]
 	if !ok {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return protocol.RoomSwitchedData{}, fmt.Errorf("player not found")
 	}
 	if player.InRoom() {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return s.SwitchRoom(playerID, targetRoomID)
 	}
 	targetRoom, targetExists := s.rooms[targetRoomID]
-	s.mu.RUnlock()
+	if targetExists && targetRoom != nil {
+		s.disarmEmptyRoomTimerLocked(targetRoomID)
+	}
+	s.mu.Unlock()
 
-	if !targetExists {
+	if !targetExists || targetRoom == nil {
 		return protocol.RoomSwitchedData{}, ErrRoomNotFound
 	}
 
 	existing, seatIdx, spawnTf, err := targetRoom.Add(player)
 	if err != nil {
+		s.armEmptyRoomTimerIfEmpty(targetRoomID, false)
 		return protocol.RoomSwitchedData{}, err
 	}
 	player.SetRoomID(targetRoomID)
@@ -1166,8 +1470,10 @@ func (s *Server) JoinRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSw
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player %d (%s) joined room #%d (seat=#%d)",
 		player.ID, player.Name, targetRoomID, seatIdx))
 
+	isAdmin := player.IsAdmin()
 	return protocol.RoomSwitchedData{
 		Room:           targetRoom.InfoForMember(),
+		IsAdmin:        &isAdmin,
 		SeatIndex:      seatIdx,
 		SpawnTransform: spawnTf,
 		Players:        existing,
@@ -1177,6 +1483,10 @@ func (s *Server) JoinRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSw
 
 // LeaveRoom demotes an in-room player back to social online mode without disconnecting their session.
 func (s *Server) LeaveRoom(playerID uint32, reason string) (protocol.RoomLeftData, error) {
+	return s.leaveRoomInternal(playerID, reason, true)
+}
+
+func (s *Server) leaveRoomInternal(playerID uint32, reason string, armEmptyTimer bool) (protocol.RoomLeftData, error) {
 	s.mu.RLock()
 	player, ok := s.players[playerID]
 	if !ok {
@@ -1207,7 +1517,9 @@ func (s *Server) LeaveRoom(playerID uint32, reason string) (protocol.RoomLeftDat
 		if worldEv != nil && oldRoom.Count() > 0 {
 			s.broadcastRoomWorldUpdated(oldRoom, *worldEv)
 		}
-		s.reapEmptyRoomIfCustom(oldRoomID)
+		if armEmptyTimer {
+			s.armEmptyRoomTimerIfEmpty(oldRoomID, true)
+		}
 	}
 
 	player.SetInRoom(false)
@@ -1224,26 +1536,30 @@ func (s *Server) LeaveRoom(playerID uint32, reason string) (protocol.RoomLeftDat
 	}, nil
 }
 
-// SwitchRoom moves a player from their current room to targetRoomID, reaping empty custom rooms.
+// SwitchRoom moves a player from their current room to targetRoomID, arming the empty auto-destroy timer on vacated non-USD custom rooms.
 func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.RoomSwitchedData, error) {
-	s.mu.RLock()
+	s.mu.Lock()
 	player, ok := s.players[playerID]
 	if !ok {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return protocol.RoomSwitchedData{}, fmt.Errorf("player not found")
 	}
 	if !player.InRoom() {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return s.JoinRoom(playerID, targetRoomID)
 	}
 	oldRoomID := player.RoomID()
 	oldRoom := s.rooms[oldRoomID]
 	targetRoom, targetExists := s.rooms[targetRoomID]
-	s.mu.RUnlock()
+	if targetExists && targetRoom != nil && oldRoomID != targetRoomID {
+		s.disarmEmptyRoomTimerLocked(targetRoomID)
+	}
+	s.mu.Unlock()
 
-	if !targetExists {
+	if !targetExists || targetRoom == nil {
 		return protocol.RoomSwitchedData{}, ErrRoomNotFound
 	}
+	isAdmin := player.IsAdmin()
 	if oldRoomID == targetRoomID {
 		var keyEnc string
 		if sk := player.SessionKey(); len(sk) > 0 {
@@ -1257,6 +1573,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		curSeat := player.SeatIndex()
 		return protocol.RoomSwitchedData{
 			Room:           targetRoom.InfoForMember(),
+			IsAdmin:        &isAdmin,
 			SeatIndex:      curSeat,
 			SpawnTransform: protocol.ComputeSeatTransformWithRadius(targetRoom.LayoutType(), curSeat, targetRoom.RoundRadius()),
 			Players:        others,
@@ -1266,6 +1583,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 
 	existing, seatIdx, spawnTf, err := targetRoom.Add(player)
 	if err != nil {
+		s.armEmptyRoomTimerIfEmpty(targetRoomID, false)
 		return protocol.RoomSwitchedData{}, err
 	}
 	player.SetRoomID(targetRoomID)
@@ -1283,7 +1601,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 		if worldEv != nil && oldRoom.Count() > 0 {
 			s.broadcastRoomWorldUpdated(oldRoom, *worldEv)
 		}
-		s.reapEmptyRoomIfCustom(oldRoomID)
+		s.armEmptyRoomTimerIfEmpty(oldRoomID, true)
 	}
 
 	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
@@ -1301,6 +1619,7 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 
 	return protocol.RoomSwitchedData{
 		Room:           targetRoom.InfoForMember(),
+		IsAdmin:        &isAdmin,
 		SeatIndex:      seatIdx,
 		SpawnTransform: spawnTf,
 		Players:        existing,
@@ -1308,19 +1627,114 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 	}, nil
 }
 
-func (s *Server) reapEmptyRoomIfCustom(roomID uint32) {
+func isAutoDestroyRoom(r *Room) bool {
+	return r != nil && r.ID != protocol.LobbyRoomID && r.WorldType() != protocol.WorldTypeUSD
+}
+
+func (s *Server) effectiveEmptyRoomTTL() time.Duration {
+	if s.cfg.EmptyRoomTTL > 0 {
+		return s.cfg.EmptyRoomTTL
+	}
+	return DefaultEmptyRoomTTL
+}
+
+func (s *Server) disarmEmptyRoomTimer(roomID uint32) {
+	if roomID == protocol.LobbyRoomID {
+		return
+	}
+	s.mu.Lock()
+	s.disarmEmptyRoomTimerLocked(roomID)
+	s.mu.Unlock()
+}
+
+func (s *Server) disarmEmptyRoomTimerLocked(roomID uint32) {
+	if s.emptyTimers == nil {
+		return
+	}
+	if ent, ok := s.emptyTimers[roomID]; ok {
+		delete(s.emptyTimers, roomID)
+		if ent.timer != nil {
+			ent.timer.Stop()
+		}
+	}
+	s.emptyTimerSeq++
+}
+
+func (s *Server) clearAllEmptyRoomTimersLocked() {
+	for id, ent := range s.emptyTimers {
+		if ent.timer != nil {
+			ent.timer.Stop()
+		}
+		delete(s.emptyTimers, id)
+	}
+	s.emptyTimerSeq++
+}
+
+// armEmptyRoomTimerIfEmpty schedules (or resets when resetIfArmed==true) the EmptyRoomTTL auto-destroy timer
+// if roomID is a non-USD custom room with 0 players.
+func (s *Server) armEmptyRoomTimerIfEmpty(roomID uint32, resetIfArmed bool) {
 	if roomID == protocol.LobbyRoomID {
 		return
 	}
 	s.mu.Lock()
 	r, ok := s.rooms[roomID]
-	if ok && !r.IsPersistent() && r.Count() == 0 {
-		delete(s.rooms, roomID)
+	if !ok || !isAutoDestroyRoom(r) || r.Count() > 0 {
+		s.disarmEmptyRoomTimerLocked(roomID)
 		s.mu.Unlock()
-		s.events.Publish(LevelInfo, "room", fmt.Sprintf("reaped empty room #%d (%s)", roomID, r.Name))
 		return
 	}
+	if !resetIfArmed {
+		if _, already := s.emptyTimers[roomID]; already {
+			s.mu.Unlock()
+			return
+		}
+	}
+	s.disarmEmptyRoomTimerLocked(roomID)
+	if s.emptyTimers == nil {
+		s.emptyTimers = make(map[uint32]emptyRoomTimerEntry)
+	}
+	s.emptyTimerSeq++
+	gen := s.emptyTimerSeq
+	ttl := s.effectiveEmptyRoomTTL()
+	timer := time.AfterFunc(ttl, func() {
+		s.onEmptyRoomTimerExpired(roomID, gen)
+	})
+	s.emptyTimers[roomID] = emptyRoomTimerEntry{
+		gen:   gen,
+		timer: timer,
+	}
 	s.mu.Unlock()
+}
+
+func (s *Server) onEmptyRoomTimerExpired(roomID uint32, gen uint64) {
+	s.mu.Lock()
+	ent, ok := s.emptyTimers[roomID]
+	if !ok || ent.gen != gen {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.emptyTimers, roomID)
+	r, exists := s.rooms[roomID]
+	if !exists || !isAutoDestroyRoom(r) || r.Count() > 0 {
+		s.mu.Unlock()
+		return
+	}
+	wasPersistent := r.IsPersistent()
+	roomName := r.Name
+	hasCover := r.PersistentConfig().CoverHash != ""
+	delete(s.rooms, roomID)
+	s.mu.Unlock()
+
+	if wasPersistent {
+		if err := s.persistRoomsToDisk(); err != nil {
+			s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
+		}
+	}
+	if hasCover {
+		s.pruneUnreferencedAssets()
+	}
+	s.events.Publish(LevelInfo, "room", fmt.Sprintf("reaped empty room #%d (%s)", roomID, roomName))
+	s.broadcastRoomsUpdated(roomID)
 }
 
 // UnregisterPlayer removes a player from their room and notifies remaining members.
@@ -1360,7 +1774,7 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		if worldEv != nil && room.Count() > 0 {
 			s.broadcastRoomWorldUpdated(room, *worldEv)
 		}
-		s.reapEmptyRoomIfCustom(roomID)
+		s.armEmptyRoomTimerIfEmpty(roomID, true)
 	}
 	s.notifyPresenceChanged(player.UUID)
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("player left: uuid=%s id=%d name=%q reason=%s",
@@ -1598,12 +2012,12 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 	case protocol.TypeRoomCreate:
 		var req protocol.RoomCreateRequest
 		if err := json.Unmarshal(env.Data, &req); err != nil {
-			s.sendError(player, "INVALID_ROOM", "invalid room_create payload")
+			s.sendErrorSeq(player, env.Seq, "INVALID_ROOM", "invalid room_create payload")
 			return
 		}
 		info, err := s.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius)
 		if err != nil {
-			s.sendError(player, "ROOM_CREATE_FAILED", err.Error())
+			s.sendErrorSeq(player, env.Seq, "ROOM_CREATE_FAILED", err.Error())
 			return
 		}
 		var switched protocol.RoomSwitchedData
@@ -1613,10 +2027,61 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			switched, err = s.JoinRoom(player.ID, info.RoomID)
 		}
 		if err != nil {
-			s.sendError(player, "ROOM_SWITCH_FAILED", err.Error())
+			s.sendErrorSeq(player, env.Seq, "ROOM_SWITCH_FAILED", err.Error())
 			return
 		}
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomSwitched, env.Seq, switched); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypeRoomUpdate:
+		var req protocol.RoomUpdateRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendErrorSeq(player, env.Seq, "INVALID_ROOM", "invalid room_update payload")
+			return
+		}
+		updated, err := s.AdminUpdateRoom(player.ID, req)
+		if err != nil {
+			code := "ROOM_UPDATE_FAILED"
+			switch {
+			case errors.Is(err, ErrAdminRequired), errors.Is(err, ErrBuiltInDemoRoomProtected):
+				code = "FORBIDDEN"
+			case errors.Is(err, ErrUSDWorldLocked):
+				code = "WORLD_TYPE_LOCKED"
+			case errors.Is(err, ErrRoomNotFound):
+				code = "ROOM_NOT_FOUND"
+			}
+			s.sendErrorSeq(player, env.Seq, code, err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomUpdated, env.Seq, protocol.RoomUpdatedData{
+			Room: updated,
+		}); err == nil {
+			s.sendText(player, out)
+		}
+
+	case protocol.TypeRoomDelete:
+		var req protocol.RoomDeleteRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendErrorSeq(player, env.Seq, "INVALID_ROOM", "invalid room_delete payload")
+			return
+		}
+		if err := s.AdminDeleteRoom(player.ID, req.RoomID); err != nil {
+			code := "ROOM_DELETE_FAILED"
+			switch {
+			case errors.Is(err, ErrAdminRequired), errors.Is(err, ErrBuiltInDemoRoomProtected):
+				code = "FORBIDDEN"
+			case errors.Is(err, ErrUSDWorldLocked):
+				code = "WORLD_TYPE_LOCKED"
+			case errors.Is(err, ErrRoomNotFound):
+				code = "ROOM_NOT_FOUND"
+			}
+			s.sendErrorSeq(player, env.Seq, code, err.Error())
+			return
+		}
+		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomDeleted, env.Seq, protocol.RoomDeletedData{
+			RoomID: req.RoomID,
+		}); err == nil {
 			s.sendText(player, out)
 		}
 
@@ -1682,6 +2147,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		seats := room.SetLayout(req.LayoutType, radiusOpt...)
 		layout := room.LayoutType()
 		roundRadius := room.RoundRadius()
+		s.broadcastRoomsUpdated(0)
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomLayoutUpdated, env.Seq, protocol.RoomLayoutUpdatedData{
 			RoomID:      room.ID,
 			LayoutType:  layout,
@@ -1731,6 +2197,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 				return
 			}
 			ev := room.SetWorldType(req.WorldType, req.WorldAssetHash)
+			s.broadcastRoomsUpdated(0)
 			s.broadcastRoomWorldUpdated(room, ev)
 			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d worldType updated to %s by player %d (%s)",
 				room.ID, ev.WorldType.String(), player.ID, player.Name))
@@ -1740,6 +2207,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 				return
 			}
 			ev := room.TakeoverXRWorld(player)
+			s.broadcastRoomsUpdated(0)
 			s.broadcastRoomWorldUpdated(room, ev)
 			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world taken over by player %d (%s)",
 				room.ID, player.ID, player.Name))
@@ -1748,6 +2216,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			if !ok {
 				return
 			}
+			s.broadcastRoomsUpdated(0)
 			s.broadcastRoomWorldUpdated(room, ev)
 			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world released by player %d (%s)",
 				room.ID, player.ID, player.Name))
@@ -1945,7 +2414,11 @@ func (s *Server) sendText(p *Player, data []byte) {
 }
 
 func (s *Server) sendError(p *Player, code, msg string) {
-	if out, err := protocol.MarshalEnvelope(protocol.TypeError, 0, protocol.ErrorData{
+	s.sendErrorSeq(p, 0, code, msg)
+}
+
+func (s *Server) sendErrorSeq(p *Player, seq uint32, code, msg string) {
+	if out, err := protocol.MarshalEnvelope(protocol.TypeError, seq, protocol.ErrorData{
 		Code:    code,
 		Message: msg,
 	}); err == nil {
@@ -1956,6 +2429,31 @@ func (s *Server) sendError(p *Player, code, msg string) {
 func (s *Server) broadcastText(room *Room, data []byte, excludeID uint32) {
 	for _, target := range room.Targets(excludeID) {
 		s.sendText(target, data)
+	}
+}
+
+func (s *Server) broadcastRoomsUpdated(deletedRoomID uint32) {
+	rooms := s.GetRoomsResponse().Rooms
+	if rooms == nil {
+		rooms = []protocol.RoomInfo{}
+	}
+	out, err := protocol.MarshalEnvelope(protocol.TypeRoomsUpdated, 0, protocol.RoomsUpdatedData{
+		Rooms:         rooms,
+		DeletedRoomID: deletedRoomID,
+	})
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	targets := make([]*Player, 0, len(s.players))
+	for _, p := range s.players {
+		if p != nil {
+			targets = append(targets, p)
+		}
+	}
+	s.mu.RUnlock()
+	for _, p := range targets {
+		s.sendText(p, out)
 	}
 }
 

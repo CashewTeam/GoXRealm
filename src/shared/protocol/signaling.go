@@ -64,6 +64,7 @@ type RoomInfo struct {
 	CoverHash           string         `json:"coverHash,omitempty"`
 	CoverURL            string         `json:"coverUrl,omitempty"`
 	Persistent          bool           `json:"persistent,omitempty"`
+	IsBuiltInDemo       bool           `json:"isBuiltInDemo,omitempty"`
 	PlayerCount         int            `json:"playerCount,omitempty"`
 	MaxPlayers          int            `json:"maxPlayers,omitempty"`
 }
@@ -221,12 +222,39 @@ type RoomCreateRequest struct {
 	WorldType   *RoomWorldType  `json:"worldType,omitempty"`
 }
 
+type RoomUpdateRequest struct {
+	RoomID      uint32          `json:"roomId"`
+	Name        string          `json:"name"`
+	MaxPlayers  int             `json:"maxPlayers,omitempty"`
+	LayoutType  *RoomLayoutType `json:"layoutType,omitempty"`
+	RoundRadius *float32        `json:"roundRadius,omitempty"`
+	WorldType   *RoomWorldType  `json:"worldType,omitempty"`
+}
+
+type RoomUpdatedData struct {
+	Room RoomInfo `json:"room"`
+}
+
+type RoomDeleteRequest struct {
+	RoomID uint32 `json:"roomId"`
+}
+
+type RoomDeletedData struct {
+	RoomID uint32 `json:"roomId"`
+}
+
+type RoomsUpdatedData struct {
+	Rooms         []RoomInfo `json:"rooms"`
+	DeletedRoomID uint32     `json:"deletedRoomId,omitempty"`
+}
+
 type RoomSwitchRequest struct {
 	RoomID uint32 `json:"roomId"`
 }
 
 type RoomSwitchedData struct {
 	Room           RoomInfo      `json:"room"`
+	IsAdmin        *bool         `json:"isAdmin,omitempty"`
 	SeatIndex      int           `json:"seatIndex,omitempty"`
 	SpawnTransform Transform     `json:"spawnTransform"`
 	Players        []PlayerState `json:"players"`

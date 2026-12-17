@@ -67,6 +67,7 @@ type Callbacks struct {
 	OnRoomSwitched      func(ev protocol.RoomSwitchedData)
 	OnRoomLeft          func(ev protocol.RoomLeftData)
 	OnRoomList          func(ev protocol.RoomsResponse)
+	OnRoomsUpdated      func(ev protocol.RoomsUpdatedData)
 	OnSeatUpdated       func(ev protocol.SeatUpdatedData)
 	OnRoomLayoutUpdated func(ev protocol.RoomLayoutUpdatedData)
 	OnRoomWorldUpdated  func(ev protocol.RoomWorldUpdatedData)
@@ -922,6 +923,34 @@ func (c *Client) RequestRoomList(ctx context.Context) ([]protocol.RoomInfo, erro
 	return res.Rooms, nil
 }
 
+// UpdateRoom edits a non-USD room (roomId >= 0) on the connected server via authenticated admin WS signaling.
+// Rejects WorldTypeUSD targets or switching any room to WorldTypeUSD.
+func (c *Client) UpdateRoom(ctx context.Context, req protocol.RoomUpdateRequest) (protocol.RoomInfo, error) {
+	if req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD {
+		return protocol.RoomInfo{}, errors.New("WORLD_TYPE_LOCKED: USD worlds are locked and can only be managed on standalone server")
+	}
+	env, err := c.sendRequestAndWait(ctx, protocol.TypeRoomUpdate, req)
+	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	var res protocol.RoomUpdatedData
+	if err := json.Unmarshal(env.Data, &res); err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	return res.Room, nil
+}
+
+// DeleteRoom deletes a custom non-USD room (roomId >= 1) on the connected server via authenticated admin WS signaling.
+func (c *Client) DeleteRoom(ctx context.Context, roomID uint32) error {
+	if roomID == protocol.LobbyRoomID {
+		return errors.New("cannot delete Public Lobby #0")
+	}
+	_, err := c.sendRequestAndWait(ctx, protocol.TypeRoomDelete, protocol.RoomDeleteRequest{
+		RoomID: roomID,
+	})
+	return err
+}
+
 // SelectSeat requests to move this player into another unoccupied seat in the current room.
 func (c *Client) SelectSeat(seatIndex int) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeSeatSelect, c.seqText.Add(1), protocol.SeatSelectRequest{
@@ -1744,6 +1773,9 @@ func (c *Client) handleText(raw []byte) {
 			}
 			c.mu.Lock()
 			c.room = ev.Room
+			if ev.IsAdmin != nil {
+				c.isAdmin = *ev.IsAdmin
+			}
 			if ev.SeatIndex > 0 {
 				c.seatIndex = ev.SeatIndex
 				c.spawnTransform = ev.SpawnTransform
@@ -1783,6 +1815,36 @@ func (c *Client) handleText(raw []byte) {
 		var ev protocol.RoomsResponse
 		if json.Unmarshal(env.Data, &ev) == nil && cb.OnRoomList != nil {
 			cb.OnRoomList(ev)
+		}
+	case protocol.TypeRoomsUpdated:
+		var ev protocol.RoomsUpdatedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			if ev.Rooms == nil {
+				ev.Rooms = []protocol.RoomInfo{}
+			}
+			if c.inRoom.Load() {
+				c.mu.Lock()
+				curID := c.room.RoomID
+				for _, ri := range ev.Rooms {
+					if ri.RoomID == curID {
+						c.room.Name = ri.Name
+						c.room.MaxPlayers = ri.MaxPlayers
+						c.room.LayoutType = ri.LayoutType
+						if ri.RoundRadius > 0 {
+							c.room.RoundRadius = ri.RoundRadius
+						}
+						c.room.WorldType = ri.WorldType
+						c.room.CoverHash = ri.CoverHash
+						c.room.CoverURL = ri.CoverURL
+						c.room.Persistent = ri.Persistent
+						break
+					}
+				}
+				c.mu.Unlock()
+			}
+			if cb.OnRoomsUpdated != nil {
+				cb.OnRoomsUpdated(ev)
+			}
 		}
 	case protocol.TypeDMMessage:
 		var msg protocol.DMMessageData

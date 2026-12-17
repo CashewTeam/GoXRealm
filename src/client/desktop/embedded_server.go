@@ -61,6 +61,22 @@ type LocalRoomCreateRequest struct {
 	WorldRotationDeg [3]float32               `json:"worldRotationDeg,omitempty"`
 }
 
+// LocalRoomUpdateRequest describes a client room edit payload for PUT /bridge/servers/{id}/rooms/{roomId},
+// distinguishing omitted cover fields (preserve existing cover) from explicit empty strings (clear cover on __embedded__).
+type LocalRoomUpdateRequest struct {
+	Name           string                   `json:"name"`
+	MaxPlayers     int                      `json:"maxPlayers,omitempty"`
+	LayoutType     *protocol.RoomLayoutType `json:"layoutType,omitempty"`
+	RoundRadius    *float32                 `json:"roundRadius,omitempty"`
+	WorldType      *protocol.RoomWorldType  `json:"worldType,omitempty"`
+	USDZPath       string                   `json:"usdzPath,omitempty"`
+	WorldAssetHash string                   `json:"worldAssetHash,omitempty"`
+	GLBPath        string                   `json:"glbPath,omitempty"`
+	WorldGlbHash   string                   `json:"worldGlbHash,omitempty"`
+	CoverPath      *string                  `json:"coverPath,omitempty"`
+	CoverHash      *string                  `json:"coverHash,omitempty"`
+}
+
 // embeddedServerHost embeds server/core + transport inside the desktop client process
 // and shares the local client's AvatarCache so local models never create duplicate disk copies.
 type embeddedServerHost struct {
@@ -222,6 +238,22 @@ func (e *embeddedServerHost) Stop() error {
 	return nil
 }
 
+// EnsureHostAdmin grants admin directly to playerUUID on the running embedded server.
+func (e *embeddedServerHost) EnsureHostAdmin(playerUUID string) {
+	normUUID := protocol.NormalizeUUID(playerUUID)
+	if normUUID == "" {
+		return
+	}
+	e.mu.Lock()
+	running := e.running
+	coreSrv := e.coreSrv
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return
+	}
+	coreSrv.SetAdmin(normUUID, true)
+}
+
 // EnsureHostAdminForTarget grants admin to the local host client's active player UUID
 // when joining this embedded server via loopback.
 func (e *embeddedServerHost) EnsureHostAdminForTarget(serverAddr, playerUUID string) {
@@ -322,6 +354,9 @@ func (e *embeddedServerHost) registerDemoWorld(coreSrv *servercore.Server, spec 
 	}
 	for _, r := range coreSrv.ListRooms() {
 		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
+			if !r.IsBuiltInDemo {
+				coreSrv.MarkRoomBuiltInDemo(r.RoomID, true)
+			}
 			return nil
 		}
 	}
@@ -330,13 +365,14 @@ func (e *embeddedServerHost) registerDemoWorld(coreSrv *servercore.Server, spec 
 		maxP = fallbackMaxPlayers
 	}
 	_, err := coreSrv.CreatePersistentRoom(servercore.PersistentRoomConfig{
-		Name:       roomName,
-		MaxPlayers: maxP,
-		LayoutType: protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
-		WorldType:  protocol.WorldTypeUSD,
-		USDZPath:   spec.USDZPath,
-		GLBPath:    spec.GLBPath,
-		CoverPath:  spec.CoverPath,
+		Name:          roomName,
+		MaxPlayers:    maxP,
+		LayoutType:    protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
+		WorldType:     protocol.WorldTypeUSD,
+		USDZPath:      spec.USDZPath,
+		GLBPath:       spec.GLBPath,
+		CoverPath:     spec.CoverPath,
+		IsBuiltInDemo: true,
 	})
 	return err
 }
@@ -412,66 +448,43 @@ func (e *embeddedServerHost) GetLocalRoom(roomID uint32) (servercore.RoomSnapsho
 	return snap, nil
 }
 
-func (e *embeddedServerHost) UpdateLocalRoom(roomID uint32, req LocalRoomCreateRequest) (protocol.RoomInfo, error) {
+func (e *embeddedServerHost) UpdateLocalRoom(roomID uint32, req LocalRoomUpdateRequest) (protocol.RoomInfo, error) {
 	e.mu.Lock()
 	running := e.running
 	coreSrv := e.coreSrv
-	defLayout := e.cfg.DefaultRoomLayout
-	defMax := e.cfg.MaxPlayers
 	e.mu.Unlock()
 	if !running || coreSrv == nil {
 		return protocol.RoomInfo{}, fmt.Errorf("本地内置服务器未启动")
 	}
 
-	existing, ok := coreSrv.GetRoomSnapshot(roomID)
-	if !ok {
-		return protocol.RoomInfo{}, servercore.ErrRoomNotFound
+	if (req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD) ||
+		strings.TrimSpace(req.USDZPath) != "" ||
+		strings.TrimSpace(req.GLBPath) != "" ||
+		strings.TrimSpace(req.WorldAssetHash) != "" ||
+		strings.TrimSpace(req.WorldGlbHash) != "" {
+		return protocol.RoomInfo{}, servercore.ErrUSDWorldLocked
 	}
-
-	lay := existing.LayoutType
-	if req.LayoutType != nil {
-		lay = protocol.NormalizeRoomLayout(*req.LayoutType)
-	} else {
-		lay = protocol.NormalizeRoomLayout(defLayout)
+	updateCover := req.CoverPath != nil || req.CoverHash != nil
+	var coverPath, coverHash string
+	if req.CoverPath != nil {
+		coverPath = strings.TrimSpace(*req.CoverPath)
 	}
-	wt := existing.WorldType
-	if req.WorldType != nil {
-		wt = protocol.NormalizeRoomWorldType(*req.WorldType)
+	if req.CoverHash != nil {
+		coverHash = strings.TrimSpace(*req.CoverHash)
 	}
-	radius := existing.RoundRadius
-	if req.RoundRadius != nil && *req.RoundRadius > 0 {
-		radius = *req.RoundRadius
-	}
-	maxP := req.MaxPlayers
-	if maxP <= 0 {
-		maxP = existing.MaxPlayers
-		if maxP <= 0 {
-			maxP = defMax
-		}
-	}
-	glbPath := strings.TrimSpace(req.GLBPath)
-	glbHash := strings.TrimSpace(req.WorldGlbHash)
-	if req.ClearGLB {
-		glbPath = ""
-		glbHash = ""
-	}
-	return coreSrv.UpdatePersistentRoom(servercore.PersistentRoomConfig{
-		RoomID:                  roomID,
-		Name:                    strings.TrimSpace(req.Name),
-		MaxPlayers:              maxP,
-		LayoutType:              lay,
-		RoundRadius:             radius,
-		WorldType:               wt,
-		USDZPath:                strings.TrimSpace(req.USDZPath),
-		WorldAssetHash:          strings.TrimSpace(req.WorldAssetHash),
-		GLBPath:                 glbPath,
-		WorldGlbHash:            glbHash,
-		CoverPath:               strings.TrimSpace(req.CoverPath),
-		CoverHash:               strings.TrimSpace(req.CoverHash),
-		WorldRotationDeg:        req.WorldRotationDeg,
-		DisableCompanionAutoGLB: req.ClearGLB,
-		NonPersistent:           !req.Persistent && wt != protocol.WorldTypeUSD && roomID != protocol.LobbyRoomID,
-	})
+	return coreSrv.UpdateLocalClientRoom(
+		protocol.RoomUpdateRequest{
+			RoomID:      roomID,
+			Name:        strings.TrimSpace(req.Name),
+			MaxPlayers:  req.MaxPlayers,
+			LayoutType:  req.LayoutType,
+			RoundRadius: req.RoundRadius,
+			WorldType:   req.WorldType,
+		},
+		updateCover,
+		coverPath,
+		coverHash,
+	)
 }
 
 func (e *embeddedServerHost) DeleteLocalRoom(roomID uint32) error {
@@ -485,7 +498,7 @@ func (e *embeddedServerHost) DeleteLocalRoom(roomID uint32) error {
 	if roomID == protocol.LobbyRoomID {
 		return fmt.Errorf("默认公共大厅不可删除")
 	}
-	return coreSrv.DeletePersistentRoom(roomID)
+	return coreSrv.DeleteClientRoom(roomID)
 }
 
 func detectEmbeddedLANAddresses(boundAddr string, fallbackPort int) []string {

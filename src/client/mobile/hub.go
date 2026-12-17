@@ -17,6 +17,7 @@ import (
 	"time"
 
 	clientcore "vrmlanserver/src/client/core"
+	servercore "vrmlanserver/src/server/core"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -62,6 +63,7 @@ type hubServerConnView struct {
 	AutoConnect bool                `json:"autoConnect"`
 	HasPassword bool                `json:"hasPassword"`
 	IsEmbedded  bool                `json:"isEmbedded"`
+	IsAdmin     bool                `json:"isAdmin"`
 	State       string              `json:"state"`
 	InRoom      bool                `json:"inRoom"`
 	RoomID      uint32              `json:"roomId,omitempty"`
@@ -255,6 +257,10 @@ func (h *MobileHub) SetIdentity(uuid string, name string, avatarHash string) {
 		}
 	}
 	h.mu.Unlock()
+
+	if emb := currentActiveEmbeddedServer(); emb != nil && normUUID != "" {
+		emb.SetPlayerAdmin(normUUID, true)
+	}
 
 	if len(toReconnect) > 0 {
 		go func() {
@@ -501,10 +507,17 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 	addr := mc.addr
 	pwd := mc.password
 	cl := mc.client
+	isEmbedded := mc.isEmbedded || serverID == embeddedServerConnID
 	uuid := h.identityUUID
 	name := h.identityName
 	avatar := h.identityAvatar
 	h.mu.Unlock()
+
+	if isEmbedded && uuid != "" {
+		if emb := currentActiveEmbeddedServer(); emb != nil {
+			emb.SetPlayerAdmin(uuid, true)
+		}
+	}
 
 	h.emitConnectionsChanged()
 
@@ -734,6 +747,183 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 	_, _ = h.FetchServerRoomsJSON(serverID, 4000)
 	b, _ := json.Marshal(created)
 	return string(b), nil
+}
+
+// UpdateServerRoomJSON edits a non-USD room (roomId >= 0) on serverID (works seamlessly for both
+// "__embedded__" and remote servers where this client holds admin privileges).
+// Strictly rejects USD rooms and requests attempting to switch worldType to WorldTypeUSD.
+func (h *MobileHub) UpdateServerRoomJSON(serverID string, roomID int, reqJSON string, timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	if roomID < 0 {
+		return "", servercore.ErrRoomNotFound
+	}
+	var req localEmbeddedRoomUpdateReq
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return "", err
+	}
+	if (req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD) ||
+		strings.TrimSpace(req.USDZPath) != "" ||
+		strings.TrimSpace(req.GLBPath) != "" ||
+		strings.TrimSpace(req.WorldAssetHash) != "" ||
+		strings.TrimSpace(req.WorldGlbHash) != "" {
+		return "", servercore.ErrUSDWorldLocked
+	}
+
+	h.mu.RLock()
+	mc := h.conns[serverID]
+	identityUUID := h.identityUUID
+	var cl *clientcore.Client
+	isEmbedded := serverID == embeddedServerConnID
+	if mc != nil {
+		cl = mc.client
+		isEmbedded = isEmbedded || mc.isEmbedded
+	}
+	h.mu.RUnlock()
+
+	if isEmbedded {
+		if emb := currentActiveEmbeddedServer(); emb != nil && emb.IsRunning() {
+			if identityUUID != "" {
+				emb.SetPlayerAdmin(identityUUID, true)
+			}
+			outJSON, err := emb.UpdateLocalRoomJSON(roomID, reqJSON)
+			if err != nil {
+				return "", err
+			}
+			var updated protocol.RoomInfo
+			if json.Unmarshal([]byte(outJSON), &updated) == nil {
+				h.upsertCachedRoom(serverID, updated)
+			}
+			return outJSON, nil
+		}
+	}
+
+	if mc == nil {
+		return "", errors.New("server not found")
+	}
+	if cl == nil || !cl.IsConnected() {
+		return "", errors.New("server not connected")
+	}
+	if !isEmbedded && !cl.IsAdmin() {
+		return "", servercore.ErrAdminRequired
+	}
+
+	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	updated, err := cl.UpdateRoom(ctx, protocol.RoomUpdateRequest{
+		RoomID:      uint32(roomID),
+		Name:        strings.TrimSpace(req.Name),
+		MaxPlayers:  req.MaxPlayers,
+		LayoutType:  req.LayoutType,
+		RoundRadius: req.RoundRadius,
+		WorldType:   req.WorldType,
+	})
+	if err != nil {
+		return "", err
+	}
+	h.upsertCachedRoom(serverID, updated)
+	b, err := json.Marshal(updated)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// DeleteServerRoom deletes a custom room (roomId >= 1) on serverID (works seamlessly for both
+// "__embedded__" and remote servers where this client holds admin privileges).
+func (h *MobileHub) DeleteServerRoom(serverID string, roomID int, timeoutMs int) error {
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	if roomID <= 0 {
+		return errors.New("默认公共大厅不可删除")
+	}
+
+	h.mu.RLock()
+	mc := h.conns[serverID]
+	var cl *clientcore.Client
+	isEmbedded := serverID == embeddedServerConnID
+	if mc != nil {
+		cl = mc.client
+		isEmbedded = isEmbedded || mc.isEmbedded
+	}
+	h.mu.RUnlock()
+
+	if isEmbedded {
+		if emb := currentActiveEmbeddedServer(); emb != nil && emb.IsRunning() {
+			if err := emb.DeleteLocalRoom(roomID); err != nil {
+				return err
+			}
+			h.removeCachedRoom(serverID, uint32(roomID))
+			return nil
+		}
+	}
+
+	if mc == nil {
+		return errors.New("server not found")
+	}
+	if cl == nil || !cl.IsConnected() {
+		return errors.New("server not connected")
+	}
+	if !isEmbedded && !cl.IsAdmin() {
+		return servercore.ErrAdminRequired
+	}
+
+	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	if err := cl.DeleteRoom(ctx, uint32(roomID)); err != nil {
+		return err
+	}
+	h.removeCachedRoom(serverID, uint32(roomID))
+	return nil
+}
+
+func (h *MobileHub) upsertCachedRoom(serverID string, updated protocol.RoomInfo) {
+	var roomsCopy []protocol.RoomInfo
+	h.mu.Lock()
+	if mc := h.conns[serverID]; mc != nil {
+		found := false
+		next := make([]protocol.RoomInfo, 0, len(mc.rooms)+1)
+		for _, r := range mc.rooms {
+			if r.RoomID == updated.RoomID {
+				next = append(next, updated)
+				found = true
+			} else {
+				next = append(next, r)
+			}
+		}
+		if !found {
+			next = append(next, updated)
+		}
+		mc.rooms = next
+		roomsCopy = append([]protocol.RoomInfo(nil), next...)
+	}
+	h.mu.Unlock()
+	if roomsCopy != nil {
+		h.emitRoomsUpdated(serverID, roomsCopy)
+	}
+	h.emitConnectionsChanged()
+}
+
+func (h *MobileHub) removeCachedRoom(serverID string, roomID uint32) {
+	var roomsCopy []protocol.RoomInfo
+	h.mu.Lock()
+	if mc := h.conns[serverID]; mc != nil {
+		next := make([]protocol.RoomInfo, 0, len(mc.rooms))
+		for _, r := range mc.rooms {
+			if r.RoomID != roomID {
+				next = append(next, r)
+			}
+		}
+		mc.rooms = next
+		roomsCopy = append([]protocol.RoomInfo(nil), next...)
+	}
+	h.mu.Unlock()
+	if roomsCopy != nil {
+		h.emitRoomsUpdated(serverID, roomsCopy)
+	}
+	h.emitConnectionsChanged()
 }
 
 func (h *MobileHub) JoinServerRoomJSON(
@@ -1435,6 +1625,9 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 		return active
 	}
 	cb := clientcore.Callbacks{
+		OnConnected: func(_ protocol.WelcomeData) {
+			h.emitConnectionsChanged()
+		},
 		OnDisconnected: func(err error) {
 			h.handleServerDisconnected(serverID, clRef, err)
 		},
@@ -1442,12 +1635,29 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 			h.handleServerRoomLeft(serverID, clRef, ev)
 		},
 		OnRoomList: func(ev protocol.RoomsResponse) {
+			rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
+			if rooms == nil {
+				rooms = []protocol.RoomInfo{}
+			}
 			h.mu.Lock()
 			if mc := h.conns[serverID]; mc != nil {
-				mc.rooms = append([]protocol.RoomInfo(nil), ev.Rooms...)
+				mc.rooms = rooms
 			}
 			h.mu.Unlock()
-			h.emitRoomsUpdated(serverID, ev.Rooms)
+			h.emitRoomsUpdated(serverID, rooms)
+			h.emitConnectionsChanged()
+		},
+		OnRoomsUpdated: func(ev protocol.RoomsUpdatedData) {
+			rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
+			if rooms == nil {
+				rooms = []protocol.RoomInfo{}
+			}
+			h.mu.Lock()
+			if mc := h.conns[serverID]; mc != nil {
+				mc.rooms = rooms
+			}
+			h.mu.Unlock()
+			h.emitRoomsUpdated(serverID, rooms)
 			h.emitConnectionsChanged()
 		},
 		OnPresenceResult: func(ev protocol.PresenceResultData) {
@@ -1566,6 +1776,7 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 			}
 		},
 		OnPlayerRoleUpdated: func(ev protocol.PlayerRoleUpdatedData) {
+			h.emitConnectionsChanged()
 			if !isActiveRoom() {
 				return
 			}
@@ -1778,6 +1989,7 @@ func (h *MobileHub) snapshotConnections() hubConnectionsSnapshot {
 		if mc.client != nil && mc.client.IsConnected() && mc.client.RTTMs() > 0 {
 			rtt = mc.client.RTTMs()
 		}
+		isAdmin := mc.isEmbedded || mc.id == embeddedServerConnID || (mc.client != nil && mc.client.IsConnected() && mc.client.IsAdmin())
 		out = append(out, hubServerConnView{
 			ID:          mc.id,
 			Name:        mc.name,
@@ -1785,6 +1997,7 @@ func (h *MobileHub) snapshotConnections() hubConnectionsSnapshot {
 			AutoConnect: mc.autoConnect,
 			HasPassword: mc.password != "",
 			IsEmbedded:  mc.isEmbedded,
+			IsAdmin:     isAdmin,
 			State:       mc.state,
 			InRoom:      inRoom,
 			RoomID:      roomID,

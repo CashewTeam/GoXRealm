@@ -57,11 +57,13 @@ func TestMobileEmbeddedServerRegisterDemoWorldRoom(t *testing.T) {
 	var st struct {
 		BoundAddr string `json:"boundAddr"`
 		Rooms     []struct {
+			RoomID         uint32 `json:"roomId"`
 			Name           string `json:"name"`
 			WorldType      uint8  `json:"worldType"`
 			WorldAssetHash string `json:"worldAssetHash"`
 			WorldGlbHash   string `json:"worldGlbHash"`
 			CoverHash      string `json:"coverHash"`
+			IsBuiltInDemo  bool   `json:"isBuiltInDemo"`
 		} `json:"rooms"`
 	}
 	if err := json.Unmarshal([]byte(rawStatus), &st); err != nil {
@@ -69,6 +71,7 @@ func TestMobileEmbeddedServerRegisterDemoWorldRoom(t *testing.T) {
 	}
 
 	demoCount := 0
+	var demoRoomID uint32
 	var worldAssetHash, worldGlbHash string
 	for _, r := range st.Rooms {
 		if r.Name == "Lobby" && r.WorldType != uint8(protocol.WorldTypeDefault) {
@@ -76,6 +79,10 @@ func TestMobileEmbeddedServerRegisterDemoWorldRoom(t *testing.T) {
 		}
 		if r.Name == "春季教室 (演示)" {
 			demoCount++
+			demoRoomID = r.RoomID
+			if !r.IsBuiltInDemo {
+				t.Fatalf("expected demo room isBuiltInDemo=true, got %+v", r)
+			}
 			if r.WorldType != uint8(protocol.WorldTypeUSD) {
 				t.Fatalf("expected demo room worldType=2, got %d", r.WorldType)
 			}
@@ -88,6 +95,47 @@ func TestMobileEmbeddedServerRegisterDemoWorldRoom(t *testing.T) {
 	}
 	if demoCount != 1 {
 		t.Fatalf("expected exactly 1 demo room, got %d (rooms=%+v)", demoCount, st.Rooms)
+	}
+
+	// Deleting the built-in demo room MUST be rejected with "内置演示世界房间不可删除"!
+	if err := emb.DeleteLocalRoom(int(demoRoomID)); err == nil || err.Error() != "内置演示世界房间不可删除" {
+		t.Fatalf("expected DeleteLocalRoom on built-in demo room #%d to fail with 内置演示世界房间不可删除, got %v", demoRoomID, err)
+	}
+
+	// Legacy upgrade check: an existing persisted USD room without isBuiltInDemo gets upgraded & protected on RegisterDemoWorldRoom!
+	legacyRaw, err := emb.CreateLocalRoomJSON(`{
+		"name": "旧版春季教室 (演示)",
+		"maxPlayers": 6,
+		"layoutType": 0,
+		"worldType": 2,
+		"persistent": true,
+		"usdzPath": ` + mustJSONQuote(usdzPath) + `
+	}`)
+	if err != nil {
+		t.Fatalf("CreateLocalRoomJSON legacy demo: %v", err)
+	}
+	var legacyInfo protocol.RoomInfo
+	if err := json.Unmarshal([]byte(legacyRaw), &legacyInfo); err != nil {
+		t.Fatalf("unmarshal legacyInfo: %v", err)
+	}
+	if legacyInfo.IsBuiltInDemo {
+		t.Fatalf("expected user-created room initially isBuiltInDemo=false, got %+v", legacyInfo)
+	}
+	if err := emb.RegisterDemoWorldRoom("旧版春季教室 (演示)", usdzPath, glbPath, coverPath, 6, 0); err != nil {
+		t.Fatalf("RegisterDemoWorldRoom upgrade legacy: %v", err)
+	}
+	upgradedSnapRaw, err := emb.GetLocalRoomJSON(int(legacyInfo.RoomID))
+	if err != nil {
+		t.Fatalf("GetLocalRoomJSON upgraded legacy: %v", err)
+	}
+	var upgradedSnap struct {
+		IsBuiltInDemo bool `json:"isBuiltInDemo"`
+	}
+	if err := json.Unmarshal([]byte(upgradedSnapRaw), &upgradedSnap); err != nil || !upgradedSnap.IsBuiltInDemo {
+		t.Fatalf("expected upgraded legacy room isBuiltInDemo=true, err=%v raw=%s", err, upgradedSnapRaw)
+	}
+	if err := emb.DeleteLocalRoom(int(legacyInfo.RoomID)); err == nil || err.Error() != "内置演示世界房间不可删除" {
+		t.Fatalf("expected upgraded legacy demo room protected from deletion, got %v", err)
 	}
 
 	for _, h := range []string{worldAssetHash, worldGlbHash} {
@@ -251,40 +299,90 @@ func TestMobileEmbeddedServerGetUpdateDeleteLocalRoom(t *testing.T) {
 		t.Fatalf("unexpected snapshot paths: %+v", snap)
 	}
 
-	// 2. UpdateLocalRoomJSON: even if original source file was deleted after indexing, preserve USDZ via cached hash, clear companion GLB & cover, rename, update rotation
-	_ = os.Remove(usdzPath)
-	updatedRaw, err := emb.UpdateLocalRoomJSON(int(created.RoomID), `{
+	// 2. UpdateLocalRoomJSON MUST strictly reject editing USD rooms (ErrUSDWorldLocked)!
+	if _, err := emb.UpdateLocalRoomJSON(int(created.RoomID), `{
 		"name": "修改后展厅",
 		"maxPlayers": 10,
 		"layoutType": 1,
 		"roundRadius": 1.8,
-		"worldType": 2,
-		"persistent": true,
-		"usdzPath": ` + mustJSONQuote(snap.USDZPath) + `,
-		"worldAssetHash": ` + mustJSONQuote(snap.WorldAssetHash) + `,
-		"clearGlb": true,
-		"coverPath": "",
-		"coverHash": "",
-		"worldRotationDeg": [-90, 45, 0]
+		"worldType": 0
+	}`); err == nil {
+		t.Fatalf("expected UpdateLocalRoomJSON on USD room #%d to be rejected with ErrUSDWorldLocked", created.RoomID)
+	}
+
+	// 3. Non-USD custom room CAN be edited via UpdateLocalRoomJSON (including cover set/preserve/replace/clear + CoverStore GC),
+	//    but CANNOT be switched to worldType=2 (USD)
+	cover2Path := filepath.Join(tmp, "EditableV2.cover.jpg")
+	if err := os.WriteFile(cover2Path, []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x02, 0xFF, 0xD9}, 0o600); err != nil {
+		t.Fatalf("write cover2: %v", err)
+	}
+	nonUSDRaw, err := emb.CreateLocalRoomJSON(`{
+		"name": "普通咖啡馆",
+		"maxPlayers": 6,
+		"layoutType": 0,
+		"roundRadius": 1.2,
+		"worldType": 0
 	}`)
 	if err != nil {
-		t.Fatalf("UpdateLocalRoomJSON: %v", err)
+		t.Fatalf("CreateLocalRoomJSON non-USD: %v", err)
+	}
+	var nonUSDCreated protocol.RoomInfo
+	if err := json.Unmarshal([]byte(nonUSDRaw), &nonUSDCreated); err != nil {
+		t.Fatalf("unmarshal nonUSDCreated: %v", err)
+	}
+	if _, err := emb.UpdateLocalRoomJSON(int(nonUSDCreated.RoomID), `{"name":"非法切USD","worldType":2}`); err == nil {
+		t.Fatalf("expected switching non-USD room to worldType=2 via UpdateLocalRoomJSON to fail")
+	}
+	updatedRaw, err := emb.UpdateLocalRoomJSON(int(nonUSDCreated.RoomID), `{
+		"name": "修改后咖啡馆",
+		"maxPlayers": 10,
+		"layoutType": 1,
+		"roundRadius": 1.8,
+		"worldType": 1,
+		"coverPath": ` + mustJSONQuote(cover2Path) + `
+	}`)
+	if err != nil {
+		t.Fatalf("UpdateLocalRoomJSON non-USD: %v", err)
 	}
 	var updated protocol.RoomInfo
 	if err := json.Unmarshal([]byte(updatedRaw), &updated); err != nil {
 		t.Fatalf("unmarshal updated: %v", err)
 	}
-	if updated.Name != "修改后展厅" || updated.MaxPlayers != 10 || updated.LayoutType != protocol.RoomLayoutType(1) {
-		t.Fatalf("unexpected updated metadata: %+v", updated)
+	if updated.Name != "修改后咖啡馆" || updated.MaxPlayers != 10 || updated.LayoutType != protocol.RoomLayoutType(1) || updated.WorldType != protocol.WorldTypeXR || updated.CoverHash == "" {
+		t.Fatalf("unexpected updated non-USD room metadata: %+v", updated)
 	}
-	if updated.WorldAssetHash != snap.WorldAssetHash || updated.WorldGlbHash != "" || updated.CoverHash != "" {
-		t.Fatalf("expected preserved USDZ hash and cleared GLB/cover, got %+v", updated)
-	}
-	if updated.WorldRotationDeg == nil || updated.WorldRotationDeg[0] != -90 || updated.WorldRotationDeg[1] != 45 {
-		t.Fatalf("unexpected updated rotation: %+v", updated.WorldRotationDeg)
+	cover2Hash := updated.CoverHash
+	cover2Cached := filepath.Join(tmp, "cache", "covers", cover2Hash+".jpg")
+	if _, err := os.Stat(cover2Cached); err != nil {
+		t.Fatalf("expected cover2 cached file at %s: %v", cover2Cached, err)
 	}
 
-	// 3. Lobby (#0) can be edited, but cannot be deleted
+	// Omitting coverPath & coverHash preserves existing cover2Hash
+	keepRaw, err := emb.UpdateLocalRoomJSON(int(nonUSDCreated.RoomID), `{"name":"保留封面咖啡馆","worldType":1}`)
+	if err != nil {
+		t.Fatalf("UpdateLocalRoomJSON preserve cover: %v", err)
+	}
+	var kept protocol.RoomInfo
+	_ = json.Unmarshal([]byte(keepRaw), &kept)
+	if kept.CoverHash != cover2Hash {
+		t.Fatalf("expected omitted cover fields to preserve coverHash %s, got %q", cover2Hash, kept.CoverHash)
+	}
+
+	// Explicit coverPath:"" & coverHash:"" clears cover and GCs cover2Cached from disk!
+	clearedRaw, err := emb.UpdateLocalRoomJSON(int(nonUSDCreated.RoomID), `{"name":"清除封面咖啡馆","worldType":1,"coverPath":"","coverHash":""}`)
+	if err != nil {
+		t.Fatalf("UpdateLocalRoomJSON clear cover: %v", err)
+	}
+	var cleared protocol.RoomInfo
+	_ = json.Unmarshal([]byte(clearedRaw), &cleared)
+	if cleared.CoverHash != "" || cleared.CoverURL != "" {
+		t.Fatalf("expected cover cleared, got %+v", cleared)
+	}
+	if _, err := os.Stat(cover2Cached); !os.IsNotExist(err) {
+		t.Fatalf("expected cleared cover2 cached file pruned from disk, stat err=%v", err)
+	}
+
+	// 4. Lobby (#0) can be edited (non-USD), but cannot be deleted
 	if _, err := emb.UpdateLocalRoomJSON(0, `{"name":"本地主大厅","maxPlayers":12,"layoutType":1,"worldType":0}`); err != nil {
 		t.Fatalf("UpdateLocalRoomJSON Lobby #0: %v", err)
 	}
@@ -292,7 +390,10 @@ func TestMobileEmbeddedServerGetUpdateDeleteLocalRoom(t *testing.T) {
 		t.Fatalf("expected DeleteLocalRoom(0) to fail")
 	}
 
-	// 4. Custom room (#1+) can be deleted
+	// 5. Custom rooms (#1+) can be deleted
+	if err := emb.DeleteLocalRoom(int(nonUSDCreated.RoomID)); err != nil {
+		t.Fatalf("DeleteLocalRoom(%d): %v", nonUSDCreated.RoomID, err)
+	}
 	if err := emb.DeleteLocalRoom(int(created.RoomID)); err != nil {
 		t.Fatalf("DeleteLocalRoom(%d): %v", created.RoomID, err)
 	}

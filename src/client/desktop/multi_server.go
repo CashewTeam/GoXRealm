@@ -17,6 +17,7 @@ import (
 	"time"
 
 	clientcore "vrmlanserver/src/client/core"
+	servercore "vrmlanserver/src/server/core"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -31,6 +32,7 @@ type serverConnView struct {
 	AutoConnect bool                `json:"autoConnect"`
 	HasPassword bool                `json:"hasPassword"`
 	IsEmbedded  bool                `json:"isEmbedded"`
+	IsAdmin     bool                `json:"isAdmin"`
 	State       string              `json:"state"` // "disconnected" | "connecting" | "connected" | "reconnecting" | "error"
 	InRoom      bool                `json:"inRoom"`
 	RoomID      uint32              `json:"roomId,omitempty"`
@@ -474,7 +476,28 @@ func (m *multiServerManager) newManagedClient(serverID string) *clientcore.Clien
 	cb := m.bridge.makeClientCallbacks(serverID, func() *clientcore.Client {
 		return mcClient
 	})
-	// Social + presence + DM + disconnect overrides layered cleanly
+	// Social + presence + DM + disconnect + live admin/rooms overrides layered cleanly
+	origOnConn := cb.OnConnected
+	cb.OnConnected = func(welcome protocol.WelcomeData) {
+		if origOnConn != nil {
+			origOnConn(welcome)
+		}
+		m.emitConnectionsUpdated()
+	}
+	origOnSwitched := cb.OnRoomSwitched
+	cb.OnRoomSwitched = func(ev protocol.RoomSwitchedData) {
+		if origOnSwitched != nil {
+			origOnSwitched(ev)
+		}
+		m.emitConnectionsUpdated()
+	}
+	origOnRole := cb.OnPlayerRoleUpdated
+	cb.OnPlayerRoleUpdated = func(ev protocol.PlayerRoleUpdatedData) {
+		if origOnRole != nil {
+			origOnRole(ev)
+		}
+		m.emitConnectionsUpdated()
+	}
 	origOnDisc := cb.OnDisconnected
 	cb.OnDisconnected = func(err error) {
 		if origOnDisc != nil {
@@ -486,15 +509,44 @@ func (m *multiServerManager) newManagedClient(serverID string) *clientcore.Clien
 		m.handleServerRoomLeft(serverID, mcClient, ev)
 	}
 	cb.OnRoomList = func(ev protocol.RoomsResponse) {
+		rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
+		if rooms == nil {
+			rooms = []protocol.RoomInfo{}
+		}
 		m.mu.Lock()
 		if mc := m.conns[serverID]; mc != nil {
-			mc.rooms = append([]protocol.RoomInfo(nil), ev.Rooms...)
+			mc.rooms = rooms
 		}
 		m.mu.Unlock()
 		m.bridge.emitEvent("server_rooms_updated", map[string]any{
 			"serverId": serverID,
-			"rooms":    ev.Rooms,
+			"rooms":    rooms,
 		})
+		m.emitConnectionsUpdated()
+	}
+	cb.OnRoomsUpdated = func(ev protocol.RoomsUpdatedData) {
+		rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
+		if rooms == nil {
+			rooms = []protocol.RoomInfo{}
+		}
+		m.mu.Lock()
+		if mc := m.conns[serverID]; mc != nil {
+			mc.rooms = rooms
+		}
+		isActiveSrv := m.activeRoomSrvID == serverID
+		m.mu.Unlock()
+		m.bridge.emitEvent("server_rooms_updated", map[string]any{
+			"serverId":      serverID,
+			"rooms":         rooms,
+			"deletedRoomId": ev.DeletedRoomID,
+		})
+		if isActiveSrv {
+			m.bridge.emitEvent("rooms_updated", map[string]any{
+				"rooms":         rooms,
+				"deletedRoomId": ev.DeletedRoomID,
+			})
+		}
+		m.emitConnectionsUpdated()
 	}
 	cb.OnPresenceResult = func(ev protocol.PresenceResultData) {
 		m.mu.Lock()
@@ -565,13 +617,18 @@ func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string,
 	addr := mc.addr
 	pwd := mc.password
 	cl := mc.client
+	isEmbedded := mc.isEmbedded || serverID == embeddedServerConnID
 	m.mu.Unlock()
 
 	m.emitConnectionsUpdated()
 
 	profile := m.activeProfileSnapshot()
 	if m.bridge.embedded != nil {
-		m.bridge.embedded.EnsureHostAdminForTarget(addr, profile.UUID)
+		if isEmbedded {
+			m.bridge.embedded.EnsureHostAdmin(profile.UUID)
+		} else {
+			m.bridge.embedded.EnsureHostAdminForTarget(addr, profile.UUID)
+		}
 	}
 	ct := m.bridge.effectiveClientType()
 	_, err := cl.Connect(ctx, clientcore.ConnectOptions{
@@ -1117,6 +1174,171 @@ func (m *multiServerManager) CreateServerRoom(ctx context.Context, serverID stri
 	return created, nil
 }
 
+func (m *multiServerManager) GetServerRoomInfo(ctx context.Context, serverID string, roomID uint32) (protocol.RoomInfo, error) {
+	m.mu.RLock()
+	mc := m.conns[serverID]
+	var cached []protocol.RoomInfo
+	var connected bool
+	if mc != nil {
+		cached = append([]protocol.RoomInfo(nil), mc.rooms...)
+		connected = mc.client != nil && mc.client.IsConnected()
+	}
+	m.mu.RUnlock()
+
+	if mc == nil {
+		return protocol.RoomInfo{}, errors.New("server not found")
+	}
+	for _, r := range cached {
+		if r.RoomID == roomID {
+			return r, nil
+		}
+	}
+	if connected {
+		if refreshed, err := m.RefreshServerRooms(ctx, serverID); err == nil {
+			for _, r := range refreshed {
+				if r.RoomID == roomID {
+					return r, nil
+				}
+			}
+		}
+	}
+	return protocol.RoomInfo{}, servercore.ErrRoomNotFound
+}
+
+func (m *multiServerManager) UpdateServerRoom(ctx context.Context, serverID string, req protocol.RoomUpdateRequest) (protocol.RoomInfo, []protocol.RoomInfo, error) {
+	if req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD {
+		return protocol.RoomInfo{}, nil, servercore.ErrUSDWorldLocked
+	}
+	m.mu.RLock()
+	mc := m.conns[serverID]
+	var cl *clientcore.Client
+	isEmbedded := serverID == embeddedServerConnID
+	if mc != nil {
+		cl = mc.client
+		isEmbedded = isEmbedded || mc.isEmbedded
+	}
+	m.mu.RUnlock()
+
+	if mc == nil {
+		return protocol.RoomInfo{}, nil, errors.New("server not found")
+	}
+	if cl == nil || !cl.IsConnected() {
+		return protocol.RoomInfo{}, nil, errors.New("server not connected")
+	}
+	if !isEmbedded && !cl.IsAdmin() {
+		return protocol.RoomInfo{}, nil, servercore.ErrAdminRequired
+	}
+
+	updated, err := cl.UpdateRoom(ctx, req)
+	if err != nil {
+		if strings.Contains(err.Error(), "WORLD_TYPE_LOCKED") {
+			return protocol.RoomInfo{}, nil, servercore.ErrUSDWorldLocked
+		}
+		if strings.Contains(err.Error(), "FORBIDDEN") {
+			return protocol.RoomInfo{}, nil, servercore.ErrAdminRequired
+		}
+		if strings.Contains(err.Error(), "ROOM_NOT_FOUND") {
+			return protocol.RoomInfo{}, nil, servercore.ErrRoomNotFound
+		}
+		return protocol.RoomInfo{}, nil, err
+	}
+
+	var roomsCopy []protocol.RoomInfo
+	m.mu.Lock()
+	if mc2 := m.conns[serverID]; mc2 != nil {
+		found := false
+		next := make([]protocol.RoomInfo, 0, len(mc2.rooms)+1)
+		for _, r := range mc2.rooms {
+			if r.RoomID == updated.RoomID {
+				next = append(next, updated)
+				found = true
+			} else {
+				next = append(next, r)
+			}
+		}
+		if !found {
+			next = append(next, updated)
+		}
+		mc2.rooms = next
+		roomsCopy = append([]protocol.RoomInfo(nil), next...)
+	}
+	m.mu.Unlock()
+	if roomsCopy == nil {
+		roomsCopy = []protocol.RoomInfo{}
+	}
+	m.bridge.emitEvent("server_rooms_updated", map[string]any{
+		"serverId": serverID,
+		"rooms":    roomsCopy,
+	})
+	m.emitConnectionsUpdated()
+	return updated, roomsCopy, nil
+}
+
+func (m *multiServerManager) DeleteServerRoom(ctx context.Context, serverID string, roomID uint32) ([]protocol.RoomInfo, error) {
+	if roomID == protocol.LobbyRoomID {
+		return nil, errors.New("cannot delete Public Lobby #0")
+	}
+	m.mu.RLock()
+	mc := m.conns[serverID]
+	var cl *clientcore.Client
+	isEmbedded := serverID == embeddedServerConnID
+	if mc != nil {
+		cl = mc.client
+		isEmbedded = isEmbedded || mc.isEmbedded
+	}
+	m.mu.RUnlock()
+
+	if mc == nil {
+		return nil, errors.New("server not found")
+	}
+	if cl == nil || !cl.IsConnected() {
+		return nil, errors.New("server not connected")
+	}
+	if !isEmbedded && !cl.IsAdmin() {
+		return nil, servercore.ErrAdminRequired
+	}
+
+	if err := cl.DeleteRoom(ctx, roomID); err != nil {
+		if strings.Contains(err.Error(), servercore.ErrBuiltInDemoRoomProtected.Error()) {
+			return nil, servercore.ErrBuiltInDemoRoomProtected
+		}
+		if strings.Contains(err.Error(), "WORLD_TYPE_LOCKED") {
+			return nil, servercore.ErrUSDWorldLocked
+		}
+		if strings.Contains(err.Error(), "FORBIDDEN") {
+			return nil, servercore.ErrAdminRequired
+		}
+		if strings.Contains(err.Error(), "ROOM_NOT_FOUND") {
+			return nil, servercore.ErrRoomNotFound
+		}
+		return nil, err
+	}
+
+	var roomsCopy []protocol.RoomInfo
+	m.mu.Lock()
+	if mc2 := m.conns[serverID]; mc2 != nil {
+		next := make([]protocol.RoomInfo, 0, len(mc2.rooms))
+		for _, r := range mc2.rooms {
+			if r.RoomID != roomID {
+				next = append(next, r)
+			}
+		}
+		mc2.rooms = next
+		roomsCopy = append([]protocol.RoomInfo(nil), next...)
+	}
+	m.mu.Unlock()
+	if roomsCopy == nil {
+		roomsCopy = []protocol.RoomInfo{}
+	}
+	m.bridge.emitEvent("server_rooms_updated", map[string]any{
+		"serverId":      serverID,
+		"rooms":         roomsCopy,
+		"deletedRoomId": roomID,
+	})
+	m.emitConnectionsUpdated()
+	return roomsCopy, nil
+}
+
 func (m *multiServerManager) SnapshotConnections() []serverConnView {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1142,6 +1364,7 @@ func (m *multiServerManager) SnapshotConnections() []serverConnView {
 		if mc.client != nil && mc.client.IsConnected() && mc.client.RTTMs() > 0 {
 			rtt = mc.client.RTTMs()
 		}
+		isAdmin := mc.isEmbedded || mc.id == embeddedServerConnID || (mc.client != nil && mc.client.IsConnected() && mc.client.IsAdmin())
 		out = append(out, serverConnView{
 			ID:          mc.id,
 			Name:        mc.name,
@@ -1151,6 +1374,7 @@ func (m *multiServerManager) SnapshotConnections() []serverConnView {
 			AutoConnect: mc.autoConnect,
 			HasPassword: mc.password != "",
 			IsEmbedded:  mc.isEmbedded,
+			IsAdmin:     isAdmin,
 			State:       mc.state,
 			InRoom:      inRoom,
 			RoomID:      roomID,
@@ -1164,10 +1388,12 @@ func (m *multiServerManager) SnapshotConnections() []serverConnView {
 }
 
 func (m *multiServerManager) emitConnectionsUpdated() {
-	m.bridge.emitEvent("connections_updated", map[string]any{
+	payload := map[string]any{
 		"activeRoomServerId": m.ActiveRoomServerID(),
 		"connections":        m.SnapshotConnections(),
-	})
+	}
+	m.bridge.emitEvent("server_connections_updated", payload)
+	m.bridge.emitEvent("connections_updated", payload)
 }
 
 func (m *multiServerManager) AggregatedPresence() map[string]aggregatedFriendPresence {

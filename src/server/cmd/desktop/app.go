@@ -26,20 +26,27 @@ import (
 )
 
 var (
-	colBg       = ui.Hex("#0d1117")
-	colCard     = ui.Hex("#161b22")
-	colCardAlt  = ui.Hex("#1c2330")
-	colBorder   = ui.Hex("#30363d")
-	colText     = ui.Hex("#e6edf3")
-	colMuted    = ui.Hex("#8b949e")
-	colAccent   = ui.Hex("#4f8cff")
-	colGreen    = ui.Hex("#3fb950")
-	colGreenBg  = ui.Hex("#163222")
-	colRed      = ui.Hex("#f85149")
-	colRedBg    = ui.Hex("#3a1b1d")
-	colAmber    = ui.Hex("#d29922")
-	colInfoLog  = ui.Hex("#79c0ff")
+	colBg        = ui.Hex("#0d1117")
+	colCard      = ui.Hex("#161b22")
+	colCardAlt   = ui.Hex("#1c2330")
+	colSectionBg = ui.Hex("#121720")
+	colAccentBg  = ui.Hex("#16233a")
+	colAmberBg   = ui.Hex("#2e2212")
+	colBorder    = ui.Hex("#30363d")
+	colText      = ui.Hex("#e6edf3")
+	colMuted     = ui.Hex("#8b949e")
+	colAccent    = ui.Hex("#4f8cff")
+	colGreen     = ui.Hex("#3fb950")
+	colGreenBg   = ui.Hex("#163222")
+	colRed       = ui.Hex("#f85149")
+	colRedBg     = ui.Hex("#3a1b1d")
+	colAmber     = ui.Hex("#d29922")
+	colInfoLog   = ui.Hex("#79c0ff")
 )
+
+type roomCardKey struct {
+	roomID uint32
+}
 
 type cachedBitmap struct {
 	bmp    *ui.Bitmap
@@ -53,6 +60,15 @@ type ServerApp struct {
 
 	activeTab int // 0 = 房间与玩家, 1 = 服务器配置, 2 = 调试与日志
 	logFilter int // 0 = 全部, 1 = Info, 2 = Warn, 3 = Error, 4 = Debug
+
+	// Persistent scroll states per tab so conditional expand/collapse and tab switches preserve scroll offset
+	roomsScroll  ui.ScrollState
+	configScroll ui.ScrollState
+	logsScroll   ui.ScrollState
+
+	// Height (including parent gap) added by the currently open room editor block in the previous frame,
+	// used to keep the target card anchored on screen when switching inline editing from an upper card.
+	lastEditorAddedHeight float32
 
 	// Editable config form fields (string-bound for crisp native TextInput editing)
 	cfgServerName      string
@@ -217,10 +233,27 @@ func detectSampleUSDZPaths() []string {
 	return found
 }
 
+func (a *ServerApp) closeRoomEditor() {
+	a.roomEditorOpen = false
+	a.roomEditing = false
+	a.lastEditorAddedHeight = 0
+	a.setRoomFeedback("", false)
+}
+
+func (a *ServerApp) onUSDZPathEdited() {
+	trimmed := strings.TrimSpace(a.roomUSDZPath)
+	if trimmed != "" && strings.TrimSpace(a.roomGLBPath) == "" {
+		a.roomGLBPath = core.FindExistingCompanionGLB(trimmed)
+	}
+	a.refreshShaderGraphHintAsync(trimmed)
+}
+
 func (a *ServerApp) openCreateRoomEditor(cfg core.Config) {
 	a.roomEditorOpen = true
 	a.roomEditing = false
 	a.roomEditID = 0
+	a.lastEditorAddedHeight = 0
+	a.roomsScroll.Y = 0
 	a.roomName = ""
 	a.roomMaxPlayers = strconv.Itoa(cfg.MaxPlayers)
 	a.roomLayout = int(protocol.NormalizeRoomLayout(cfg.DefaultRoomLayout))
@@ -273,6 +306,59 @@ func (a *ServerApp) openEditRoomEditor(room core.RoomSnapshot) {
 	a.roomCoverHash = room.CoverHash
 	a.setRoomFeedback("", false)
 	a.refreshShaderGraphHintAsync(a.roomUSDZPath)
+}
+
+// switchInlineRoomEditor opens inline editing on room while keeping the scroll view anchored on
+// that card (compensating if an earlier editor above it collapses, and gently nudging down only if
+// the card was right against the bottom edge of the viewport).
+func (a *ServerApp) switchInlineRoomEditor(room core.RoomSnapshot, roomIdx int, rooms []core.RoomSnapshot, cardBounds, scrollBounds ui.Rect) {
+	if a.roomEditorOpen && a.lastEditorAddedHeight > 0 {
+		prevAbove := false
+		if !a.roomEditing {
+			// Create-room panel sits at the top of the scroll list, above all room cards.
+			prevAbove = true
+		} else if a.roomEditID != room.RoomID {
+			for i := range rooms {
+				if rooms[i].RoomID == a.roomEditID {
+					prevAbove = i < roomIdx
+					break
+				}
+			}
+		}
+		if prevAbove {
+			nextY := a.roomsScroll.Y - a.lastEditorAddedHeight
+			if nextY < 0 {
+				nextY = 0
+			}
+			a.roomsScroll.Y = nextY
+		}
+	}
+
+	if scrollBounds.H > 0 && cardBounds.H > 0 {
+		screenOffset := cardBounds.Y - scrollBounds.Y
+		minVisibleBelow := float32(260)
+		if capH := scrollBounds.H * 0.72; capH < minVisibleBelow {
+			minVisibleBelow = capH
+		}
+		availBelow := scrollBounds.H - screenOffset
+		if screenOffset < 0 {
+			nextY := a.roomsScroll.Y + screenOffset - 8
+			if nextY < 0 {
+				nextY = 0
+			}
+			a.roomsScroll.Y = nextY
+		} else if availBelow < minVisibleBelow && screenOffset > 16 {
+			nudge := minVisibleBelow - availBelow
+			if maxNudge := screenOffset - 16; nudge > maxNudge {
+				nudge = maxNudge
+			}
+			if nudge > 0 {
+				a.roomsScroll.Y += nudge
+			}
+		}
+	}
+
+	a.openEditRoomEditor(room)
 }
 
 func parseRotDegField(raw, axis string) (float32, error) {
@@ -464,6 +550,8 @@ func (a *ServerApp) submitRoomFormAsync() {
 			}
 			a.roomFeedbackErr = false
 			a.roomEditorOpen = false
+			a.roomEditing = false
+			a.lastEditorAddedHeight = 0
 		}
 		a.roomMu.Unlock()
 		a.ctrl.notify()
@@ -626,12 +714,12 @@ func (a *ServerApp) View(c *ui.Context) {
 		a.renderMetricsStrip(c, snap)
 
 		if snap.LastError != "" {
-			ui.Row(c).FillWidth().Padding(10, 14).Radius(8).Background(colRedBg).Border(1, colRed).Children(func() {
+			ui.Row(c.Key("last-error-banner")).FillWidth().Padding(10, 14).Radius(8).Background(colRedBg).Border(1, colRed).Children(func() {
 				ui.Text(c, "错误："+snap.LastError).FontSize(13).TextColor(colRed)
 			})
 		}
 
-		ui.Tabs(c, &a.activeTab, "房间与玩家", "服务器配置", "调试与日志")
+		ui.Tabs(c.Key("main-tabs"), &a.activeTab, "房间与玩家", "服务器配置", "调试与日志")
 
 		switch a.activeTab {
 		case 0:
@@ -744,293 +832,491 @@ func (a *ServerApp) metricCard(c *ui.Context, title, value, sub string) {
 func (a *ServerApp) renderRoomsTab(c *ui.Context, snap DashboardSnapshot) {
 	saving, feedback, feedbackErr := a.roomStatus()
 
-	ui.Scroll(c).FillWidth().Grow(1).Children(func() {
-		ui.Column(c).FillWidth().Gap(10).Children(func() {
-			// Room management toolbar
-			ui.Row(c).FillWidth().Padding(10, 14).Radius(10).Background(colCard).Border(1, colBorder).AlignItems(ui.Center).Gap(10).Children(func() {
-				ui.Text(c, "房间与 USD 世界管理").FontSize(14).Bold().TextColor(colText)
-				ui.Text(c, "持久化文件："+filepath.Base(snap.RoomsConfigPath)).FontSize(11).TextColor(colMuted)
-				ui.Spacer(c)
-				if feedback != "" && !a.roomEditorOpen {
-					fbCol := colGreen
-					if feedbackErr {
-						fbCol = colRed
-					}
-					ui.Text(c, feedback).FontSize(12).TextColor(fbCol)
+	if a.roomEditorOpen && a.roomEditing && !saving {
+		stillExists := false
+		for i := range snap.Rooms {
+			if snap.Rooms[i].RoomID == a.roomEditID {
+				stillExists = true
+				break
+			}
+		}
+		if !stillExists {
+			a.roomEditorOpen = false
+			a.roomEditing = false
+			a.lastEditorAddedHeight = 0
+		}
+	}
+
+	ui.Column(c.Key("tab-rooms")).FillWidth().Grow(1).Gap(10).Children(func() {
+		// Pinned room management toolbar (stays visible regardless of scroll depth)
+		ui.Row(c.Key("rooms-toolbar")).FillWidth().Padding(10, 14).Radius(10).Background(colCard).Border(1, colBorder).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, "房间与 USD 世界管理").FontSize(14).Bold().TextColor(colText)
+			ui.Badge(c, fmt.Sprintf("共 %d 个房间", maxInt(1, len(snap.Rooms))))
+			ui.Text(c, "持久化文件："+filepath.Base(snap.RoomsConfigPath)).FontSize(11).TextColor(colMuted)
+			ui.Spacer(c)
+			if feedback != "" && !a.roomEditorOpen {
+				fbCol := colGreen
+				if feedbackErr {
+					fbCol = colRed
 				}
-				if a.roomEditorOpen {
+				ui.Text(c, feedback).FontSize(12).TextColor(fbCol)
+			}
+			if a.roomEditorOpen && !a.roomEditing {
+				if ui.Button(c, "收起编辑器").Disabled(saving).Clicked() {
+					a.closeRoomEditor()
+				}
+			} else {
+				if a.roomEditorOpen && a.roomEditing {
+					ui.Box(c).Padding(3, 10).Radius(99).Background(colAccentBg).Border(1, colAccent).Children(func() {
+						ui.Text(c, fmt.Sprintf("正在编辑房间 #%d", a.roomEditID)).FontSize(11).Bold().TextColor(colInfoLog)
+					})
 					if ui.Button(c, "收起编辑器").Disabled(saving).Clicked() {
-						a.roomEditorOpen = false
-					}
-				} else {
-					if ui.PrimaryButton(c, "+ 新建房间").Disabled(saving).Clicked() {
-						a.openCreateRoomEditor(snap.Config)
+						a.closeRoomEditor()
 					}
 				}
-			})
-
-			if a.roomEditorOpen {
-				a.renderRoomEditor(c, saving, feedback, feedbackErr)
+				if ui.PrimaryButton(c, "+ 新建房间").Disabled(saving).Clicked() {
+					a.openCreateRoomEditor(snap.Config)
+				}
 			}
+		})
 
-			if !snap.Running {
-				ui.Box(c).FillWidth().Padding(14).Radius(10).Background(colCardAlt).Border(1, colBorder).Children(func() {
-					ui.Text(c, "服务器当前未运行。下方展示已持久化的房间配置，启动服务器后将自动加载并对外提供 USD 世界与封面。").FontSize(12).TextColor(colMuted)
-				})
-			}
+		scrollEl := ui.Scroll(c.Key("rooms-scroll")).FillWidth().Grow(1).TrackScroll(&a.roomsScroll)
+		scrollBounds := scrollEl.Bounds()
+		scrollEl.Children(func() {
+			ui.Column(c.Key("rooms-scroll-content")).FillWidth().Gap(10).Children(func() {
+				// Creating a new room renders right under the top toolbar
+				if a.roomEditorOpen && !a.roomEditing {
+					createPanel := a.renderRoomEditor(c.Key("create-room-editor"), saving, feedback, feedbackErr)
+					if h := createPanel.Bounds().H; h > 0 {
+						a.lastEditorAddedHeight = h + 10
+					}
+				}
 
-			for _, room := range snap.Rooms {
-				rm := room
-				ui.Column(c).FillWidth().Padding(14, 16).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						if bmp := a.loadCachedCoverBitmap(rm.CoverHash, ""); bmp != nil {
-							ui.Image(c, bmp).Width(72).Height(48).Radius(6)
-						}
-						ui.Column(c).Grow(1).Gap(4).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-								ui.Text(c, fmt.Sprintf("房间 #%d · %s", rm.RoomID, rm.Name)).FontSize(15).Bold().TextColor(colText)
-								ui.Badge(c, rm.LayoutType.String())
-								switch rm.WorldType {
-								case protocol.WorldTypeXR:
-									ui.Badge(c, "XR 空间")
-								case protocol.WorldTypeUSD:
-									ui.Badge(c, "USD 世界")
-								default:
-									ui.Badge(c, "默认空间")
-								}
-								if rm.Persistent {
-									ui.Badge(c, "持久化")
-								}
-								ui.Badge(c, fmt.Sprintf("%d / %d 人", len(rm.Players), rm.MaxPlayers))
-							})
-							if rm.WorldType == protocol.WorldTypeUSD {
-								assetDesc := rm.WorldAssetName
-								if assetDesc == "" && rm.USDZPath != "" {
-									assetDesc = filepath.Base(rm.USDZPath)
-								}
-								sizeInfo := ""
-								if rm.WorldAssetPlainSize > 0 {
-									sizeInfo = fmt.Sprintf(" · %.1f MB", float64(rm.WorldAssetPlainSize)/(1024*1024))
-								}
-								hashInfo := ""
-								if len(rm.WorldAssetHash) >= 12 {
-									hashInfo = fmt.Sprintf(" · SHA256 %s...", rm.WorldAssetHash[:12])
-								}
-								rotInfo := ""
-								rot := core.NormalizeWorldRotationDeg(rm.WorldRotationDeg)
-								if rot[0] != 0 || rot[1] != 0 || rot[2] != 0 {
-									rotInfo = fmt.Sprintf(" · 旋转(%s°, %s°, %s°)", formatRotDeg(rot[0]), formatRotDeg(rot[1]), formatRotDeg(rot[2]))
-								}
-								kindLabel := "USDZ 模型"
-								if rm.WorldAssetKind == core.WorldAssetKindBundle || strings.HasSuffix(strings.ToLower(assetDesc), ".bundle") {
-									if rm.WorldAssetScene != "" {
-										kindLabel = fmt.Sprintf("PICO AssetBundle (场景 %s)", rm.WorldAssetScene)
-									} else {
-										kindLabel = "PICO AssetBundle"
+				if !snap.Running {
+					ui.Box(c.Key("offline-banner")).FillWidth().Padding(14).Radius(10).Background(colCardAlt).Border(1, colBorder).Children(func() {
+						ui.Text(c, "服务器当前未运行。下方展示已持久化的房间配置，启动服务器后将自动加载并对外提供 USD 世界与封面。").FontSize(12).TextColor(colMuted)
+					})
+				}
+
+				for idx, room := range snap.Rooms {
+					roomIdx := idx
+					rm := room
+					isEditingThis := a.roomEditorOpen && a.roomEditing && a.roomEditID == rm.RoomID
+
+					padY, padX := float32(14), float32(16)
+					borderW := float32(1)
+					borderCol := colBorder
+					if isEditingThis {
+						// Compensate 1px extra border so inner card content stays pixel-aligned
+						padY, padX = 13, 15
+						borderW = 2
+						borderCol = colAccent
+					}
+
+					cardEl := ui.Column(c.Key(roomCardKey{roomID: rm.RoomID})).FillWidth().Padding(padY, padX).Radius(10).Background(colCard).Border(borderW, borderCol).Gap(10)
+					cardBounds := cardEl.Bounds()
+					cardEl.Children(func() {
+						ui.Row(c.Key("card-header")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+							if bmp := a.loadCachedCoverBitmap(rm.CoverHash, ""); bmp != nil {
+								ui.Image(c, bmp).Width(72).Height(48).Radius(6)
+							}
+							ui.Column(c).Grow(1).Gap(4).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+									ui.Text(c, fmt.Sprintf("房间 #%d · %s", rm.RoomID, rm.Name)).FontSize(15).Bold().TextColor(colText)
+									if isEditingThis {
+										ui.Box(c).Padding(2, 8).Radius(99).Background(colAccentBg).Border(1, colAccent).Children(func() {
+											ui.Text(c, "编辑中").FontSize(11).Bold().TextColor(colInfoLog)
+										})
 									}
+									ui.Badge(c, rm.LayoutType.String())
+									switch rm.WorldType {
+									case protocol.WorldTypeXR:
+										ui.Badge(c, "XR 空间")
+									case protocol.WorldTypeUSD:
+										ui.Badge(c, "USD 世界")
+									default:
+										ui.Badge(c, "默认空间")
+									}
+									if rm.Persistent {
+										ui.Badge(c, "持久化")
+									}
+									ui.Badge(c, fmt.Sprintf("%d / %d 人", len(rm.Players), rm.MaxPlayers))
+								})
+								if rm.WorldType == protocol.WorldTypeUSD {
+									assetDesc := rm.WorldAssetName
+									if assetDesc == "" && rm.USDZPath != "" {
+										assetDesc = filepath.Base(rm.USDZPath)
+									}
+									sizeInfo := ""
+									if rm.WorldAssetPlainSize > 0 {
+										sizeInfo = fmt.Sprintf(" · %.1f MB", float64(rm.WorldAssetPlainSize)/(1024*1024))
+									}
+									hashInfo := ""
+									if len(rm.WorldAssetHash) >= 12 {
+										hashInfo = fmt.Sprintf(" · SHA256 %s...", rm.WorldAssetHash[:12])
+									}
+									rotInfo := ""
+									rot := core.NormalizeWorldRotationDeg(rm.WorldRotationDeg)
+									if rot[0] != 0 || rot[1] != 0 || rot[2] != 0 {
+										rotInfo = fmt.Sprintf(" · 旋转(%s°, %s°, %s°)", formatRotDeg(rot[0]), formatRotDeg(rot[1]), formatRotDeg(rot[2]))
+									}
+									kindLabel := "USDZ 模型"
+									if rm.WorldAssetKind == core.WorldAssetKindBundle || strings.HasSuffix(strings.ToLower(assetDesc), ".bundle") {
+										if rm.WorldAssetScene != "" {
+											kindLabel = fmt.Sprintf("PICO AssetBundle (场景 %s)", rm.WorldAssetScene)
+										} else {
+											kindLabel = "PICO AssetBundle"
+										}
+									} else if rm.WorldAssetKind == core.WorldAssetKindGLB || core.IsGLBFile(assetDesc) {
+										kindLabel = "Godot GLB 模型"
+									}
+									glbTag := ""
+									if rm.WorldGlbHash != "" || rm.GLBPath != "" {
+										glbTag = " · Godot GLB ✓"
+									}
+									ui.Text(c, fmt.Sprintf("%s：%s%s%s%s%s", kindLabel, assetDesc, sizeInfo, glbTag, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
 								}
-								glbTag := ""
-								if rm.WorldGlbHash != "" || rm.GLBPath != "" {
-									glbTag = " · Godot GLB ✓"
+							})
+
+							if isEditingThis {
+								if ui.Button(c, "收起编辑").Label(fmt.Sprintf("收起编辑房间 #%d", rm.RoomID)).Disabled(saving).Clicked() {
+									a.closeRoomEditor()
 								}
-								ui.Text(c, fmt.Sprintf("%s：%s%s%s%s%s", kindLabel, assetDesc, sizeInfo, glbTag, rotInfo, hashInfo)).FontSize(12).TextColor(colInfoLog)
+							} else {
+								if ui.Button(c, "编辑").Label(fmt.Sprintf("编辑房间 #%d", rm.RoomID)).Disabled(saving).Clicked() {
+									a.switchInlineRoomEditor(rm, roomIdx, snap.Rooms, cardBounds, scrollBounds)
+								}
+							}
+							if rm.RoomID != protocol.LobbyRoomID {
+								targetID := rm.RoomID
+								if ui.Button(c, "删除").Label(fmt.Sprintf("删除房间 #%d", rm.RoomID)).Disabled(saving).Clicked() {
+									if a.roomEditing && a.roomEditID == targetID {
+										a.closeRoomEditor()
+									}
+									go func(id uint32) {
+										if err := a.ctrl.DeleteRoom(id); err != nil {
+											a.setRoomFeedback("删除失败："+err.Error(), true)
+										} else {
+											a.setRoomFeedback(fmt.Sprintf("已删除房间 #%d", id), false)
+										}
+										a.ctrl.notify()
+									}(targetID)
+								}
 							}
 						})
 
-						if ui.Button(c, "编辑").Disabled(saving).Clicked() {
-							a.openEditRoomEditor(rm)
+						// Inline editing: expand directly within the clicked room's card!
+						if isEditingThis {
+							inlineWrap := ui.Column(c.Key("inline-room-editor")).FillWidth().Gap(10)
+							inlineWrap.Children(func() {
+								ui.Divider(c)
+								a.renderRoomEditor(c, saving, feedback, feedbackErr)
+							})
+							if h := inlineWrap.Bounds().H; h > 0 {
+								a.lastEditorAddedHeight = h + 10
+							}
 						}
-						if rm.RoomID != protocol.LobbyRoomID {
-							targetID := rm.RoomID
-							if ui.Button(c, "删除").Disabled(saving).Clicked() {
-								go func(id uint32) {
-									if err := a.ctrl.DeleteRoom(id); err != nil {
-										a.setRoomFeedback("删除失败："+err.Error(), true)
-									} else {
-										a.setRoomFeedback(fmt.Sprintf("已删除房间 #%d", id), false)
-									}
-									a.ctrl.notify()
-								}(targetID)
+
+						if snap.Running {
+							ui.Divider(c)
+							if len(rm.Players) == 0 {
+								addr := "127.0.0.1:25545"
+								if len(snap.LANAddresses) > 0 {
+									addr = snap.LANAddresses[0]
+								}
+								ui.Text(c, fmt.Sprintf("当前房间暂无在房玩家。请在客户端输入 %s 加入联机。", addr)).FontSize(13).TextColor(colMuted)
+							} else {
+								a.renderPlayerTable(c, rm.Players, true)
 							}
 						}
 					})
+				}
 
-					if snap.Running {
+				if len(snap.SocialPlayers) > 0 {
+					ui.Column(c.Key("social-players-card")).FillWidth().Padding(14, 16).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+							ui.Text(c, "在线大厅 / 社交连接（未进房）").FontSize(15).Bold().TextColor(colText)
+							ui.Badge(c, fmt.Sprintf("%d 人在线", len(snap.SocialPlayers)))
+						})
 						ui.Divider(c)
-						if len(rm.Players) == 0 {
-							addr := "127.0.0.1:25545"
-							if len(snap.LANAddresses) > 0 {
-								addr = snap.LANAddresses[0]
-							}
-							ui.Text(c, fmt.Sprintf("当前房间暂无在房玩家。请在客户端输入 %s 加入联机。", addr)).FontSize(13).TextColor(colMuted)
-						} else {
-							a.renderPlayerTable(c, rm.Players, true)
-						}
-					}
-				})
-			}
-
-			if len(snap.SocialPlayers) > 0 {
-				ui.Column(c).FillWidth().Padding(14, 16).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, "在线大厅 / 社交连接（未进房）").FontSize(15).Bold().TextColor(colText)
-						ui.Badge(c, fmt.Sprintf("%d 人在线", len(snap.SocialPlayers)))
+						a.renderPlayerTable(c, snap.SocialPlayers, false)
 					})
-					ui.Divider(c)
-					a.renderPlayerTable(c, snap.SocialPlayers, false)
-				})
-			}
+				}
+			})
 		})
 	})
 }
 
-func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string, feedbackErr bool) {
+func renderEditorSection(c *ui.Context, key, title, hint string, headerExtra func(), body func()) ui.Element {
+	sec := ui.Column(c.Key(key)).Grow(1).FillWidth().Padding(10, 12).Radius(8).Background(colSectionBg).Border(1, colBorder).Gap(8)
+	sec.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, title).FontSize(12).Bold().TextColor(colInfoLog)
+			if hint != "" {
+				ui.Text(c, hint).FontSize(11).TextColor(colMuted)
+			}
+			if headerExtra != nil {
+				ui.Spacer(c)
+				headerExtra()
+			}
+		})
+		body()
+	})
+	return sec
+}
+
+func (a *ServerApp) describeUSDModelBadge() (string, string, ui.Color) {
+	usdz := strings.TrimSpace(a.roomUSDZPath)
+	switch {
+	case usdz != "":
+		switch {
+		case core.IsSpatialBundleFile(usdz):
+			return "PICO Bundle", filepath.Base(usdz), colGreen
+		case core.IsGLBFile(usdz):
+			return "仅 Godot GLB", filepath.Base(usdz), colAmber
+		default:
+			return "USDZ 模型", filepath.Base(usdz), colInfoLog
+		}
+	case strings.TrimSpace(a.roomWorldHash) != "":
+		h := strings.TrimSpace(a.roomWorldHash)
+		if len(h) > 12 {
+			h = h[:12] + "..."
+		}
+		return "已缓存世界资产", "SHA256 " + h, colGreen
+	default:
+		return "待选择模型", "请选择本地 .bundle / .usdz / .glb 文件", colAmber
+	}
+}
+
+func (a *ServerApp) describeCompanionGLBStatus() (string, ui.Color) {
+	usdz := strings.TrimSpace(a.roomUSDZPath)
+	glb := strings.TrimSpace(a.roomGLBPath)
+	switch {
+	case core.IsGLBFile(usdz):
+		return "主模型即为 .glb（仅 Godot 桌面端渲染；如需支持 PICO 请用 world-toolkit 生成 .bundle/.usdz）", colAmber
+	case glb != "":
+		return "已就绪：" + filepath.Base(glb) + "（支持 Godot 桌面端）", colGreen
+	case strings.TrimSpace(a.roomGlbHash) != "":
+		return "已缓存配套 GLB ✓（支持 Godot 桌面端）", colGreen
+	case usdz != "":
+		return "未匹配同名 .glb（仅 PICO 端可渲染；可用 world-toolkit 一键转换）", colMuted
+	default:
+		return "可选：选择主模型后将自动检测同目录下的同名 .glb", colMuted
+	}
+}
+
+func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string, feedbackErr bool) ui.Element {
 	title := "新建持久化房间"
+	subtitle := "独立服务端专属：自动加密缓存 USD 世界与封面并持久化至 rooms.json"
+	borderW := float32(1.5)
+	borderCol := colAccent
 	if a.roomEditing {
 		title = fmt.Sprintf("编辑房间 #%d", a.roomEditID)
+		if a.roomEditID == protocol.LobbyRoomID {
+			subtitle = "公共大厅 #0（默认入场房间，不可删除，修改后自动持久化至 rooms.json）"
+		} else {
+			subtitle = "修改将实时同步给所有在线客户端，并持久化至 rooms.json"
+		}
+		// Inside an already-highlighted room card, keep inner panel border subtle and clean.
+		borderW = 1
+		borderCol = colBorder
 	}
-	ui.Column(c).FillWidth().Padding(14, 16).Radius(10).Background(colCardAlt).Border(1, colAccent).Gap(10).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+
+	panel := ui.Column(c).FillWidth().Padding(14, 16).Radius(10).Background(colCardAlt).Border(borderW, borderCol).Gap(10)
+	panel.Children(func() {
+		// Editor header bar
+		ui.Row(c.Key("editor-header")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, title).FontSize(15).Bold().TextColor(colText)
+			if a.roomEditing && a.roomEditID == protocol.LobbyRoomID {
+				ui.Badge(c, "公共大厅")
+			} else {
+				ui.Badge(c, "持久化配置")
+			}
 			ui.Spacer(c)
-			ui.Text(c, "独立服务端专属：自动加密缓存 USDZ 并持久化至 rooms.json").FontSize(11).TextColor(colMuted)
+			ui.Text(c, subtitle).FontSize(11).TextColor(colMuted)
 		})
 
-		ui.Row(c).FillWidth().Gap(12).Children(func() {
-			ui.Column(c).Grow(1).Gap(8).Children(func() {
-				ui.Field(c, "房间名称", func() {
-					ui.TextInput(c, &a.roomName).FillWidth().Placeholder("例如：教室空间 / 办公室")
-				})
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					ui.Column(c).Grow(1).Children(func() {
-						ui.Field(c, "最大人数", func() {
-							ui.TextInput(c, &a.roomMaxPlayers).FillWidth().Placeholder("7")
+		// Row 1: Left = (基础信息 + 房间封面预览与选择), Right = (空间与排布) — balanced 2-column height & generous field widths
+		ui.Row(c.Key("editor-top-grid")).FillWidth().AlignItems(ui.Stretch).Gap(10).Children(func() {
+			ui.Column(c.Key("editor-left-col")).Grow(1).Gap(8).Children(func() {
+				renderEditorSection(c, "sec-basic", "基础信息", "名称与人数上限", nil, func() {
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						ui.Column(c).Grow(3).Children(func() {
+							ui.Field(c, "房间名称", func() {
+								ui.TextInput(c, &a.roomName).FillWidth().Placeholder("例如：教室空间 / 办公室")
+							})
+						})
+						ui.Column(c).Grow(1).MinWidth(92).Children(func() {
+							ui.Field(c, "最大人数", func() {
+								ui.TextInput(c, &a.roomMaxPlayers).FillWidth().Placeholder("7")
+							})
 						})
 					})
-					ui.Column(c).Grow(1).Children(func() {
-						ui.Field(c, "环形半径 (米)", func() {
-							ui.TextInput(c, &a.roomRoundRadius).FillWidth().Placeholder("1.125")
+				})
+
+				renderEditorSection(c, "sec-cover", "房间封面预览与选择", "可选 · PNG / JPG / WebP", nil, func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						if bmp := a.loadCachedCoverBitmap(a.roomCoverHash, a.roomCoverPath); bmp != nil {
+							ui.Image(c, bmp).Width(72).Height(46).Radius(6)
+						} else {
+							ui.Box(c).Width(72).Height(46).Radius(6).Background(colCard).Border(1, colBorder).Center().Children(func() {
+								ui.Text(c, "无封面").FontSize(11).TextColor(colMuted)
+							})
+						}
+
+						ui.Column(c).Grow(1).Gap(4).Children(func() {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.TextInput(c, &a.roomCoverPath).Grow(1).Placeholder("留空表示无封面")
+								if ui.Button(c, "选择封面...").Disabled(saving).Clicked() && !a.disableDialogs {
+									go a.pickCoverFile()
+								}
+								if a.roomCoverPath != "" || a.roomCoverHash != "" {
+									if ui.Button(c, "清除").Disabled(saving).Clicked() {
+										a.roomCoverPath = ""
+										a.roomCoverHash = ""
+									}
+								}
+							})
+							if a.loadCachedCoverBitmap(a.roomCoverHash, a.roomCoverPath) != nil {
+								ui.Text(c, "封面预览已就绪（保存时自动同步缓存）").FontSize(11).TextColor(colGreen)
+							} else if strings.TrimSpace(a.roomCoverPath) != "" {
+								ui.Text(c, "待保存封面："+filepath.Base(strings.TrimSpace(a.roomCoverPath))).FontSize(11).TextColor(colAmber)
+							} else {
+								ui.Text(c, "保存时自动拷贝至服务端封面缓存").FontSize(11).TextColor(colMuted)
+							}
 						})
 					})
 				})
-				ui.Field(c, "座位布局", func() {
-					ui.Segmented(c, &a.roomLayout, "0: Round (圆环)", "1: Side by side (平行)")
-				})
+			})
+
+			renderEditorSection(c, "sec-space", "空间与排布", "世界类型、座位排布与圆桌半径", nil, func() {
 				ui.Field(c, "世界类型", func() {
 					ui.Segmented(c, &a.roomWorldType, "0: Default 默认", "1: XR 空间", "2: USD 模型")
 				})
-			})
-
-			ui.Column(c).Grow(1).Gap(8).Children(func() {
-				if protocol.RoomWorldType(a.roomWorldType) == protocol.WorldTypeUSD {
-					ui.Field(c, "世界模型路径 (.bundle / .usdz / .usd / .glb)", func() {
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.TextInput(c, &a.roomUSDZPath).Grow(1).Placeholder("选择本地 .bundle / .usdz / .glb 文件路径")
-							if ui.Button(c, "选择模型...").Disabled(saving).Clicked() && !a.disableDialogs {
-								go a.pickUSDZFile()
-							}
-							if ui.Button(c, "打开 world-toolkit 目录").Disabled(saving).Clicked() && !a.disableDialogs {
-								go a.openWorldToolkitDir()
-							}
-						})
-					})
-					if len(a.presetUSDZPaths) > 0 {
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "内置测试模型:").FontSize(11).TextColor(colMuted)
-							for _, p := range a.presetUSDZPaths {
-								presetPath := p
-								label := filepath.Base(presetPath)
-								if ui.Button(c, label).Disabled(saving).Clicked() {
-									a.roomUSDZPath = presetPath
-									a.roomGLBPath = core.FindExistingCompanionGLB(presetPath)
-									a.roomGlbHash = ""
-									a.refreshShaderGraphHintAsync(presetPath)
-									if strings.TrimSpace(a.roomName) == "" {
-										a.roomName = strings.TrimSuffix(label, filepath.Ext(label))
-									}
-								}
-							}
-						})
-					}
-					if sgCount := a.shaderGraphHintFor(a.roomUSDZPath); sgCount > 0 {
-						ui.Text(c, fmt.Sprintf("检测到 %d 个 Spatial Editor ShaderGraph 材质，直接加载 .usdz 在 PICO 端会丢失材质，请使用 world-toolkit 编译为 .bundle", sgCount)).FontSize(11).TextColor(colAmber)
-					}
-					ui.Field(c, "Godot 配套模型 (.glb，可选，留空自动匹配同名 .glb)", func() {
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.TextInput(c, &a.roomGLBPath).Grow(1).Placeholder("可选：本地 .glb 文件路径（用于 Godot 桌面端）")
-							if ui.Button(c, "选择 .glb...").Disabled(saving).Clicked() && !a.disableDialogs {
-								go a.pickGLBFile()
-							}
-						})
-					})
-					if strings.TrimSpace(a.roomUSDZPath) != "" && !core.IsGLBFile(a.roomUSDZPath) && strings.TrimSpace(a.roomGLBPath) == "" && strings.TrimSpace(a.roomGlbHash) == "" {
-						ui.Text(c, "未匹配到同名 .glb（Godot 桌面端需配套 .glb），可使用 world-toolkit 中的 AI 工具包一键转换").FontSize(11).TextColor(colMuted)
-					} else if core.IsGLBFile(a.roomUSDZPath) {
-						ui.Text(c, "当前主模型为 .glb（仅 Godot 端可渲染；如需同时支持 PICO 端，请用 world-toolkit 生成 .bundle/.usdz）").FontSize(11).TextColor(colMuted)
-					}
-					ui.Field(c, "绕世界原点旋转矫正 (度 °)", func() {
-						ui.Column(c).FillWidth().Gap(6).Children(func() {
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, "X").FontSize(12).TextColor(colMuted)
-								ui.TextInput(c, &a.roomRotX).Grow(1).Placeholder("0")
-								ui.Text(c, "Y").FontSize(12).TextColor(colMuted)
-								ui.TextInput(c, &a.roomRotY).Grow(1).Placeholder("0")
-								ui.Text(c, "Z").FontSize(12).TextColor(colMuted)
-								ui.TextInput(c, &a.roomRotZ).Grow(1).Placeholder("0")
-							})
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-								if ui.Button(c, "归零").Disabled(saving).Clicked() {
-									a.roomRotX = "0"
-									a.roomRotY = "0"
-									a.roomRotZ = "0"
-								}
-								if ui.Button(c, "X -90°").Disabled(saving).Clicked() {
-									a.bumpRoomRot(0, -90)
-								}
-								if ui.Button(c, "X +90°").Disabled(saving).Clicked() {
-									a.bumpRoomRot(0, 90)
-								}
-								if ui.Button(c, "Y +90°").Disabled(saving).Clicked() {
-									a.bumpRoomRot(1, 90)
-								}
-								if ui.Button(c, "Y 180°").Disabled(saving).Clicked() {
-									a.bumpRoomRot(1, 180)
-								}
-							})
-						})
-					})
-				}
-
-				ui.Field(c, "房间封面图片（可选，PNG / JPEG / WebP）", func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.TextInput(c, &a.roomCoverPath).Grow(1).Placeholder("留空表示无封面")
-						if ui.Button(c, "选择封面...").Disabled(saving).Clicked() && !a.disableDialogs {
-							go a.pickCoverFile()
-						}
-						if a.roomCoverPath != "" || a.roomCoverHash != "" {
-							if ui.Button(c, "清除").Disabled(saving).Clicked() {
-								a.roomCoverPath = ""
-								a.roomCoverHash = ""
-							}
-						}
-					})
+				ui.Field(c, "座位排布", func() {
+					ui.Segmented(c, &a.roomLayout, "0: Round (圆环)", "1: Side by side (平行)")
 				})
-
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-					if bmp := a.loadCachedCoverBitmap(a.roomCoverHash, a.roomCoverPath); bmp != nil {
-						ui.Image(c, bmp).Width(96).Height(64).Radius(6)
-						ui.Text(c, "封面预览已就绪").FontSize(11).TextColor(colGreen)
-					} else {
-						ui.Box(c).Width(96).Height(64).Radius(6).Background(colCard).Border(1, colBorder).Center().Children(func() {
-							ui.Text(c, "无封面").FontSize(11).TextColor(colMuted)
-						})
-						ui.Text(c, "支持 PNG / JPG / WebP，保存时自动拷贝至服务端缓存").FontSize(11).TextColor(colMuted)
-					}
+				radLabel := "圆桌半径 (米，0.5 ~ 10.0)"
+				if protocol.RoomLayoutType(a.roomLayout) == protocol.RoomLayoutSideBySide {
+					radLabel = "圆桌半径 (米，当前并排布局下不生效)"
+				}
+				ui.Field(c, radLabel, func() {
+					ui.TextInput(c, &a.roomRoundRadius).FillWidth().Placeholder("1.125")
 				})
 			})
 		})
 
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+		// Row 2 (conditional): USD 世界资源 (full-width for readable file paths, GLB status, and rotation controls)
+		if protocol.RoomWorldType(a.roomWorldType) == protocol.WorldTypeUSD {
+			badgeTxt, badgeSub, badgeCol := a.describeUSDModelBadge()
+			renderEditorSection(c, "sec-usd", "USD 世界资源", "", func() {
+				ui.Box(c).Padding(2, 8).Radius(99).Background(colCardAlt).Border(1, badgeCol).Children(func() {
+					ui.Text(c, badgeTxt+" · "+badgeSub).FontSize(11).TextColor(badgeCol)
+				})
+				if ui.Button(c, "打开 world-toolkit 目录").Disabled(saving).Clicked() && !a.disableDialogs {
+					go a.openWorldToolkitDir()
+				}
+			}, func() {
+				ui.Field(c, "USDZ / Bundle 主模型路径 (.bundle / .usdz / .usd / .glb)", func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c, &a.roomUSDZPath).Grow(1).Placeholder("选择本地 .bundle / .usdz / .glb 文件路径").OnChange(func() {
+							a.onUSDZPathEdited()
+						})
+						if ui.Button(c, "选择模型...").Disabled(saving).Clicked() && !a.disableDialogs {
+							go a.pickUSDZFile()
+						}
+					})
+				})
+
+				if len(a.presetUSDZPaths) > 0 {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "内置测试模型:").FontSize(11).TextColor(colMuted)
+						for _, p := range a.presetUSDZPaths {
+							presetPath := p
+							label := filepath.Base(presetPath)
+							if ui.Button(c, label).Disabled(saving).Clicked() {
+								a.roomUSDZPath = presetPath
+								a.roomGLBPath = core.FindExistingCompanionGLB(presetPath)
+								a.roomGlbHash = ""
+								a.refreshShaderGraphHintAsync(presetPath)
+								if strings.TrimSpace(a.roomName) == "" {
+									a.roomName = strings.TrimSuffix(label, filepath.Ext(label))
+								}
+							}
+						}
+					})
+				}
+
+				if sgCount := a.shaderGraphHintFor(a.roomUSDZPath); sgCount > 0 {
+					ui.Row(c).FillWidth().Padding(6, 10).Radius(6).Background(colAmberBg).Border(1, colAmber).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, fmt.Sprintf("检测到 %d 个 Spatial Editor ShaderGraph 材质：直接加载 .usdz 在 PICO 端会丢失材质，请使用 world-toolkit 编译为 .bundle", sgCount)).FontSize(11).TextColor(colAmber)
+					})
+				}
+
+				ui.Row(c).FillWidth().AlignItems(ui.Stretch).Gap(10).Children(func() {
+					// Left sub-panel: Companion GLB status & path
+					glbStatus, glbCol := a.describeCompanionGLBStatus()
+					ui.Column(c).Grow(3).Gap(4).Children(func() {
+						ui.Field(c, "配套 Godot 模型 (.glb，可选，留空自动匹配同名 .glb)", func() {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.TextInput(c, &a.roomGLBPath).Grow(1).Placeholder("可选：本地 .glb 文件路径（用于 Godot 桌面端渲染）")
+								if ui.Button(c, "选择 .glb...").Disabled(saving).Clicked() && !a.disableDialogs {
+									go a.pickGLBFile()
+								}
+								if strings.TrimSpace(a.roomGLBPath) != "" || strings.TrimSpace(a.roomGlbHash) != "" {
+									if ui.Button(c, "清除 GLB").Disabled(saving).Clicked() {
+										a.roomGLBPath = ""
+										a.roomGlbHash = ""
+									}
+								}
+							})
+						})
+						ui.Text(c, glbStatus).FontSize(11).TextColor(glbCol)
+					})
+
+					// Right sub-panel: X / Y / Z rotation & quick step buttons
+					ui.Column(c).Grow(2).Gap(4).Children(func() {
+						ui.Field(c, "绕世界原点旋转矫正 (X / Y / Z 度 °)", func() {
+							ui.Column(c).FillWidth().Gap(5).Children(func() {
+								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, "X").FontSize(12).Bold().TextColor(colMuted)
+									ui.TextInput(c, &a.roomRotX).Grow(1).Placeholder("0")
+									ui.Text(c, "Y").FontSize(12).Bold().TextColor(colMuted)
+									ui.TextInput(c, &a.roomRotY).Grow(1).Placeholder("0")
+									ui.Text(c, "Z").FontSize(12).Bold().TextColor(colMuted)
+									ui.TextInput(c, &a.roomRotZ).Grow(1).Placeholder("0")
+								})
+								ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+									if ui.Button(c, "归零").Disabled(saving).Clicked() {
+										a.roomRotX = "0"
+										a.roomRotY = "0"
+										a.roomRotZ = "0"
+									}
+									if ui.Button(c, "X -90°").Disabled(saving).Clicked() {
+										a.bumpRoomRot(0, -90)
+									}
+									if ui.Button(c, "X +90°").Disabled(saving).Clicked() {
+										a.bumpRoomRot(0, 90)
+									}
+									if ui.Button(c, "Y +90°").Disabled(saving).Clicked() {
+										a.bumpRoomRot(1, 90)
+									}
+									if ui.Button(c, "Y 180°").Disabled(saving).Clicked() {
+										a.bumpRoomRot(1, 180)
+									}
+									if ui.Button(c, "Z +90°").Disabled(saving).Clicked() {
+										a.bumpRoomRot(2, 90)
+									}
+								})
+							})
+						})
+					})
+				})
+			})
+		}
+
+		// Row 3: Inline Action Bar + Immediate Feedback next to Save / Cancel
+		ui.Row(c.Key("editor-actions")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			saveLabel := "保存并创建房间"
 			if a.roomEditing {
 				saveLabel = "保存修改"
@@ -1042,19 +1328,28 @@ func (a *ServerApp) renderRoomEditor(c *ui.Context, saving bool, feedback string
 				a.submitRoomFormAsync()
 			}
 			if ui.Button(c, "取消").Disabled(saving).Clicked() {
-				a.roomEditorOpen = false
+				a.closeRoomEditor()
 			}
 			if feedback != "" {
+				fbBg := colGreenBg
+				fbBorder := colGreen
 				fbCol := colGreen
 				if feedbackErr {
+					fbBg = colRedBg
+					fbBorder = colRed
 					fbCol = colRed
 				} else if saving {
+					fbBg = colAccentBg
+					fbBorder = colAccent
 					fbCol = colInfoLog
 				}
-				ui.Text(c, feedback).FontSize(12).TextColor(fbCol)
+				ui.Row(c).Padding(6, 12).Radius(6).Background(fbBg).Border(1, fbBorder).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, feedback).FontSize(12).TextColor(fbCol)
+				})
 			}
 		})
 	})
+	return panel
 }
 
 func (a *ServerApp) pickUSDZFile() {
@@ -1190,7 +1485,7 @@ func (a *ServerApp) renderPlayerTable(c *ui.Context, players []core.PlayerSnapsh
 }
 
 func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
-	ui.Scroll(c).FillWidth().Grow(1).Children(func() {
+	ui.Scroll(c.Key("config-scroll")).FillWidth().Grow(1).TrackScroll(&a.configScroll).Children(func() {
 		ui.Column(c).FillWidth().Padding(16).Radius(10).Background(colCard).Border(1, colBorder).Gap(12).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "配置文件："+snap.ConfigPath).FontSize(13).TextColor(colMuted)
@@ -1309,7 +1604,7 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 }
 
 func (a *ServerApp) renderLogsTab(c *ui.Context, snap DashboardSnapshot) {
-	ui.Column(c).FillWidth().Grow(1).Padding(14).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
+	ui.Column(c.Key("tab-logs")).FillWidth().Grow(1).Padding(14).Radius(10).Background(colCard).Border(1, colBorder).Gap(10).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Segmented(c, &a.logFilter, "全部", "Info", "Warn", "Error", "Debug")
 			ui.Spacer(c)
@@ -1321,7 +1616,7 @@ func (a *ServerApp) renderLogsTab(c *ui.Context, snap DashboardSnapshot) {
 
 		ui.Divider(c)
 
-		ui.Scroll(c).FillWidth().Grow(1).Children(func() {
+		ui.Scroll(c.Key("logs-scroll")).FillWidth().Grow(1).TrackScroll(&a.logsScroll).Children(func() {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				shown := 0
 				// Show newest logs first so live events are immediately visible at the top.

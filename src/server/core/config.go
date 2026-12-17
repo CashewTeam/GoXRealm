@@ -5,15 +5,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"vrmlanserver/src/shared/protocol"
 )
 
 const (
-	ServerVersion     = "1.0"
-	DefaultPort       = 25545
-	DefaultListenAddr = ":25545"
-	DefaultMaxPlayers = 7
+	ServerVersion       = "1.0"
+	DefaultPort         = 25545
+	DefaultListenAddr   = ":25545"
+	DefaultMaxPlayers   = 7
+	DefaultEmptyRoomTTL = 60 * time.Second
 )
 
 // Config holds persistent server configuration (saved as config.json).
@@ -25,21 +27,22 @@ type Config struct {
 	DefaultRoundRadius   float32                 `json:"defaultRoundRadius,omitempty"`
 	DefaultRoomWorldType protocol.RoomWorldType  `json:"defaultRoomWorldType,omitempty"`
 	RoomPassword         string                  `json:"roomPassword"`
-	AvatarCacheDir      string  `json:"avatarCacheDir"`
-	MaxAvatarBytes      int64   `json:"maxAvatarBytes"`
-	MaxCacheBytes       int64   `json:"maxCacheBytes"`
-	AvatarCacheTTLDays  int     `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
-	HeartbeatTimeoutSec int     `json:"heartbeatTimeoutSec"`
-	VoiceMaxDistance    float32 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
-	EnableLANDiscovery  bool    `json:"enableLanDiscovery"`
-	AdminUUIDs          []string `json:"adminUuids,omitempty"`
-	TLSCertFile         string  `json:"tlsCertFile,omitempty"`
-	TLSKeyFile          string  `json:"tlsKeyFile,omitempty"`
-	EnableUSDWorlds     bool    `json:"enableUsdWorlds,omitempty"`
-	WorldCacheDir       string  `json:"worldCacheDir,omitempty"`
-	CoverCacheDir       string  `json:"coverCacheDir,omitempty"`
-	MaxWorldBytes       int64   `json:"maxWorldBytes,omitempty"`
-	RoomsConfigPath     string  `json:"roomsConfigPath,omitempty"`
+	AvatarCacheDir      string        `json:"avatarCacheDir"`
+	MaxAvatarBytes      int64         `json:"maxAvatarBytes"`
+	MaxCacheBytes       int64         `json:"maxCacheBytes"`
+	AvatarCacheTTLDays  int           `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
+	HeartbeatTimeoutSec int           `json:"heartbeatTimeoutSec"`
+	EmptyRoomTTL        time.Duration `json:"emptyRoomTtl,omitempty"`
+	VoiceMaxDistance    float32       `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
+	EnableLANDiscovery  bool          `json:"enableLanDiscovery"`
+	AdminUUIDs          []string      `json:"adminUuids,omitempty"`
+	TLSCertFile         string        `json:"tlsCertFile,omitempty"`
+	TLSKeyFile          string        `json:"tlsKeyFile,omitempty"`
+	EnableUSDWorlds     bool          `json:"enableUsdWorlds,omitempty"`
+	WorldCacheDir       string        `json:"worldCacheDir,omitempty"`
+	CoverCacheDir       string        `json:"coverCacheDir,omitempty"`
+	MaxWorldBytes       int64         `json:"maxWorldBytes,omitempty"`
+	RoomsConfigPath     string        `json:"roomsConfigPath,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -55,6 +58,7 @@ func DefaultConfig() Config {
 		MaxCacheBytes:       2 * 1024 * 1024 * 1024, // 2 GB
 		AvatarCacheTTLDays:  7,
 		HeartbeatTimeoutSec: 15,
+		EmptyRoomTTL:        DefaultEmptyRoomTTL,
 		VoiceMaxDistance:    0,
 		EnableLANDiscovery:  true,
 	}
@@ -97,6 +101,9 @@ func (c *Config) Normalize() {
 	}
 	if c.HeartbeatTimeoutSec <= 0 {
 		c.HeartbeatTimeoutSec = def.HeartbeatTimeoutSec
+	}
+	if c.EmptyRoomTTL <= 0 {
+		c.EmptyRoomTTL = DefaultEmptyRoomTTL
 	}
 	if len(c.AdminUUIDs) > 0 {
 		seen := make(map[string]struct{}, len(c.AdminUUIDs))

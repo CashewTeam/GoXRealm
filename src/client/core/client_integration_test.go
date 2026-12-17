@@ -23,6 +23,7 @@ func TestEndToEndTwoClientsInLobby(t *testing.T) {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.AvatarCacheDir = t.TempDir()
 	cfg.RoomPassword = "friends-lan-2026"
+	cfg.EmptyRoomTTL = 40 * time.Millisecond
 	srvCore := servercore.NewServer(cfg)
 	gw := transport.NewServer(srvCore)
 

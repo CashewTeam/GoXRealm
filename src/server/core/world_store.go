@@ -435,3 +435,107 @@ func (w *WorldStore) Stats() (count int, totalBytes int64) {
 	}
 	return count, totalBytes
 }
+
+// PruneUnreferenced removes from memory and deletes from disk any cached .vrmw / .meta.json world blobs
+// (and bySource mappings, plus any orphan cache files on disk) whose lowercase hash is not in keepHashes.
+func (w *WorldStore) PruneUnreferenced(keepHashes map[string]bool) (removed int, freedBytes int64) {
+	if w == nil {
+		return 0, 0
+	}
+	keep := make(map[string]bool, len(keepHashes))
+	for k, v := range keepHashes {
+		if !v {
+			continue
+		}
+		if h := strings.ToLower(strings.TrimSpace(k)); h != "" {
+			keep[h] = true
+		}
+	}
+
+	w.indexMu.Lock()
+	defer w.indexMu.Unlock()
+
+	w.mu.Lock()
+	removedKeys := make(map[string]bool)
+	indexDirty := false
+
+	for h := range w.assets {
+		normH := strings.ToLower(strings.TrimSpace(h))
+		if keep[normH] {
+			continue
+		}
+		delete(w.assets, h)
+		indexDirty = true
+		removedKeys[normH] = true
+		removed++
+
+		blobFile := w.blobPath(normH)
+		if st, err := os.Stat(blobFile); err == nil && !st.IsDir() {
+			if os.Remove(blobFile) == nil {
+				freedBytes += st.Size()
+			}
+		}
+		metaFile := filepath.Join(w.dir, normH+".meta.json")
+		if st, err := os.Stat(metaFile); err == nil && !st.IsDir() {
+			if os.Remove(metaFile) == nil {
+				freedBytes += st.Size()
+			}
+		}
+	}
+
+	for src, h := range w.bySource {
+		normH := strings.ToLower(strings.TrimSpace(h))
+		if _, ok := w.assets[normH]; !ok || !keep[normH] {
+			delete(w.bySource, src)
+			indexDirty = true
+		}
+	}
+
+	if dirEntries, err := os.ReadDir(w.dir); err == nil {
+		for _, de := range dirEntries {
+			if de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			if strings.HasPrefix(name, ".") || strings.EqualFold(name, "index.json") {
+				continue
+			}
+			lower := strings.ToLower(name)
+			var h string
+			switch {
+			case strings.HasSuffix(lower, ".vrmw"):
+				h = strings.TrimSuffix(lower, ".vrmw")
+			case strings.HasSuffix(lower, ".meta.json"):
+				h = strings.TrimSuffix(lower, ".meta.json")
+			default:
+				continue
+			}
+			if keep[h] {
+				continue
+			}
+			fp := filepath.Join(w.dir, name)
+			var sz int64
+			if info, iErr := de.Info(); iErr == nil && info != nil {
+				sz = info.Size()
+			}
+			if os.Remove(fp) == nil {
+				freedBytes += sz
+				if !removedKeys[h] {
+					removedKeys[h] = true
+					removed++
+				}
+			}
+		}
+	}
+
+	if indexDirty {
+		_ = w.saveIndexLocked()
+	}
+	w.mu.Unlock()
+
+	if removed > 0 && w.onEventFn != nil {
+		w.onEventFn(LevelInfo, fmt.Sprintf("pruned %d unreferenced world cache asset(s) (freed %.2f MB)",
+			removed, float64(freedBytes)/(1024*1024)))
+	}
+	return removed, freedBytes
+}

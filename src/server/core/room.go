@@ -11,11 +11,12 @@ import (
 )
 
 var (
-	ErrRoomFull        = errors.New("room is full")
-	ErrRoomNotFound    = errors.New("room not found")
-	ErrInvalidPassword = errors.New("invalid room password")
-	ErrSeatOccupied    = errors.New("seat is already occupied")
-	ErrInvalidSeat     = errors.New("invalid seat index")
+	ErrRoomFull                 = errors.New("room is full")
+	ErrRoomNotFound             = errors.New("room not found")
+	ErrInvalidPassword          = errors.New("invalid room password")
+	ErrSeatOccupied             = errors.New("seat is already occupied")
+	ErrInvalidSeat              = errors.New("invalid seat index")
+	ErrBuiltInDemoRoomProtected = errors.New("内置演示世界房间不可删除")
 )
 
 // Room manages a set of players sharing state, seat assignments, VMC poses, chat, voice, and an E2E room key.
@@ -55,6 +56,7 @@ type Room struct {
 	coverHash              string
 	coverPath              string
 	persistent             bool
+	isBuiltInDemo          bool
 	worldRevision          uint64
 	xrMeshes               map[string]protocol.XRMeshChunkData
 	pendingResetRevision   uint64
@@ -257,6 +259,18 @@ func (r *Room) SetPersistent(v bool) {
 	r.mu.Unlock()
 }
 
+func (r *Room) IsBuiltInDemo() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.isBuiltInDemo
+}
+
+func (r *Room) SetBuiltInDemo(v bool) {
+	r.mu.Lock()
+	r.isBuiltInDemo = v
+	r.mu.Unlock()
+}
+
 func (r *Room) SetCover(coverHash, coverPath string) {
 	r.mu.Lock()
 	r.coverHash = strings.ToLower(strings.TrimSpace(coverHash))
@@ -415,6 +429,7 @@ func (r *Room) PersistentConfig() PersistentRoomConfig {
 		WorldAssetHash:   r.worldAssetHash,
 		WorldGlbHash:     r.worldGlbHash,
 		WorldRotationDeg: rot,
+		IsBuiltInDemo:    r.isBuiltInDemo,
 	}
 }
 
@@ -726,6 +741,7 @@ func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
 		WorldAssetEncrypted: r.worldAssetEncrypted,
 		CoverHash:           r.coverHash,
 		Persistent:          r.persistent,
+		IsBuiltInDemo:       r.isBuiltInDemo,
 		PlayerCount:         len(r.players),
 		MaxPlayers:          r.MaxPlayers,
 	}
@@ -793,6 +809,7 @@ func (r *Room) Snapshot() RoomSnapshot {
 		CoverPath:           r.coverPath,
 		CoverURL:            coverURL,
 		Persistent:          r.persistent,
+		IsBuiltInDemo:       r.isBuiltInDemo,
 		MaxPlayers:          r.MaxPlayers,
 		Players:             list,
 	}
