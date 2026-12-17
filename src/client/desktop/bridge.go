@@ -44,7 +44,7 @@ type botAutoConnect struct {
 type bridgeOptions struct {
 	ConfigPath      string
 	BotConfigPath   string
-	Edition         string // "", "desktop", "bot", or "sidecar"
+	Edition         string // "", "desktop", "bot", "sidecar", or "quest"
 	StartInBotMode  bool
 	APIAddrOverride string
 	AutoConnect     *botAutoConnect
@@ -330,7 +330,14 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 	b.client = clientcore.NewClientLazyCache(b.makeClientCallbacks("", func() *clientcore.Client {
 		return b.client
 	}))
-	_ = b.client.SetAvatarCacheDir(apppath.CacheDir("client_avatars"))
+	// Keep Quest caches alongside the app-private profile.
+	cacheDir := apppath.CacheDir
+	if edition == "quest" {
+		cacheDir = func(subdir string) string {
+			return filepath.Join(filepath.Dir(configPath), "bridge_cache", subdir)
+		}
+	}
+	_ = b.client.SetAvatarCacheDir(cacheDir("client_avatars"))
 	b.botAudio.sendVoiceFn = func(flags uint16, audioPayload []byte) error {
 		return b.activeClient().SendVoice(flags, audioPayload)
 	}
@@ -350,7 +357,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 	}
 	b.embedded = newEmbeddedServerHost(
 		b.client.AvatarCache(),
-		apppath.CacheDir("embedded_server_avatars"),
+		cacheDir("embedded_server_avatars"),
 		embCfg,
 		func() []string {
 			b.cfgMu.Lock()
@@ -1907,6 +1914,9 @@ func (b *localBridge) isBotActive() bool {
 func (b *localBridge) effectiveClientType() protocol.ClientType {
 	if b.isBotActive() {
 		return protocol.ClientTypeHeadless
+	}
+	if b.edition == "quest" {
+		return protocol.ClientTypeXR
 	}
 	return protocol.ClientTypeDesktop
 }

@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT_AAR="./bin/android/vrmclient.aar"
+OUT_AAR=""
+QUEST=0
+TEST_BRIDGE=0
 COPY_TO=""
 ANDROID_API=26
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --quest)
+      QUEST=1
+      shift
+      ;;
+    --test-bridge)
+      TEST_BRIDGE=1
+      shift
+      ;;
     --out)
       OUT_AAR="$2"
       shift 2
@@ -20,7 +30,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--out PATH] [--copy-to PATH] [--android-api API_LEVEL]"
+      echo "Usage: $0 [--quest [--test-bridge]] [--out PATH] [--copy-to PATH] [--android-api API_LEVEL]"
       exit 0
       ;;
     *)
@@ -93,6 +103,18 @@ if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
   exit 1
 fi
 
+if [ "$QUEST" -eq 1 ]; then
+  GO_PACKAGE="./src/client/questbridge"
+  OUT_AAR="${OUT_AAR:-./bin/android/questbridge.aar}"
+else
+  if [ "$TEST_BRIDGE" -eq 1 ]; then
+    echo "Error: --test-bridge requires --quest." >&2
+    exit 1
+  fi
+  GO_PACKAGE="./src/client/mobile"
+  OUT_AAR="${OUT_AAR:-./bin/android/vrmclient.aar}"
+fi
+
 case "$OUT_AAR" in
   /*) RESOLVED_OUT="$OUT_AAR" ;;
   *) RESOLVED_OUT="$ROOT_DIR/$OUT_AAR" ;;
@@ -105,12 +127,15 @@ echo "==> ANDROID_NDK_HOME: $ANDROID_NDK_HOME"
 echo "==> Building Android AAR ($RESOLVED_OUT)..."
 
 pushd "$ROOT_DIR" >/dev/null
-gomobile bind \
-  -target=android/arm64 \
-  -androidapi "$ANDROID_API" \
-  -ldflags="-s -w" \
-  -o "$RESOLVED_OUT" \
-  ./src/client/mobile
+if [ "$TEST_BRIDGE" -eq 1 ]; then
+  go test -count=1 -tags=headless_bridge -v "$GO_PACKAGE"
+fi
+
+BIND_ARGS=(-target=android/arm64 -androidapi "$ANDROID_API" -ldflags="-s -w" -o "$RESOLVED_OUT")
+if [ "$QUEST" -eq 1 ]; then
+  BIND_ARGS+=(-tags=headless_bridge)
+fi
+gomobile bind "${BIND_ARGS[@]}" "$GO_PACKAGE"
 popd >/dev/null
 
 if [ -n "$COPY_TO" ]; then

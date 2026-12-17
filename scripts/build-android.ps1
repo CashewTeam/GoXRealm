@@ -1,10 +1,25 @@
 param(
-    [string]$OutAar = "./bin/android/vrmclient.aar",
+    [string]$OutAar = "",
     [string]$CopyTo = "",
-    [int]$AndroidApi = 26
+    [int]$AndroidApi = 26,
+    [switch]$Quest,
+    [switch]$TestBridge,
+    [string]$JavaHome
 )
 
 $ErrorActionPreference = "Stop"
+
+# Keep the two gomobile runtimes in separate AARs. Each APK loads only one.
+if ($TestBridge -and -not $Quest) { throw "-TestBridge requires -Quest." }
+if ($Quest) {
+    $package = "./src/client/questbridge"
+    $bindFlags = @("-tags=headless_bridge")
+    if (-not $OutAar) { $OutAar = "./bin/android/questbridge.aar" }
+} else {
+    $package = "./src/client/mobile"
+    $bindFlags = @()
+    if (-not $OutAar) { $OutAar = "./bin/android/vrmclient.aar" }
+}
 
 # Ensure Go and GOPATH/bin are on PATH
 if (-not (Get-Command go -ErrorAction SilentlyContinue) -and (Test-Path "C:\Program Files\Go\bin\go.exe")) {
@@ -34,8 +49,14 @@ $jdkCandidates = @(
     "C:\Program Files\Eclipse Adoptium\jdk-17*",
     "C:\Program Files\Java\jdk-17*"
 )
+if ($JavaHome) {
+    if (-not (Test-Path -LiteralPath (Join-Path $JavaHome "bin\javac.exe"))) {
+        throw "JDK not found in $JavaHome."
+    }
+    $jdkCandidates = @($JavaHome)
+}
 foreach ($pattern in $jdkCandidates) {
-    $found = Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    $found = Get-Item -Path $pattern -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
     if ($found -and (Test-Path (Join-Path $found.FullName "bin\javac.exe"))) {
         $env:JAVA_HOME = $found.FullName
         $env:PATH = (Join-Path $found.FullName "bin") + ";" + $env:PATH
@@ -45,7 +66,7 @@ foreach ($pattern in $jdkCandidates) {
 
 # Auto-detect ANDROID_HOME and ANDROID_NDK_HOME if unset
 if (-not $env:ANDROID_HOME -or -not (Test-Path $env:ANDROID_HOME)) {
-    foreach ($candidate in @("E:\AndroidSDK", (Join-Path $env:LOCALAPPDATA "Android\Sdk"))) {
+    foreach ($candidate in @($env:ANDROID_SDK_ROOT, "E:\AndroidSDK", (Join-Path $env:LOCALAPPDATA "Android\Sdk"))) {
         if ($candidate -and (Test-Path $candidate)) {
             $env:ANDROID_HOME = $candidate
             break
@@ -76,6 +97,11 @@ try {
     $outDir = Split-Path -Parent $resolvedOut
     New-Item -ItemType Directory -Force $outDir | Out-Null
 
+    if ($TestBridge) {
+        go test -count=1 -tags=headless_bridge -v $package
+        if ($LASTEXITCODE -ne 0) { throw "Quest bridge integration test failed." }
+    }
+
     Write-Host "==> JAVA_HOME: $env:JAVA_HOME" -ForegroundColor DarkGray
     Write-Host "==> ANDROID_HOME: $env:ANDROID_HOME" -ForegroundColor DarkGray
     Write-Host "==> ANDROID_NDK_HOME: $env:ANDROID_NDK_HOME" -ForegroundColor DarkGray
@@ -86,7 +112,7 @@ try {
         -androidapi $AndroidApi `
         -ldflags="-s -w" `
         -o $resolvedOut `
-        ./src/client/mobile
+        @bindFlags $package
 
     if ($LASTEXITCODE -ne 0) {
         throw "gomobile bind failed with exit code $LASTEXITCODE"

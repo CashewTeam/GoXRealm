@@ -1,6 +1,6 @@
 # GoXRealm
 
-**GoXRealm** 是一款面向 **PICO OS 6 空间计算设备**、**PC 桌面 / PCVR** 与 **AI Bot** 的跨平台 VRM 虚拟形象与混合现实（MR / XR / USD 世界）局域网 / 自托管多人联机应用生态。
+**GoXRealm** 是一款面向 **PICO OS 6 空间计算设备**、**Meta Quest 一体机**、**PC 桌面 / PCVR** 与 **AI Bot** 的跨平台 VRM 虚拟形象与混合现实（MR / XR / USD 世界）局域网 / 自托管多人联机应用生态。
 
 无需公网域名与 SSL 证书，只需开放 **1 个端口（默认 `25545`）**，就能让好友在真实透视空间、共享扫描房间或 3D 虚拟世界中以自定义 VRM 形象实时相聚、空间语音聊天，甚至邀请大模型 AI 角色一起进房互动。
 
@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **GoXRealm PICO 客户端** | 本仓库 [Releases](https://github.com/CashewTeam/GoXRealm/releases)（APK 安装包） | 专为 PICO OS 6 打造的原生 Spatial 客户端，支持 VRM、多模态动捕、扫描共享空间与原生 USD 世界 |
 | **GoXRealm Server（独立服务端）** | 本开源仓库 · 详见 [`README.server.md`](README.server.md) | 纯 Go 单端口服务端（含图形管理台 `vrm-server-ui` 与无头版 `vrm-server`），托管房间、加密缓存与自定义 3D 世界 |
-| **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/GoXRealmGodot](https://github.com/CashewTeam/GoXRealmGodot) | 基于 Godot 4.7.2 的跨平台 PC 桌面 / PCVR / AI Bot 客户端，与 PICO 端实时互通 |
+| **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/GoXRealmGodot](https://github.com/CashewTeam/GoXRealmGodot) | 基于 Godot 4.7.2 的 PC 桌面 / PCVR / Meta Quest / AI Bot 客户端。Quest 的 [Go 桥接和联机测试](src/client/questbridge/) 在本仓库维护 |
 | **World Toolkit（世界制作工具包）** | 本仓库 [`tools/world-toolkit/`](tools/world-toolkit/README.md) | 面向 AI Agent 与命令行的 3D 世界制作、多格式转双端地图（`.bundle` + `.glb`）与质检工具包 |
 
 ---
@@ -40,9 +40,9 @@
 
 ---
 
-## 多端共享能力（PICO · PC 桌面 · PCVR · AI Bot）
+## 多端共享能力（PICO · Quest · PC 桌面 · PCVR · AI Bot）
 
-- **全平台实时同房**：PICO 头显、Godot 桌面端 / PCVR 与 AI Bot 共用同一房间协议，实时同步 VRM 形象、25 Hz 骨骼/表情与头顶聊天气泡。
+- **全平台实时同房**：PICO 和 Quest 头显、Godot 桌面端 / PCVR 与 AI Bot 共用同一房间协议，实时同步 VRM 形象、25 Hz 骨骼/表情与头顶聊天气泡。
 - **跨端一致的世界体验**：PICO 扫描上传的房间网格自动同步至 Godot 端生成 Jolt 物理碰撞（支持楼梯、防穿模并允许穿门穿窗）；服务端托管的自定义世界自动为 PICO 下发 `.bundle`/`.usdz`、为 Godot 下发同名 `.glb`。
 - **零证书端到端加密**：免配置域名和 HTTPS 证书，默认采用 **X25519 + AES-256-GCM** 端到端加密，可选房间密码保护，服务端磁盘仅存密文。
 - **3D 空间语音与社交通信**：16 kHz 语音采集（VAD 自动检测 / 按键说话 / 闭麦），远端语音绑定在角色 3D 头部位置随距离与方位发声；支持局域网自动发现、多服务器收藏、好友列表、1v1 私信以及 10 秒自动淡出的左下角透明消息 HUD。

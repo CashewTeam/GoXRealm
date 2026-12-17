@@ -10,8 +10,8 @@
 
 1. **轻量、纯 Go、零 CGO（服务端与客户端核心）**
    * 服务端核心（`src/server/core`）与客户端核心（`src/client/core`）均不依赖 UI 框架与 C 库（`CGO_ENABLED=0`）。
-   * 服务端与客户端均通过 `gomobile bind` 提供嵌入式/移动端外观包：`src/server/mobile`（独立服务端外观包）与 `src/client/mobile`（同时导出 `MobileClient` 与嵌入式服务端 `EmbeddedServer`，经 `scripts/build-android.ps1` 编译为唯一 `bin/android/vrmclient.aar` 供 Android / PICO 复用，避免同进程双 `libgojni.so` 冲突）。
-   * 客户端核心（`src/client/core`）被 **`vrm-bridge` Go Sidecar（服务于 Godot `VRMLanGodot` 桌面端与 AI Bot 模式）**、**Android / PICO 客户端 SDK（`client/mobile`）** 以及已归档的旧 MyGo WebUI 桌面/Bot 入口共同复用，只维护一套网络、加密、缓存、配置与局域网发现代码。
+   * 服务端与客户端均通过 `gomobile bind` 提供嵌入式/移动端外观包：`src/server/mobile`（独立服务端外观包）与 `src/client/mobile`（同时导出 `MobileClient` 与嵌入式服务端 `EmbeddedServer`，经 `scripts/build-android.ps1` 编译为 `bin/android/vrmclient.aar` 供 Android / PICO 复用）。Godot Quest 端单独使用 `src/client/questbridge` 生成的 `bin/android/questbridge.aar`，每个 APK 只打包一个含 `libgojni.so` 的 AAR。
+   * 客户端核心（`src/client/core`）被 **`vrm-bridge` Go Sidecar（服务于 Godot `VRMLanGodot` 桌面端与 AI Bot 模式）**、**Quest 进程内桥接（`client/questbridge`）**、**Android / PICO 客户端 SDK（`client/mobile`）** 以及已归档的旧 MyGo WebUI 桌面/Bot 入口共同复用，只维护一套网络、加密、缓存、配置与局域网发现代码。
 2. **多形态服务端宿主与目录隔离**
    * 输出严格拆分为 **`bin/server/`** 与 **`bin/client/`**，防止独立服务端与客户端在同一目录下混用配置和缓存目录。
    * **桌面管理端（`bin/server/vrm-server-ui.exe`）**：基于 MyGo Native UI（`-H=windowsgui` 无控制台黑框），GPU 原生渲染，提供启停/重启、可视化配置编辑（含 `defaultRoomLayout` 与 `adminUuids`）、房间玩家监控与 **一键设为/取消管理员**、实时包速率/带宽指标、日志过滤与一键清理闲置缓存。
@@ -164,6 +164,11 @@ flowchart TD
 
 ---
 
+### 4.5 Godot Quest 一体机（`src/client/questbridge`）
+
+* 在 Go 仓库根目录运行 `.\scripts\build-android.ps1 -Quest -TestBridge` 或 `./scripts/build-android.sh --quest --test-bridge`。脚本先运行 Quest 与桌面客户端的联机测试，再用 `headless_bridge` 构建 ARM64 的 `bin/android/questbridge.aar`。省略测试选项可只构建 AAR。无 Quest 选项时仍构建 PICO 的 `vrmclient.aar`。
+* Godot 的 `scripts/build-quest.ps1` 会调用上述 PowerShell 入口并复制 AAR。Kotlin 调用 `Start` 和 `Stop` 管理进程内桥接，复用桌面端的回环 HTTP / WebSocket 接口。Quest 使用应用私有目录保存配置和缓存，以 XR 身份加入房间。
+
 ## 5. 实际仓库目录结构
 
 ```text
@@ -180,7 +185,7 @@ VRMLanServer/
 │   └── android/vrmclient.aar           # Android / PICO gomobile 统一 AAR
 ├── scripts/
 │   ├── build-bridge.ps1                # [活跃] 构建并同步 bin/client/vrm-bridge.exe 至 VRMLanGodot
-│   ├── build-android.ps1               # 使用 gomobile 构建 Android / PICO SDK (bin/android/vrmclient.aar)
+│   ├── build-android.ps1               # 默认构建 PICO vrmclient.aar，使用 -Quest 构建 questbridge.aar
 │   └── build.ps1                       # [已归档/Legacy] 构建旧版 WebUI 前端及桌面产物至 bin/
 ├── examples/
 │   └── bot_agent_demo.py               # 零外部依赖 Python Bot 示例（状态、视觉抓图、聊天跟随、语音发声）
@@ -211,6 +216,7 @@ VRMLanServer/
     └── client/
         ├── core/                       # 纯 Go 客户端共享 SDK（连接、收敛缓存、多档案/模型/服务器、bot_config.go、LAN 发现）
         ├── mobile/                     # Android / PICO gomobile 统一客户端与内嵌服 SDK（MobileClient + EmbeddedServer -> vrmclient.aar）
+        ├── questbridge/                # Godot Quest 进程内桥接及跨端测试（Start + Stop -> questbridge.aar）
         ├── cmd/
         │   ├── bridge/                 # [活跃] Godot 无头 Go Sidecar 编译入口（vrm-bridge.exe）
         │   ├── desktop/                # [已归档] 原 MyGo WebUI 桌面端编译入口（vrm-client-desktop.exe）
