@@ -39,3 +39,7 @@
 
 ## 8. 服务端 `.bundle` 无法解析场景名
 - `.bundle` 内部 `AssetInfo.json` 使用 Zstd 压缩条目，需要宿主机具备 `tar`（Windows 10/11 与 macOS/Linux 默认自带 `bsdtar`/`tar`）。若环境无 `tar`，服务端与脚本会自动回退使用 `.bundle` 文件名主干作为场景名——因此请尽量保持 `.bundle` 文件名与场景名一致。
+
+## 9. 地图文件体积过大（上百 MB）或进房后画面平淡缺乏光影立体感
+- **画面缺乏层次感**：在 Blender（Cycles Bake）或 Spatial Editor 中将静态光照、软阴影、全局光照（GI）与环境光遮蔽（AO）提前烘焙进贴图，可在不增加移动端实时光照负担的情况下大幅改善视觉效果。
+- **贴图导致模型包过大**：检查包内是否包含大量 2K/4K 无损 PNG 不透明贴图。将**不含 Alpha 透明通道**的漫反射/烘焙贴图转换为 **`JPG 4:4:4`**（无色度抽样，如 Pillow `format="JPEG", quality=88..92, subsampling=0, optimize=True`，参考 `scripts/pack_demo_world.py`），在保持色彩边缘清晰的同时通常可将世界模型体积减小 `60% ~ 85%`（带透明通道的贴图及易出现断层的法线贴图继续保留 PNG）。

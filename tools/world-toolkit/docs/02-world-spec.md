@@ -49,6 +49,16 @@ D:\Worlds\SunsetCafe\
 - **场景面数（三角面预算）**：**推荐控制在 5 万面（50,000 三角面）以内，不建议超过 10 万面（100,000 三角面）**。过高面数会导致 PICO 一体机掉帧，并显著增加 Godot 端 Jolt 静态碰撞网格的生成耗时与内存占用（`inspect_world.py` 会自动统计 GLB 三角面数并在超限时告警）。
 - **命名规范（网格物体与贴图必须使用英文）**：场景内所有的**网格物体（Mesh / Object / Node / Prim）名称、材质名以及贴图文件名/贴图资源名**必须使用**英文（仅限 ASCII 字母、数字、下划线 `_`）**，严禁包含中文、全角字符或特殊符号，避免 USD / `spatialbundle` / glTF 解析报错、贴图路径丢失或天空球/材质关键词识别失效。
 - **贴图分辨率**：推荐 `--max-tex 2048`（移动端/轻量化场景可用 `--max-tex 1024`），避免单张 8K 无压缩 PNG 导致显存暴涨。
+- **光影烘焙建议（Baked Lighting，强烈推荐）**：
+  - 在导出 `.glb` / `.usdz` 前，强烈建议在 Blender（Cycles Bake）或其他 DCC 工具中将静态场景的**直接光照、软阴影、全局光照（GI / 间接反弹光）与环境光遮蔽（AO）提前烘焙进贴图**（可合并烘焙至 BaseColor / Albedo 贴图，或使用 `UV1` 独立 Lightmap 光照贴图）。
+  - **收益**：PICO 一体机受限于移动端算力与功耗，运行时不宜开启高开销实时全局光照与多光源软阴影；烘焙光影可在**零运行时额外光照开销**下显著增强空间纵深、角落接触阴影与画面质感，并让 PICO 端与 Godot 端的视觉表现高度一致。
+- **贴图压缩建议（推荐使用 JPG 4:4:4，大幅减小世界模型大小）**：
+  - 对于**不含 Alpha 透明通道**的不透明颜色贴图（BaseColor / Albedo、烘焙光影合成贴图、独立 Lightmap、LDR 天空球贴图等），**推荐使用 `JPG 4:4:4`（无色度子采样 / No Chroma Subsampling）压缩替代无损 PNG**——例如在 Python Pillow 中使用 `rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)`（品质建议 `88 ~ 92`），或在图像/DCC 软件导出 JPEG 时选择 `4:4:4`（`1x1, 1x1, 1x1` 采样，参考 `scripts/pack_demo_world.py`）。
+  - **为什么选 `JPG 4:4:4`**：相比常规默认 `4:2:0` JPEG，`4:4:4` 完整保留全分辨率色度信息，可避免文字标牌、锐利色块边界与烘焙光影交界处出现彩边或色度溢色（Chroma Bleeding）；同时相比 2K 无损 PNG，通常可将贴图与最终 `.usdz` / `.bundle` / `.glb` 世界文件体积**缩减 `60% ~ 85%`**，显著加快局域网/远程首次进房下载与加载速度。
+  - **通道与格式例外**：
+    - **含 Alpha 透明通道的贴图**（树叶镂空、铁丝网、透明贴花/遮罩等）：**必须保留 `PNG`**（JPEG 不支持透明通道）。
+    - **法线贴图（Normal）与金属度/粗糙度（Metallic-Roughness）数据贴图**：对有损块效应较敏感，若压缩后出现高光断层或法线噪点，**优先保留 `PNG`**。
+    - **HDR 环境光贴图（`env_ibl` / `sky_ibl`）**：需保留高动态范围照明时继续使用 `.exr` / `.hdr`；若为 LDR 全景天空贴图则同样推荐 `JPG 4:4:4`。
 - **材质规范**：
   - 跨端最稳妥材质：**金属度-粗糙度 PBR**（Blender `Principled BSDF` -> glTF PBR / `UsdPreviewSurface`）。
   - 含烘焙光照贴图（Lightmap）的 Spatial Editor / Reality Composer Pro `.usdz`（双 UV `st` + `UV1` + `SHADER_GRAPH`）已由 `usdz_to_glb.py` 支持自动烘焙为 Godot `.glb` 贴图，同时 PICO 端使用 `usd_to_bundle.py` 编译的 `.bundle`。

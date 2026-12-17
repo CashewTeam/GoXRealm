@@ -17,7 +17,7 @@
 > 请阅读 `world-toolkit/AGENTS.md`，把 `D:\Models\MyCafe.usdz` 转换为 GoXRealm 双端（PICO + Godot）地图，输出到 `D:\Worlds\MyCafe`，并运行质检报告告诉我如何加载进服务端。
 
 ### 场景 3：让 AI 借助 Blender 从零生成一张地图
-> 请阅读 `world-toolkit/AGENTS.md` 和 `docs/02-world-spec.md`，用 Blender 帮我制作一个 12m × 10m 的温馨日式咖啡厅室内地图（原点留出 3 米直径的座位活动区），并自动导出转换成 GoXRealm 双端可用的 `.bundle` 和 `.glb`。
+> 请阅读 `world-toolkit/AGENTS.md` 和 `docs/02-world-spec.md`，用 Blender 帮我制作一个 12m × 10m 的温馨日式咖啡厅室内地图（原点留出 3 米直径的座位活动区，烘焙静态光影并使用 JPG 4:4:4 压缩贴图），并自动导出转换成 GoXRealm 双端可用的 `.bundle` 和 `.glb`。
 
 ### 场景 4：我只用 Godot 桌面端 / PCVR，不接 PICO 一体机
 > 请阅读 `world-toolkit/AGENTS.md`，帮我把 `D:\Models\Scene.usdz` 仅转换为 Godot `.glb`（`--target godot`），或者帮我检查我手头的 `.glb` 是否符合 GoXRealm 地图规范。
@@ -42,6 +42,12 @@ python scripts/build_world.py "D:\Models\MyScene.usdz" --out-dir "D:\Worlds\MySc
 # 4. 校验地图产物是否双端就绪
 python scripts/inspect_world.py "D:\Worlds\MyScene\MyScene.bundle"
 ```
+
+---
+
+## 贴图与画质最佳实践摘要
+- **建议烘焙静态光影（Baked Lighting）**：在 Blender / DCC 阶段将静态光照、软阴影、全局光照（GI）与环境光遮蔽（AO）烘焙到贴图中，无需增加 PICO 一体机实时渲染负担即可显著提升双端视觉层次感与真实度。
+- **推荐使用 `JPG 4:4:4` 贴图压缩**：对不含 Alpha 透明通道的颜色贴图、烘焙贴图与 LDR 天空贴图，推荐使用 **`JPG 4:4:4`**（无色度抽样，例如 Pillow `format="JPEG", quality=88..92, subsampling=0`）替代无损 PNG——既能避免普通 `4:2:0` JPEG 的彩边发糊，又能将 `.usdz` / `.bundle` / `.glb` 世界模型大小缩减 **`60% ~ 85%`**（含透明通道贴图与敏感法线贴图请保留 PNG）。
 
 ---
 
