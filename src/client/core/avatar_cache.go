@@ -252,6 +252,36 @@ func (a *AvatarCache) ReadPlainByPathOrHash(plainHash, sourcePath string) ([]byt
 	return nil, os.ErrNotExist
 }
 
+// OpenPlainByPathOrHash opens a seekable *os.File handle to a local plaintext VRM from sourcePath
+// (or registered external path), falling back to client_avatars/<plainHash>.vrm without reading
+// the entire VRM binary into memory.
+func (a *AvatarCache) OpenPlainByPathOrHash(plainHash, sourcePath string) (*os.File, error) {
+	plainHash = strings.ToLower(strings.TrimSpace(plainHash))
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" && plainHash != "" {
+		a.mu.RLock()
+		sourcePath = a.plainPaths[plainHash]
+		a.mu.RUnlock()
+	}
+	if sourcePath != "" {
+		if f, err := os.Open(sourcePath); err == nil {
+			if info, sErr := f.Stat(); sErr == nil && !info.IsDir() {
+				return f, nil
+			}
+			_ = f.Close()
+		}
+	}
+	if IsValidSHA256(plainHash) {
+		if f, err := os.Open(a.Path(plainHash)); err == nil {
+			if info, sErr := f.Stat(); sErr == nil && !info.IsDir() {
+				return f, nil
+			}
+			_ = f.Close()
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
 // SharedPlainCount returns the number of locally indexed plaintext avatars available to an embedded server.
 func (a *AvatarCache) SharedPlainCount() int {
 	a.mu.RLock()

@@ -125,6 +125,15 @@ type localBridge struct {
 
 	wsMu    sync.Mutex
 	wsConns map[*bridgeWS]struct{}
+
+	thumbMu    sync.RWMutex
+	thumbCache map[string]avatarThumbCacheEntry
+}
+
+type avatarThumbCacheEntry struct {
+	notFound    bool
+	contentType string
+	data        []byte
 }
 
 type bridgeWS struct {
@@ -238,6 +247,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 		autoConnect:        opts.AutoConnect,
 		rpcPending:         make(map[string]chan rpcResponse),
 		activeUUID:         store.ActiveUUID,
+		thumbCache:         make(map[string]avatarThumbCacheEntry),
 		wsConns:            make(map[*bridgeWS]struct{}),
 		filePicker:         opts.FilePicker,
 		listenAddr:         strings.TrimSpace(opts.ListenAddr),
@@ -720,6 +730,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
+	mux.HandleFunc("GET /bridge/avatar/local/{hash}/thumbnail", b.handleAvatarLocalThumbnailGet)
 	mux.HandleFunc("GET /bridge/avatar/local/{hash}", b.handleAvatarLocalGet)
 	mux.HandleFunc("GET /bridge/avatar/{hash}", b.handleAvatarGet)
 	mux.HandleFunc("GET /bridge/pointer-lock", b.handlePointerLockGet)
@@ -2749,6 +2760,77 @@ func (b *localBridge) handleAvatarRestore(w http.ResponseWriter, r *http.Request
 		"size":      len(data),
 		"uploaded":  uploaded,
 	})
+}
+
+func (b *localBridge) handleAvatarLocalThumbnailGet(w http.ResponseWriter, r *http.Request) {
+	plainHash := strings.ToLower(strings.TrimSpace(r.PathValue("hash")))
+	if !clientcore.IsValidSHA256(plainHash) {
+		http.Error(w, "invalid avatar hash", http.StatusBadRequest)
+		return
+	}
+
+	b.thumbMu.RLock()
+	cached, hit := b.thumbCache[plainHash]
+	b.thumbMu.RUnlock()
+	if hit {
+		if cached.notFound {
+			http.Error(w, "vrm thumbnail not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", cached.contentType)
+		w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+		w.Header().Set("Content-Length", strconv.Itoa(len(cached.data)))
+		_, _ = w.Write(cached.data)
+		return
+	}
+
+	var sourcePath string
+	b.cfgMu.Lock()
+	store := b.loadStoreLocked()
+	if idx := store.FindModelByPlainHash(plainHash); idx >= 0 {
+		sourcePath = store.Models[idx].SourcePath
+	}
+	b.cfgMu.Unlock()
+
+	cache := b.client.AvatarCache()
+	if cache == nil {
+		http.Error(w, "avatar cache unavailable", http.StatusNotFound)
+		return
+	}
+	f, err := cache.OpenPlainByPathOrHash(plainHash, sourcePath)
+	if err != nil {
+		// Do not memoize missing VRM file as a permanent negative thumbnail entry,
+		// so importing or relocating the model later works immediately.
+		http.Error(w, "local avatar not found", http.StatusNotFound)
+		return
+	}
+	imgBytes, contentType, ok := clientcore.ExtractVRMThumbnail(f)
+	_ = f.Close()
+
+	const maxThumbCacheEntries = 256
+	b.thumbMu.Lock()
+	if len(b.thumbCache) >= maxThumbCacheEntries {
+		for k := range b.thumbCache {
+			delete(b.thumbCache, k)
+			break
+		}
+	}
+	if !ok || len(imgBytes) == 0 {
+		b.thumbCache[plainHash] = avatarThumbCacheEntry{notFound: true}
+		b.thumbMu.Unlock()
+		http.Error(w, "vrm thumbnail not found", http.StatusNotFound)
+		return
+	}
+	b.thumbCache[plainHash] = avatarThumbCacheEntry{
+		contentType: contentType,
+		data:        imgBytes,
+	}
+	b.thumbMu.Unlock()
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(imgBytes)))
+	_, _ = w.Write(imgBytes)
 }
 
 func (b *localBridge) handleAvatarLocalGet(w http.ResponseWriter, r *http.Request) {

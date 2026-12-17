@@ -672,3 +672,180 @@ func jsonNumberStr(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func buildTestVRMGLBForBridge(jsonDoc string, binPayload []byte) []byte {
+	jb := []byte(jsonDoc)
+	for len(jb)%4 != 0 {
+		jb = append(jb, ' ')
+	}
+	bb := append([]byte(nil), binPayload...)
+	for len(bb)%4 != 0 {
+		bb = append(bb, 0)
+	}
+	total := 12 + 8 + len(jb) + 8 + len(bb)
+	buf := make([]byte, 20)
+	buf[0], buf[1], buf[2], buf[3] = 'g', 'l', 'T', 'F'
+	buf[4] = 2
+	buf[8] = byte(total)
+	buf[9] = byte(total >> 8)
+	buf[10] = byte(total >> 16)
+	buf[11] = byte(total >> 24)
+	jl := len(jb)
+	buf[12] = byte(jl)
+	buf[13] = byte(jl >> 8)
+	buf[14] = byte(jl >> 16)
+	buf[15] = byte(jl >> 24)
+	buf[16], buf[17], buf[18], buf[19] = 'J', 'S', 'O', 'N'
+	buf = append(buf, jb...)
+
+	bh := make([]byte, 8)
+	bl := len(bb)
+	bh[0] = byte(bl)
+	bh[1] = byte(bl >> 8)
+	bh[2] = byte(bl >> 16)
+	bh[3] = byte(bl >> 24)
+	bh[4], bh[5], bh[6], bh[7] = 'B', 'I', 'N', 0
+	buf = append(buf, bh...)
+	buf = append(buf, bb...)
+	return buf
+}
+
+func TestBridgeLocalAvatarThumbnailEndpointAndCaching(t *testing.T) {
+	tmp := t.TempDir()
+	b := newLocalBridge(bridgeOptions{
+		ConfigPath:    filepath.Join(tmp, "client_config.json"),
+		BotConfigPath: filepath.Join(tmp, "bot_config.json"),
+		Edition:       "sidecar",
+	})
+	bridgeAddr, err := b.Start()
+	if err != nil {
+		t.Fatalf("bridge start: %v", err)
+	}
+	defer b.Stop()
+	baseURL := "http://" + bridgeAddr
+
+	// 1. Invalid hash -> 400 Bad Request
+	respInvalid, err := http.Get(baseURL + "/bridge/avatar/local/not-a-valid-sha256/thumbnail")
+	if err != nil {
+		t.Fatalf("GET invalid hash: %v", err)
+	}
+	_ = respInvalid.Body.Close()
+	if respInvalid.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid hash, got %d", respInvalid.StatusCode)
+	}
+
+	// 2. Import VRM 1.0 with PNG thumbnail via POST /bridge/models/import -> 200 image/png + memory cache hit
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x11, 0x22, 0x33, 0x44}
+	vrmWithThumb := buildTestVRMGLBForBridge(`{
+		"asset":{"version":"2.0"},
+		"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12}],
+		"images":[{"bufferView":0,"mimeType":"image/png"}],
+		"extensions":{"VRMC_vrm":{"specVersion":"1.0","meta":{"name":"WithThumb","thumbnailImage":0}}}
+	}`, pngBytes)
+
+	impReq, _ := http.NewRequest(http.MethodPost, baseURL+"/bridge/models/import?name=WithThumb.vrm", bytes.NewReader(vrmWithThumb))
+	impResp, err := http.DefaultClient.Do(impReq)
+	if err != nil {
+		t.Fatalf("POST /bridge/models/import: %v", err)
+	}
+	var impBody map[string]any
+	_ = json.NewDecoder(impResp.Body).Decode(&impBody)
+	_ = impResp.Body.Close()
+	hashWithThumb, _ := impBody["plainHash"].(string)
+	if hashWithThumb == "" {
+		t.Fatalf("expected plainHash from import, got %+v", impBody)
+	}
+
+	r1, err := http.Get(baseURL + "/bridge/avatar/local/" + hashWithThumb + "/thumbnail")
+	if err != nil {
+		t.Fatalf("GET thumbnail 1: %v", err)
+	}
+	var gotThumb bytes.Buffer
+	_, _ = gotThumb.ReadFrom(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || r1.Header.Get("Content-Type") != "image/png" || !bytes.Equal(gotThumb.Bytes(), pngBytes) {
+		t.Fatalf("unexpected thumbnail response: status=%d ct=%q body=%x", r1.StatusCode, r1.Header.Get("Content-Type"), gotThumb.Bytes())
+	}
+
+	// Remove underlying cached file to prove second request serves directly from in-memory thumbCache!
+	_ = os.Remove(b.client.AvatarCache().Path(hashWithThumb))
+	r2, err := http.Get(baseURL + "/bridge/avatar/local/" + hashWithThumb + "/thumbnail")
+	if err != nil {
+		t.Fatalf("GET thumbnail 2 (cached): %v", err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("expected cached 200 OK even after file removal, got %d", r2.StatusCode)
+	}
+
+	// 3. Import VRM 0.x WITHOUT thumbnail (meta.texture = -1) -> 404 Not Found + negative cache
+	vrmNoThumb := buildTestVRMGLBForBridge(`{
+		"asset":{"version":"2.0"},
+		"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12}],
+		"images":[{"bufferView":0,"mimeType":"image/png"}],
+		"textures":[{"source":0}],
+		"extensions":{"VRM":{"meta":{"title":"NoThumb","texture":-1}}}
+	}`, pngBytes)
+	impReq2, _ := http.NewRequest(http.MethodPost, baseURL+"/bridge/models/import?name=NoThumb.vrm", bytes.NewReader(vrmNoThumb))
+	impResp2, err := http.DefaultClient.Do(impReq2)
+	if err != nil {
+		t.Fatalf("POST /bridge/models/import NoThumb: %v", err)
+	}
+	var impBody2 map[string]any
+	_ = json.NewDecoder(impResp2.Body).Decode(&impBody2)
+	_ = impResp2.Body.Close()
+	hashNoThumb, _ := impBody2["plainHash"].(string)
+
+	rNo, err := http.Get(baseURL + "/bridge/avatar/local/" + hashNoThumb + "/thumbnail")
+	if err != nil {
+		t.Fatalf("GET NoThumb: %v", err)
+	}
+	_ = rNo.Body.Close()
+	if rNo.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for VRM without thumbnail, got %d", rNo.StatusCode)
+	}
+
+	// 4. Requesting a valid hash BEFORE it is added via /bridge/models/add returns 404,
+	//    and MUST NOT block returning 200 image/jpeg once registered via /bridge/models/add (e.g. BuiltInVrmRegistry)!
+	jpegBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xFF, 0xD9}
+	vrmExternal := buildTestVRMGLBForBridge(`{
+		"asset":{"version":"2.0"},
+		"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":13}],
+		"images":[{"bufferView":0}],
+		"textures":[{"source":0}],
+		"extensions":{"VRM":{"meta":{"title":"BuiltInLike","texture":0}}}
+	}`, jpegBytes)
+	extPath := filepath.Join(tmp, "AvatarSample_Test.vrm")
+	if err := os.WriteFile(extPath, vrmExternal, 0o600); err != nil {
+		t.Fatalf("write ext vrm: %v", err)
+	}
+	extHash := clientcore.ComputeSHA256(vrmExternal)
+
+	rBefore, err := http.Get(baseURL + "/bridge/avatar/local/" + extHash + "/thumbnail")
+	if err != nil {
+		t.Fatalf("GET before add: %v", err)
+	}
+	_ = rBefore.Body.Close()
+	if rBefore.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 before /bridge/models/add, got %d", rBefore.StatusCode)
+	}
+
+	codeAdd, _ := bridgeJSONReq(t, http.MethodPost, baseURL+"/bridge/models/add", map[string]any{
+		"paths": []string{extPath},
+	})
+	if codeAdd != http.StatusOK {
+		t.Fatalf("POST /bridge/models/add failed: %d", codeAdd)
+	}
+
+	rAfter, err := http.Get(baseURL + "/bridge/avatar/local/" + extHash + "/thumbnail")
+	if err != nil {
+		t.Fatalf("GET after add: %v", err)
+	}
+	var gotJPEG bytes.Buffer
+	_, _ = gotJPEG.ReadFrom(rAfter.Body)
+	_ = rAfter.Body.Close()
+	if rAfter.StatusCode != http.StatusOK || rAfter.Header.Get("Content-Type") != "image/jpeg" || !bytes.Equal(gotJPEG.Bytes(), jpegBytes) {
+		t.Fatalf("expected 200 image/jpeg after /bridge/models/add, got status=%d ct=%q body=%x",
+			rAfter.StatusCode, rAfter.Header.Get("Content-Type"), gotJPEG.Bytes())
+	}
+}
