@@ -167,9 +167,9 @@ Set-Location E:\github\VRMLanPICO
 # 查看已连接设备（真机或模拟器）
 adb devices -l
 
-# 安装并启动（本工程 applicationId 为 com.cashewteam.vrmlanpico）
+# 安装并启动（Debug 包名为 com.cashewteam.vrmlanpico.debug，Release 包名为 com.cashewteam.vrmlanpico）
 .\gradlew.bat installDebug
-adb shell monkey -p com.cashewteam.vrmlanpico -c android.intent.category.LAUNCHER 1
+adb shell monkey -p com.cashewteam.vrmlanpico.debug -c android.intent.category.LAUNCHER 1
 
 # 仅看本工程关键日志与崩溃栈
 adb logcat -s VRMLanPICO:I AndroidRuntime:E
@@ -183,7 +183,7 @@ adb logcat -s VRMLanPICO:I AndroidRuntime:E
 - 若在自动化测试、模拟器或被拒绝后需要手动授权，可执行：
 
 ```powershell
-adb shell pm grant com.cashewteam.vrmlanpico com.picovr.permission.SPATIAL_DATA
+adb shell pm grant com.cashewteam.vrmlanpico.debug com.picovr.permission.SPATIAL_DATA
 ```
 
 ### 4.5 PICO 6.3 模拟器与真机连接
