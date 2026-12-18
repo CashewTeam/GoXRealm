@@ -36,7 +36,10 @@ type Player struct {
 	transform       protocol.Transform
 	lastActiveAt    time.Time
 	sessionKey      []byte
+	sessionToken    string
 	watchedUUIDs    map[string]struct{}
+	friendUUIDs     map[string]struct{}
+	inviteFailTimes []time.Time
 
 	sender Sender
 }
@@ -47,7 +50,8 @@ func newPlayer(id uint32, uuid string, hello protocol.HelloData, roomID uint32, 
 	if name == "" {
 		name = "Player"
 	}
-	return &Player{
+	tok, _ := GenerateSessionToken()
+	p := &Player{
 		ID:              id,
 		UUID:            uuid,
 		Name:            name,
@@ -59,8 +63,13 @@ func newPlayer(id uint32, uuid string, hello protocol.HelloData, roomID uint32, 
 		transform:       protocol.DefaultTransform(),
 		lastActiveAt:    now,
 		sessionKey:      sessionKey,
+		sessionToken:    tok,
 		sender:          sender,
 	}
+	if len(hello.FriendUUIDs) > 0 {
+		p.SetFriendUUIDs(hello.FriendUUIDs)
+	}
+	return p
 }
 
 func (p *Player) RoomID() uint32 {
@@ -171,6 +180,86 @@ func (p *Player) SessionKey() []byte {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.sessionKey
+}
+
+func (p *Player) SessionToken() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.sessionToken
+}
+
+func (p *Player) SetFriendUUIDs(uuids []string) []string {
+	cleaned := make([]string, 0, len(uuids))
+	friends := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		norm := protocol.NormalizeUUID(raw)
+		if norm == "" || norm == p.UUID {
+			continue
+		}
+		if _, dup := friends[norm]; dup {
+			continue
+		}
+		friends[norm] = struct{}{}
+		cleaned = append(cleaned, norm)
+	}
+	p.mu.Lock()
+	p.friendUUIDs = friends
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+	return cleaned
+}
+
+func (p *Player) HasFriend(uuid string) bool {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.friendUUIDs == nil {
+		return false
+	}
+	_, ok := p.friendUUIDs[norm]
+	return ok
+}
+
+func (p *Player) FriendUUIDSnapshot() map[string]struct{} {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make(map[string]struct{}, len(p.friendUUIDs))
+	for u := range p.friendUUIDs {
+		out[u] = struct{}{}
+	}
+	return out
+}
+
+// AllowInviteCodeAttempt checks whether the player has exceeded the per-minute failed invite code rate limit.
+func (p *Player) AllowInviteCodeAttempt(now time.Time) bool {
+	cutoff := now.Add(-time.Minute)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept := p.inviteFailTimes[:0]
+	for _, t := range p.inviteFailTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	p.inviteFailTimes = kept
+	return len(p.inviteFailTimes) < MaxInviteCodeFailsPerMin
+}
+
+// RecordInviteCodeFailure records a failed invite code lookup for sliding-window rate limiting.
+func (p *Player) RecordInviteCodeFailure(now time.Time) {
+	cutoff := now.Add(-time.Minute)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept := p.inviteFailTimes[:0]
+	for _, t := range p.inviteFailTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	p.inviteFailTimes = append(kept, now)
 }
 
 func (p *Player) Touch() {

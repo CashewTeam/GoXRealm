@@ -34,6 +34,7 @@ type ServerStatus struct {
 	InRoomPlayers int       `json:"inRoomPlayers"`
 	SocialPlayers int       `json:"socialPlayers"`
 	RoomCount     int       `json:"roomCount"`
+	WorldCount    int       `json:"worldCount"`
 	RxPackets     uint64    `json:"rxPackets"`
 	TxPackets     uint64    `json:"txPackets"`
 	RxBytes       uint64    `json:"rxBytes"`
@@ -54,7 +55,13 @@ type PlayerSnapshot struct {
 
 type RoomSnapshot struct {
 	RoomID              uint32                  `json:"roomId"`
+	WorldID             string                  `json:"worldId,omitempty"`
+	WorldName           string                  `json:"worldName,omitempty"`
 	Name                string                  `json:"name"`
+	Visibility          protocol.RoomVisibility `json:"visibility,omitempty"`
+	InviteCode          string                  `json:"inviteCode,omitempty"`
+	CreatorUUID         string                  `json:"creatorUuid,omitempty"`
+	CreatorName         string                  `json:"creatorName,omitempty"`
 	LayoutType          protocol.RoomLayoutType `json:"layoutType"`
 	RoundRadius         float32                 `json:"roundRadius,omitempty"`
 	WorldType           protocol.RoomWorldType  `json:"worldType"`

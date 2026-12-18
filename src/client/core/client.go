@@ -47,14 +47,16 @@ var ErrHeartbeatTimeout = errors.New("server heartbeat timeout")
 
 // ConnectOptions configures how Client connects to a VRMLanServer.
 type ConnectOptions struct {
-	ServerAddr string              // e.g. "127.0.0.1:8080", "http://192.168.1.5:8080", or "wss://..."
-	UUID       string              // Persistent player UUID (auto-generated if empty)
-	Name       string              // Display name
-	ClientType protocol.ClientType // Desktop / Headless / XR
-	RoomID     uint32              // Defaults to 0 (Public Lobby)
-	AvatarHash string              // Optional initial VRM SHA-256
-	Password   string              // Optional room password for auth + session key binding
-	SocialOnly bool                // Connect in social-only mode without joining a room seat
+	ServerAddr  string              // e.g. "127.0.0.1:8080", "http://192.168.1.5:8080", or "wss://..."
+	UUID        string              // Persistent player UUID (auto-generated if empty)
+	Name        string              // Display name
+	ClientType  protocol.ClientType // Desktop / Headless / XR
+	RoomID      uint32              // Defaults to 0 (Public Lobby)
+	AvatarHash  string              // Optional initial VRM SHA-256
+	Password    string              // Optional room password for auth + session key binding
+	SocialOnly  bool                // Connect in social-only mode without joining a room seat
+	FriendUUIDs []string            // Optional local friend UUID list for mutual-friend private room visibility
+	InviteCode  string              // Optional 6-char invite code when joining a private room directly
 }
 
 // Callbacks receives asynchronous events from Client. All handlers are optional.
@@ -68,6 +70,8 @@ type Callbacks struct {
 	OnRoomLeft          func(ev protocol.RoomLeftData)
 	OnRoomList          func(ev protocol.RoomsResponse)
 	OnRoomsUpdated      func(ev protocol.RoomsUpdatedData)
+	OnWorldList         func(ev protocol.WorldsResponse)
+	OnWorldsUpdated     func(ev protocol.WorldsUpdatedData)
 	OnSeatUpdated       func(ev protocol.SeatUpdatedData)
 	OnRoomLayoutUpdated func(ev protocol.RoomLayoutUpdatedData)
 	OnRoomWorldUpdated  func(ev protocol.RoomWorldUpdatedData)
@@ -219,6 +223,7 @@ type Client struct {
 	spawnTransform protocol.Transform
 	players        map[uint32]protocol.PlayerState
 	sessionKey     []byte
+	sessionToken   string
 	roomKey        []byte
 	callbacks      Callbacks
 	avatarCache    *AvatarCache
@@ -413,6 +418,8 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 		ClientPubKey:    clientPubB64,
 		RoomAuth:        roomAuth,
 		Mode:            mode,
+		FriendUUIDs:     opts.FriendUUIDs,
+		InviteCode:      strings.TrimSpace(opts.InviteCode),
 	})
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "marshal hello")
@@ -494,6 +501,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	c.seatIndex = welcome.SeatIndex
 	c.spawnTransform = welcome.SpawnTransform
 	c.sessionKey = sessionKey
+	c.sessionToken = strings.TrimSpace(welcome.SessionToken)
 	c.roomKey = roomKey
 	c.players = make(map[uint32]protocol.PlayerState, len(welcome.Players))
 	for _, p := range welcome.Players {
@@ -528,6 +536,7 @@ func (c *Client) Disconnect() {
 	c.cancel = nil
 	c.connected = false
 	c.sessionKey = nil
+	c.sessionToken = ""
 	c.roomKey = nil
 	c.players = make(map[uint32]protocol.PlayerState)
 	c.mu.Unlock()
@@ -584,6 +593,12 @@ func (c *Client) IsAdmin() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.isAdmin
+}
+
+func (c *Client) SessionToken() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sessionToken
 }
 
 // SaveLocalPlainAvatar stores an unencrypted VRM in local client cache and returns its SHA-256 hash.
@@ -687,8 +702,14 @@ func ProbeServerHealth(ctx context.Context, serverAddr string) (protocol.HealthR
 	return out, rttMs, nil
 }
 
-// FetchRooms queries GET /api/v1/rooms on the connected server.
+// FetchRooms returns the viewer-filtered room list over WS when connected (including visible private rooms),
+// falling back to unauthenticated GET /api/v1/rooms if WS room_list fails.
 func (c *Client) FetchRooms(ctx context.Context) ([]protocol.RoomInfo, error) {
+	if c.IsConnected() {
+		if rooms, err := c.RequestRoomList(ctx); err == nil {
+			return rooms, nil
+		}
+	}
 	httpBase := c.ServerHTTPBase()
 	if httpBase == "" {
 		return nil, errors.New("not connected")
@@ -1816,6 +1837,21 @@ func (c *Client) handleText(raw []byte) {
 		if json.Unmarshal(env.Data, &ev) == nil && cb.OnRoomList != nil {
 			cb.OnRoomList(ev)
 		}
+	case protocol.TypeWorldList:
+		var ev protocol.WorldsResponse
+		if json.Unmarshal(env.Data, &ev) == nil && cb.OnWorldList != nil {
+			cb.OnWorldList(ev)
+		}
+	case protocol.TypeWorldsUpdated:
+		var ev protocol.WorldsUpdatedData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			if ev.Worlds == nil {
+				ev.Worlds = []protocol.WorldInfo{}
+			}
+			if cb.OnWorldsUpdated != nil {
+				cb.OnWorldsUpdated(ev)
+			}
+		}
 	case protocol.TypeRoomsUpdated:
 		var ev protocol.RoomsUpdatedData
 		if json.Unmarshal(env.Data, &ev) == nil {
@@ -1828,6 +1864,12 @@ func (c *Client) handleText(raw []byte) {
 				for _, ri := range ev.Rooms {
 					if ri.RoomID == curID {
 						c.room.Name = ri.Name
+						c.room.WorldID = ri.WorldID
+						c.room.WorldName = ri.WorldName
+						c.room.Visibility = ri.Visibility
+						if ri.InviteCode != "" {
+							c.room.InviteCode = ri.InviteCode
+						}
 						c.room.MaxPlayers = ri.MaxPlayers
 						c.room.LayoutType = ri.LayoutType
 						if ri.RoundRadius > 0 {

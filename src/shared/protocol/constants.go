@@ -5,6 +5,10 @@ const (
 	LobbyRoomID     uint32 = 0
 	LobbyRoomName          = "Public Lobby"
 
+	BuiltInXRWorldID   = "xr_default"
+	BuiltInXRWorldName = "XR 世界"
+	BuiltInDemoWorldID = "demo_spring_classroom"
+
 	BinaryHeaderSize     = 12
 	TransformPayloadSize = 28
 	MaxPlayerPhotoBytes  = 1024 * 1024
@@ -90,6 +94,15 @@ const (
 	TypePresenceResult    = "presence_result"
 	TypePresenceSubscribe = "presence_subscribe"
 	TypePresenceUpdate    = "presence_update"
+	TypeWorldList         = "world_list"
+	TypeWorldsUpdated     = "worlds_updated"
+	TypeWorldCreate       = "world_create"
+	TypeWorldCreated      = "world_created"
+	TypeWorldUpdate       = "world_update"
+	TypeWorldUpdated      = "world_updated"
+	TypeWorldDelete       = "world_delete"
+	TypeWorldDeleted      = "world_deleted"
+	TypeFriendListSync    = "friend_list_sync"
 )
 
 const (

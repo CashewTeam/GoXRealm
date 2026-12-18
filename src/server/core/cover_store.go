@@ -210,6 +210,82 @@ func (c *CoverStore) ImportFile(sourcePath string) (hash string, contentType str
 	return hash, ct, written, nil
 }
 
+// ImportReader validates and streams an uploaded PNG/JPEG/WebP image into the content-addressed cover store.
+func (c *CoverStore) ImportReader(r io.Reader, fileName string) (hash string, contentType string, size int64, err error) {
+	tmp, err := os.CreateTemp(c.dir, ".cover-upload-*.tmp")
+	if err != nil {
+		return "", "", 0, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	var sniffBuf [512]byte
+	sniffN, sniffErr := io.ReadFull(io.LimitReader(r, int64(len(sniffBuf))), sniffBuf[:])
+	if sniffErr != nil && !errors.Is(sniffErr, io.EOF) && !errors.Is(sniffErr, io.ErrUnexpectedEOF) {
+		return "", "", 0, sniffErr
+	}
+	if sniffN <= 0 {
+		return "", "", 0, ErrInvalidCoverImage
+	}
+	detected := http.DetectContentType(sniffBuf[:sniffN])
+	normExt, ct, ok := coverExtForContentType(detected)
+	if !ok {
+		normExt, ct, ok = coverContentTypeForExt(filepath.Ext(strings.TrimSpace(fileName)))
+		if !ok {
+			return "", "", 0, fmt.Errorf("%w (detected %s)", ErrInvalidCoverImage, detected)
+		}
+	}
+
+	mw := io.MultiWriter(tmp, hasher)
+	if _, err := mw.Write(sniffBuf[:sniffN]); err != nil {
+		return "", "", 0, err
+	}
+	rem, err := io.Copy(mw, io.LimitReader(r, MaxRoomCoverBytes-int64(sniffN)+1))
+	if err != nil {
+		return "", "", 0, err
+	}
+	written := int64(sniffN) + rem
+	if written > MaxRoomCoverBytes {
+		return "", "", 0, ErrCoverTooLarge
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", 0, err
+	}
+
+	hash = hex.EncodeToString(hasher.Sum(nil))
+	entry := coverEntry{
+		hash:        hash,
+		ext:         normExt,
+		contentType: ct,
+		size:        written,
+	}
+	targetPath := c.filePath(entry)
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			_ = os.Remove(tmpPath)
+		} else {
+			return "", "", 0, err
+		}
+	}
+	cleanup = false
+
+	c.mu.Lock()
+	c.entries[hash] = entry
+	c.mu.Unlock()
+
+	if c.onEventFn != nil {
+		c.onEventFn(LevelInfo, fmt.Sprintf("imported uploaded cover %s (%s, %.1f KB)", shortHash(hash), ct, float64(written)/1024))
+	}
+	return hash, ct, written, nil
+}
+
 func (c *CoverStore) Has(hash string) (contentType string, size int64, ok bool) {
 	h := strings.ToLower(strings.TrimSpace(hash))
 	if !IsValidSHA256(h) {

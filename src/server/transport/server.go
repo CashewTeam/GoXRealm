@@ -57,6 +57,9 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("GET /api/v1/rooms", s.handleRooms)
 	mux.HandleFunc("GET /api/v1/rooms/{id}", s.handleRoomGet)
 	mux.HandleFunc("POST /api/v1/rooms", s.handleRoomCreate)
+	mux.HandleFunc("GET /api/v1/worlds", s.handleWorlds)
+	mux.HandleFunc("POST /api/v1/admin/world-assets", s.handleAdminWorldAssetUpload)
+	mux.HandleFunc("POST /api/v1/admin/covers", s.handleAdminCoverUpload)
 	mux.HandleFunc("GET /api/v1/worlds/{hash}/info", s.handleWorldInfo)
 	mux.HandleFunc("HEAD /api/v1/worlds/{hash}", s.handleWorldHead)
 	mux.HandleFunc("GET /api/v1/worlds/{hash}", s.handleWorldGet)
@@ -158,17 +161,32 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.core.GetRoomsResponse())
 }
 
+func (s *Server) handleWorlds(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.core.GetWorldsResponse())
+}
+
 func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 	var req protocol.RoomCreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	info, err := s.core.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius)
+	creator, _ := s.core.ValidateSessionToken(extractAdminSessionToken(r))
+	var (
+		info protocol.RoomInfo
+		err  error
+	)
+	if strings.TrimSpace(req.WorldID) != "" || req.Visibility.IsPrivate() || creator != nil {
+		info, err = s.core.CreateRoomFromRequest(creator, req)
+	} else {
+		info, err = s.core.CreateRoomWithOptions(req.Name, req.MaxPlayers, req.LayoutType, req.WorldType, req.RoundRadius)
+	}
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, core.ErrUSDWorldDisabled) || errors.Is(err, core.ErrUSDWorldLocked) {
 			status = http.StatusForbidden
+		} else if errors.Is(err, core.ErrWorldNotFound) {
+			status = http.StatusNotFound
 		}
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
@@ -250,8 +268,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range, X-Session-Token, X-Filename")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, X-World-Format, X-World-Plain-Size")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

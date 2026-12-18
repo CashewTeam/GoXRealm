@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -538,4 +539,61 @@ func (w *WorldStore) PruneUnreferenced(keepHashes map[string]bool) (removed int,
 			removed, float64(freedBytes)/(1024*1024)))
 	}
 	return removed, freedBytes
+}
+
+// ImportReader streams an uploaded world asset (.usdz/.usd/.bundle/.glb) directly to a temporary
+// file on disk (zero full-file RAM buffering) and indexes it into VRMCHNK1 convergent storage.
+func (w *WorldStore) ImportReader(r io.Reader, fileName string) (WorldAssetMeta, error) {
+	baseName := filepath.Base(strings.TrimSpace(fileName))
+	if baseName == "" || baseName == "." || baseName == "/" || !isAllowedUSDExtension(baseName) {
+		return WorldAssetMeta{}, ErrInvalidUSDZFile
+	}
+	ext := strings.ToLower(filepath.Ext(baseName))
+
+	tmp, err := os.CreateTemp(w.dir, ".upload-*"+ext)
+	if err != nil {
+		return WorldAssetMeta{}, fmt.Errorf("create upload temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	written, copyErr := io.Copy(tmp, io.LimitReader(r, w.maxBytes+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return WorldAssetMeta{}, fmt.Errorf("read uploaded world asset: %w", copyErr)
+	}
+	if closeErr != nil {
+		return WorldAssetMeta{}, closeErr
+	}
+	if written <= 0 {
+		return WorldAssetMeta{}, fmt.Errorf("%w: empty upload", ErrInvalidUSDZFile)
+	}
+	if written > w.maxBytes {
+		return WorldAssetMeta{}, fmt.Errorf("%w: %d > %d", ErrWorldAssetTooLarge, written, w.maxBytes)
+	}
+
+	meta, err := w.IndexLocalUSDZ(tmpPath)
+	if err != nil {
+		return WorldAssetMeta{}, err
+	}
+
+	normTmp := normalizeSourceKey(tmpPath)
+	w.mu.Lock()
+	delete(w.bySource, normTmp)
+	if stored, ok := w.assets[meta.BlobHash]; ok {
+		stored.FileName = baseName
+		if stored.SourcePath == normTmp {
+			stored.SourcePath = ""
+			stored.SourceSize = 0
+			stored.SourceMod = 0
+		}
+		if stored.AssetKind == WorldAssetKindBundle && stored.BundleScene == "" {
+			stored.BundleScene = strings.TrimSpace(strings.TrimSuffix(baseName, filepath.Ext(baseName)))
+		}
+		w.assets[meta.BlobHash] = stored
+		meta = stored
+		_ = w.saveIndexLocked()
+	}
+	w.mu.Unlock()
+	return meta, nil
 }

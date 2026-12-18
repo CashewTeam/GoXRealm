@@ -37,22 +37,27 @@ type serverConnView struct {
 	InRoom      bool                `json:"inRoom"`
 	RoomID      uint32              `json:"roomId,omitempty"`
 	RoomName    string              `json:"roomName,omitempty"`
-	RTTMs       int64               `json:"rttMs"`
-	LastError   string              `json:"lastError,omitempty"`
-	Rooms       []protocol.RoomInfo `json:"rooms"`
+	RTTMs       int64                `json:"rttMs"`
+	LastError   string               `json:"lastError,omitempty"`
+	Rooms       []protocol.RoomInfo  `json:"rooms"`
+	Worlds      []protocol.WorldInfo `json:"worlds"`
 }
 
 type aggregatedFriendPresence struct {
-	UUID       string              `json:"uuid"`
-	Online     bool                `json:"online"`
-	Name       string              `json:"name,omitempty"`
-	ClientType protocol.ClientType `json:"clientType,omitempty"`
-	InRoom     bool                `json:"inRoom"`
-	ServerID   string              `json:"serverId,omitempty"`
-	ServerName string              `json:"serverName,omitempty"`
-	ServerAddr string              `json:"serverAddr,omitempty"`
-	RoomID     uint32              `json:"roomId,omitempty"`
-	RoomName   string              `json:"roomName,omitempty"`
+	UUID          string              `json:"uuid"`
+	Online        bool                `json:"online"`
+	Name          string              `json:"name,omitempty"`
+	ClientType    protocol.ClientType `json:"clientType,omitempty"`
+	InRoom        bool                `json:"inRoom"`
+	ServerID      string              `json:"serverId,omitempty"`
+	ServerName    string              `json:"serverName,omitempty"`
+	ServerAddr    string              `json:"serverAddr,omitempty"`
+	RoomID        uint32              `json:"roomId,omitempty"`
+	RoomName      string              `json:"roomName,omitempty"`
+	WorldID       string              `json:"worldId,omitempty"`
+	WorldName     string              `json:"worldName,omitempty"`
+	IsPrivateRoom bool                `json:"isPrivateRoom,omitempty"`
+	CanDirectJoin bool                `json:"canDirectJoin,omitempty"`
 }
 
 type managedServerConn struct {
@@ -73,6 +78,7 @@ type managedServerConn struct {
 	manualClosed bool
 	client       *clientcore.Client
 	rooms        []protocol.RoomInfo
+	worlds       []protocol.WorldInfo
 	presence     map[string]protocol.UserPresence
 
 	connCancel context.CancelFunc
@@ -342,6 +348,7 @@ func (m *multiServerManager) SyncFromStore() {
 		}
 		mc.state = "disconnected"
 		mc.rooms = nil
+		mc.worlds = nil
 		mc.presence = make(map[string]protocol.UserPresence)
 		m.mu.Unlock()
 		if mc.client != nil {
@@ -392,6 +399,7 @@ func (m *multiServerManager) OnFriendsChanged() {
 	m.mu.RUnlock()
 
 	for _, cl := range clients {
+		_ = cl.SyncFriends(friendUUIDs)
 		_ = cl.SubscribePresence(friendUUIDs)
 	}
 	if len(friendUUIDs) == 0 {
@@ -524,6 +532,39 @@ func (m *multiServerManager) newManagedClient(serverID string) *clientcore.Clien
 		})
 		m.emitConnectionsUpdated()
 	}
+	cb.OnWorldList = func(ev protocol.WorldsResponse) {
+		worlds := append([]protocol.WorldInfo(nil), ev.Worlds...)
+		if worlds == nil {
+			worlds = []protocol.WorldInfo{}
+		}
+		m.mu.Lock()
+		if mc := m.conns[serverID]; mc != nil {
+			mc.worlds = worlds
+		}
+		m.mu.Unlock()
+		m.bridge.emitEvent("server_worlds_updated", map[string]any{
+			"serverId": serverID,
+			"worlds":   worlds,
+		})
+		m.emitConnectionsUpdated()
+	}
+	cb.OnWorldsUpdated = func(ev protocol.WorldsUpdatedData) {
+		worlds := append([]protocol.WorldInfo(nil), ev.Worlds...)
+		if worlds == nil {
+			worlds = []protocol.WorldInfo{}
+		}
+		m.mu.Lock()
+		if mc := m.conns[serverID]; mc != nil {
+			mc.worlds = worlds
+		}
+		m.mu.Unlock()
+		m.bridge.emitEvent("server_worlds_updated", map[string]any{
+			"serverId":       serverID,
+			"worlds":         worlds,
+			"deletedWorldId": ev.DeletedWorldID,
+		})
+		m.emitConnectionsUpdated()
+	}
 	cb.OnRoomsUpdated = func(ev protocol.RoomsUpdatedData) {
 		rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
 		if rooms == nil {
@@ -631,13 +672,15 @@ func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string,
 		}
 	}
 	ct := m.bridge.effectiveClientType()
+	friendUUIDs := m.getFriendUUIDs()
 	_, err := cl.Connect(ctx, clientcore.ConnectOptions{
-		ServerAddr: addr,
-		UUID:       profile.UUID,
-		Name:       profile.Name,
-		ClientType: ct,
-		Password:   pwd,
-		SocialOnly: true,
+		ServerAddr:  addr,
+		UUID:        profile.UUID,
+		Name:        profile.Name,
+		ClientType:  ct,
+		Password:    pwd,
+		SocialOnly:  true,
+		FriendUUIDs: friendUUIDs,
 	})
 	if err != nil {
 		m.mu.Lock()
@@ -658,10 +701,21 @@ func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string,
 	}
 	m.mu.Unlock()
 
-	// Fetch initial room list + subscribe friend presence
+	// Fetch initial room list + world list + subscribe friend presence
 	go func() {
 		fCtx, cancel := context.WithTimeout(m.rootCtx, 5*time.Second)
 		defer cancel()
+		if worlds, wErr := cl.FetchWorlds(fCtx); wErr == nil {
+			m.mu.Lock()
+			if mc2 := m.conns[serverID]; mc2 != nil {
+				mc2.worlds = worlds
+			}
+			m.mu.Unlock()
+			m.bridge.emitEvent("server_worlds_updated", map[string]any{
+				"serverId": serverID,
+				"worlds":   worlds,
+			})
+		}
 		if rooms, rErr := cl.FetchRooms(fCtx); rErr == nil {
 			m.mu.Lock()
 			if mc2 := m.conns[serverID]; mc2 != nil {
@@ -673,8 +727,8 @@ func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string,
 				"rooms":    rooms,
 			})
 		}
-		if friendUUIDs := m.getFriendUUIDs(); len(friendUUIDs) > 0 {
-			_ = cl.SubscribePresence(friendUUIDs)
+		if fUUIDs := m.getFriendUUIDs(); len(fUUIDs) > 0 {
+			_ = cl.SubscribePresence(fUUIDs)
 		}
 		m.emitConnectionsUpdated()
 	}()
@@ -703,6 +757,7 @@ func (m *multiServerManager) DisconnectServer(serverID string) error {
 	mc.state = "disconnected"
 	mc.lastError = ""
 	mc.rooms = nil
+	mc.worlds = nil
 	mc.presence = make(map[string]protocol.UserPresence)
 	cl := mc.client
 	m.mu.Unlock()
@@ -836,6 +891,7 @@ func (m *multiServerManager) handleServerDisconnected(serverID string, cl *clien
 	}
 	mc.lastError = errMsg
 	mc.rooms = nil
+	mc.worlds = nil
 	mc.presence = make(map[string]protocol.UserPresence)
 	m.mu.Unlock()
 
@@ -1149,6 +1205,9 @@ func (m *multiServerManager) CreateServerRoom(ctx context.Context, serverID stri
 		return protocol.RoomInfo{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if cl != nil && cl.SessionToken() != "" {
+		httpReq.Header.Set("X-Session-Token", cl.SessionToken())
+	}
 	hc := &http.Client{Timeout: 8 * time.Second}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
@@ -1171,6 +1230,7 @@ func (m *multiServerManager) CreateServerRoom(ctx context.Context, serverID stri
 		return protocol.RoomInfo{}, err
 	}
 	_, _ = m.RefreshServerRooms(ctx, serverID)
+	_, _ = m.RefreshServerWorlds(ctx, serverID)
 	return created, nil
 }
 
@@ -1352,6 +1412,10 @@ func (m *multiServerManager) SnapshotConnections() []serverConnView {
 		if rooms == nil {
 			rooms = []protocol.RoomInfo{}
 		}
+		worlds := append([]protocol.WorldInfo(nil), mc.worlds...)
+		if worlds == nil {
+			worlds = []protocol.WorldInfo{}
+		}
 		inRoom := mc.client != nil && mc.client.InRoom()
 		var roomID uint32
 		var roomName string
@@ -1382,6 +1446,7 @@ func (m *multiServerManager) SnapshotConnections() []serverConnView {
 			RTTMs:       rtt,
 			LastError:   mc.lastError,
 			Rooms:       rooms,
+			Worlds:      worlds,
 		})
 	}
 	return out
@@ -1428,16 +1493,20 @@ func (m *multiServerManager) AggregatedPresence() map[string]aggregatedFriendPre
 					name = cur.Name
 				}
 				result[uuid] = aggregatedFriendPresence{
-					UUID:       uuid,
-					Online:     true,
-					Name:       name,
-					ClientType: up.ClientType,
-					InRoom:     up.InRoom,
-					ServerID:   mc.id,
-					ServerName: mc.name,
-					ServerAddr: mc.addr,
-					RoomID:     up.RoomID,
-					RoomName:   up.RoomName,
+					UUID:          uuid,
+					Online:        true,
+					Name:          name,
+					ClientType:    up.ClientType,
+					InRoom:        up.InRoom,
+					ServerID:      mc.id,
+					ServerName:    mc.name,
+					ServerAddr:    mc.addr,
+					RoomID:        up.RoomID,
+					RoomName:      up.RoomName,
+					WorldID:       up.WorldID,
+					WorldName:     up.WorldName,
+					IsPrivateRoom: up.IsPrivateRoom,
+					CanDirectJoin: up.CanDirectJoin,
 				}
 			}
 		}
@@ -1622,14 +1691,18 @@ func (m *multiServerManager) BuildFriendsPayload() map[string]any {
 	agg := m.AggregatedPresence()
 	type friendView struct {
 		clientcore.FriendEntry
-		Online     bool                `json:"online"`
-		InRoom     bool                `json:"inRoom"`
-		ServerID   string              `json:"serverId,omitempty"`
-		ServerName string              `json:"serverName,omitempty"`
-		ServerAddr string              `json:"serverAddr,omitempty"`
-		RoomID     uint32              `json:"roomId,omitempty"`
-		RoomName   string              `json:"roomName,omitempty"`
-		ClientType protocol.ClientType `json:"clientType,omitempty"`
+		Online        bool                `json:"online"`
+		InRoom        bool                `json:"inRoom"`
+		ServerID      string              `json:"serverId,omitempty"`
+		ServerName    string              `json:"serverName,omitempty"`
+		ServerAddr    string              `json:"serverAddr,omitempty"`
+		RoomID        uint32              `json:"roomId,omitempty"`
+		RoomName      string              `json:"roomName,omitempty"`
+		WorldID       string              `json:"worldId,omitempty"`
+		WorldName     string              `json:"worldName,omitempty"`
+		IsPrivateRoom bool                `json:"isPrivateRoom,omitempty"`
+		CanDirectJoin bool                `json:"canDirectJoin,omitempty"`
+		ClientType    protocol.ClientType `json:"clientType,omitempty"`
 	}
 
 	list := make([]friendView, 0, len(store.Friends))
@@ -1643,6 +1716,10 @@ func (m *multiServerManager) BuildFriendsPayload() map[string]any {
 			fv.ServerAddr = ap.ServerAddr
 			fv.RoomID = ap.RoomID
 			fv.RoomName = ap.RoomName
+			fv.WorldID = ap.WorldID
+			fv.WorldName = ap.WorldName
+			fv.IsPrivateRoom = ap.IsPrivateRoom
+			fv.CanDirectJoin = ap.CanDirectJoin
 			fv.ClientType = ap.ClientType
 			if ap.Name != "" {
 				fv.Nickname = ap.Name

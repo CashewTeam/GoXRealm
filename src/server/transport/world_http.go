@@ -3,6 +3,7 @@ package transport
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -16,12 +17,93 @@ func (s *Server) handleRoomGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid room id"})
 		return
 	}
-	info, ok := s.core.GetRoomInfo(uint32(idVal))
+	info, ok := s.core.GetPublicRoomInfo(uint32(idVal))
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "room not found"})
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func extractAdminSessionToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-Session-Token")); tok != "" {
+		return tok
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+func extractUploadFilename(r *http.Request) string {
+	if raw := strings.TrimSpace(r.Header.Get("X-Filename")); raw != "" {
+		if decoded, err := url.QueryUnescape(raw); err == nil && strings.TrimSpace(decoded) != "" {
+			return decoded
+		}
+		return raw
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("filename")); raw != "" {
+		return raw
+	}
+	return ""
+}
+
+func (s *Server) handleAdminWorldAssetUpload(w http.ResponseWriter, r *http.Request) {
+	tok := extractAdminSessionToken(r)
+	if _, ok := s.core.ValidateAdminSessionToken(tok); !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": core.ErrAdminRequired.Error()})
+		return
+	}
+	if !s.core.USDWorldsEnabled() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": core.ErrUSDWorldDisabled.Error()})
+		return
+	}
+	fileName := extractUploadFilename(r)
+	if fileName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing X-Filename header or filename query parameter"})
+		return
+	}
+	defer r.Body.Close()
+	meta, err := s.core.WorldStore().ImportReader(r.Body, fileName)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, core.ErrWorldAssetTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, meta)
+}
+
+func (s *Server) handleAdminCoverUpload(w http.ResponseWriter, r *http.Request) {
+	tok := extractAdminSessionToken(r)
+	if _, ok := s.core.ValidateAdminSessionToken(tok); !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": core.ErrAdminRequired.Error()})
+		return
+	}
+	store := s.core.CoverStore()
+	if store == nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cover store disabled"})
+		return
+	}
+	defer r.Body.Close()
+	hash, ct, size, err := store.ImportReader(r.Body, extractUploadFilename(r))
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, core.ErrCoverTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"coverHash":   hash,
+		"coverUrl":    "/api/v1/covers/" + hash,
+		"contentType": ct,
+		"size":        size,
+	})
 }
 
 func (s *Server) handleWorldInfo(w http.ResponseWriter, r *http.Request) {

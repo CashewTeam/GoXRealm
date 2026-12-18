@@ -21,6 +21,30 @@ const (
 	WorldTypeUSD     RoomWorldType = 2
 )
 
+// RoomVisibility controls whether a room is listed publicly or restricted to mutual friends / invite code.
+type RoomVisibility string
+
+const (
+	RoomVisibilityPublic  RoomVisibility = "public"
+	RoomVisibilityPrivate RoomVisibility = "private"
+)
+
+// NormalizeRoomVisibility canonicalizes unknown/empty values to RoomVisibilityPublic.
+func NormalizeRoomVisibility(v RoomVisibility) RoomVisibility {
+	if strings.EqualFold(strings.TrimSpace(string(v)), string(RoomVisibilityPrivate)) {
+		return RoomVisibilityPrivate
+	}
+	return RoomVisibilityPublic
+}
+
+func (v RoomVisibility) IsPrivate() bool {
+	return NormalizeRoomVisibility(v) == RoomVisibilityPrivate
+}
+
+func (v RoomVisibility) String() string {
+	return string(NormalizeRoomVisibility(v))
+}
+
 const (
 	RoomWorldActionSetType     = "set_type"
 	RoomWorldActionTakeover    = "takeover"

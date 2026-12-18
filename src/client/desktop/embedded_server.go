@@ -43,9 +43,13 @@ type EmbeddedDemoWorldSpec struct {
 }
 
 // LocalRoomCreateRequest extends protocol.RoomCreateRequest with local-only embedded server fields
-// (USDZ/Bundle/GLB world assets, room cover image, world Euler rotation, and persistence flag).
+// (world binding, visibility, USDZ/Bundle/GLB world assets, room cover image, world Euler rotation, and persistence flag).
 type LocalRoomCreateRequest struct {
+	WorldID          string                   `json:"worldId,omitempty"`
 	Name             string                   `json:"name"`
+	Visibility       protocol.RoomVisibility  `json:"visibility,omitempty"`
+	CreatorUUID      string                   `json:"creatorUuid,omitempty"`
+	CreatorName      string                   `json:"creatorName,omitempty"`
 	MaxPlayers       int                      `json:"maxPlayers,omitempty"`
 	LayoutType       *protocol.RoomLayoutType `json:"layoutType,omitempty"`
 	RoundRadius      *float32                 `json:"roundRadius,omitempty"`
@@ -61,10 +65,33 @@ type LocalRoomCreateRequest struct {
 	WorldRotationDeg [3]float32               `json:"worldRotationDeg,omitempty"`
 }
 
+// LocalWorldUpsertRequest describes a create/update world request accepted by /bridge/servers/{id}/worlds.
+// On __embedded__, local file paths are indexed directly; on remote servers (admin), local paths are
+// streamed via HTTP /api/v1/admin/world-assets & /covers before calling WS world_create/world_update.
+type LocalWorldUpsertRequest struct {
+	WorldID                  string                   `json:"worldId,omitempty"`
+	Name                     string                   `json:"name"`
+	Description              string                   `json:"description,omitempty"`
+	AutoCreatePersistentRoom *bool                    `json:"autoCreatePersistentRoom,omitempty"`
+	DefaultMaxPlayers        int                      `json:"defaultMaxPlayers,omitempty"`
+	DefaultLayoutType        *protocol.RoomLayoutType `json:"defaultLayoutType,omitempty"`
+	DefaultRoundRadius       *float32                 `json:"defaultRoundRadius,omitempty"`
+	USDZPath                 string                   `json:"usdzPath,omitempty"`
+	GLBPath                  string                   `json:"glbPath,omitempty"`
+	CoverPath                string                   `json:"coverPath,omitempty"`
+	WorldAssetHash           string                   `json:"worldAssetHash,omitempty"`
+	WorldGlbHash             string                   `json:"worldGlbHash,omitempty"`
+	CoverHash                string                   `json:"coverHash,omitempty"`
+	ClearGLB                 bool                     `json:"clearGlb,omitempty"`
+	ClearCover               bool                     `json:"clearCover,omitempty"`
+	WorldRotationDeg         *[3]float32              `json:"worldRotationDeg,omitempty"`
+}
+
 // LocalRoomUpdateRequest describes a client room edit payload for PUT /bridge/servers/{id}/rooms/{roomId},
 // distinguishing omitted cover fields (preserve existing cover) from explicit empty strings (clear cover on __embedded__).
 type LocalRoomUpdateRequest struct {
 	Name           string                   `json:"name"`
+	Visibility     *protocol.RoomVisibility `json:"visibility,omitempty"`
 	MaxPlayers     int                      `json:"maxPlayers,omitempty"`
 	LayoutType     *protocol.RoomLayoutType `json:"layoutType,omitempty"`
 	RoundRadius    *float32                 `json:"roundRadius,omitempty"`
@@ -148,6 +175,7 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 	cacheParent := filepath.Dir(filepath.Clean(e.cacheDir))
 	srvCfg.WorldCacheDir = filepath.Join(cacheParent, "embedded_server_worlds")
 	srvCfg.CoverCacheDir = filepath.Join(cacheParent, "embedded_server_covers")
+	srvCfg.WorldsConfigPath = filepath.Join(cacheParent, "embedded_worlds.json")
 	srvCfg.Normalize()
 
 	coreSrv := servercore.NewServer(srvCfg)
@@ -360,21 +388,188 @@ func (e *embeddedServerHost) registerDemoWorld(coreSrv *servercore.Server, spec 
 			return nil
 		}
 	}
+	preferredWID := protocol.BuiltInDemoWorldID
+	if existing, exists := coreSrv.GetWorldSnapshot(preferredWID); exists {
+		if strings.EqualFold(strings.TrimSpace(existing.Name), roomName) {
+			return nil
+		}
+		preferredWID = ""
+	}
 	maxP := spec.MaxPlayers
 	if maxP <= 0 {
 		maxP = fallbackMaxPlayers
 	}
-	_, err := coreSrv.CreatePersistentRoom(servercore.PersistentRoomConfig{
-		Name:          roomName,
-		MaxPlayers:    maxP,
-		LayoutType:    protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
-		WorldType:     protocol.WorldTypeUSD,
-		USDZPath:      spec.USDZPath,
-		GLBPath:       spec.GLBPath,
-		CoverPath:     spec.CoverPath,
-		IsBuiltInDemo: true,
+	_, err := coreSrv.CreateWorld(servercore.WorldConfig{
+		WorldID:                  preferredWID,
+		Name:                     roomName,
+		Description:              "内置演示世界（支持 PICO 与 Godot 端体验）",
+		WorldType:                protocol.WorldTypeUSD,
+		IsBuiltInDemo:            true,
+		AutoCreatePersistentRoom: true,
+		DefaultMaxPlayers:        maxP,
+		DefaultLayoutType:        protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
+		USDZPath:                 spec.USDZPath,
+		GLBPath:                  spec.GLBPath,
+		CoverPath:                spec.CoverPath,
 	})
 	return err
+}
+
+func (e *embeddedServerHost) ListLocalWorlds() ([]servercore.WorldSnapshot, error) {
+	e.mu.Lock()
+	running := e.running
+	coreSrv := e.coreSrv
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return nil, fmt.Errorf("本地内置服务器未启动")
+	}
+	return coreSrv.ListWorlds(), nil
+}
+
+func (e *embeddedServerHost) CreateLocalWorld(req LocalWorldUpsertRequest) (servercore.WorldSnapshot, error) {
+	e.mu.Lock()
+	running := e.running
+	coreSrv := e.coreSrv
+	defLayout := e.cfg.DefaultRoomLayout
+	defMax := e.cfg.MaxPlayers
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return servercore.WorldSnapshot{}, fmt.Errorf("本地内置服务器未启动")
+	}
+	autoRoom := true
+	if req.AutoCreatePersistentRoom != nil {
+		autoRoom = *req.AutoCreatePersistentRoom
+	}
+	lay := defLayout
+	if req.DefaultLayoutType != nil {
+		lay = protocol.NormalizeRoomLayout(*req.DefaultLayoutType)
+	}
+	var radius float32
+	if req.DefaultRoundRadius != nil && *req.DefaultRoundRadius > 0 {
+		radius = *req.DefaultRoundRadius
+	}
+	maxP := req.DefaultMaxPlayers
+	if maxP <= 0 {
+		maxP = defMax
+	}
+	var rot [3]float32
+	if req.WorldRotationDeg != nil {
+		rot = *req.WorldRotationDeg
+	}
+	return coreSrv.CreateWorld(servercore.WorldConfig{
+		WorldID:                  strings.TrimSpace(req.WorldID),
+		Name:                     strings.TrimSpace(req.Name),
+		Description:              strings.TrimSpace(req.Description),
+		WorldType:                protocol.WorldTypeUSD,
+		AutoCreatePersistentRoom: autoRoom,
+		DefaultMaxPlayers:        maxP,
+		DefaultLayoutType:        lay,
+		DefaultRoundRadius:       radius,
+		USDZPath:                 strings.TrimSpace(req.USDZPath),
+		GLBPath:                  strings.TrimSpace(req.GLBPath),
+		CoverPath:                strings.TrimSpace(req.CoverPath),
+		WorldAssetHash:           strings.TrimSpace(req.WorldAssetHash),
+		WorldGlbHash:             strings.TrimSpace(req.WorldGlbHash),
+		CoverHash:                strings.TrimSpace(req.CoverHash),
+		WorldRotationDeg:         rot,
+		DisableCompanionAutoGLB:  req.ClearGLB,
+	})
+}
+
+func (e *embeddedServerHost) UpdateLocalWorld(worldID string, req LocalWorldUpsertRequest) (servercore.WorldSnapshot, error) {
+	e.mu.Lock()
+	running := e.running
+	coreSrv := e.coreSrv
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return servercore.WorldSnapshot{}, fmt.Errorf("本地内置服务器未启动")
+	}
+	wid := strings.TrimSpace(worldID)
+	cur, ok := coreSrv.GetWorldSnapshot(wid)
+	if !ok {
+		return servercore.WorldSnapshot{}, servercore.ErrWorldNotFound
+	}
+	wc := servercore.WorldConfig{
+		WorldID:                  wid,
+		Name:                     cur.Name,
+		Description:              cur.Description,
+		WorldType:                cur.WorldType,
+		IsBuiltInDemo:            cur.IsBuiltInDemo,
+		AutoCreatePersistentRoom: cur.AutoCreatePersistentRoom,
+		DefaultMaxPlayers:        cur.DefaultMaxPlayers,
+		DefaultLayoutType:        cur.DefaultLayoutType,
+		DefaultRoundRadius:       cur.DefaultRoundRadius,
+		USDZPath:                 cur.USDZPath,
+		GLBPath:                  cur.GLBPath,
+		CoverPath:                cur.CoverPath,
+		CoverHash:                cur.CoverHash,
+		WorldAssetHash:           cur.WorldAssetHash,
+		WorldGlbHash:             cur.WorldGlbHash,
+		WorldRotationDeg:         cur.WorldRotationDeg,
+		Order:                    cur.Order,
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		wc.Name = strings.TrimSpace(req.Name)
+	}
+	if req.Description != "" {
+		wc.Description = strings.TrimSpace(req.Description)
+	}
+	if req.AutoCreatePersistentRoom != nil {
+		wc.AutoCreatePersistentRoom = *req.AutoCreatePersistentRoom
+	}
+	if req.DefaultMaxPlayers > 0 {
+		wc.DefaultMaxPlayers = req.DefaultMaxPlayers
+	}
+	if req.DefaultLayoutType != nil {
+		wc.DefaultLayoutType = protocol.NormalizeRoomLayout(*req.DefaultLayoutType)
+	}
+	if req.DefaultRoundRadius != nil && *req.DefaultRoundRadius > 0 {
+		wc.DefaultRoundRadius = *req.DefaultRoundRadius
+	}
+	if strings.TrimSpace(req.USDZPath) != "" {
+		wc.USDZPath = strings.TrimSpace(req.USDZPath)
+		wc.WorldAssetHash = ""
+	} else if strings.TrimSpace(req.WorldAssetHash) != "" {
+		wc.WorldAssetHash = strings.TrimSpace(req.WorldAssetHash)
+		wc.USDZPath = ""
+	}
+	if req.ClearGLB {
+		wc.ClearWorldGlb = true
+		wc.GLBPath = ""
+		wc.WorldGlbHash = ""
+	} else if strings.TrimSpace(req.GLBPath) != "" {
+		wc.GLBPath = strings.TrimSpace(req.GLBPath)
+		wc.WorldGlbHash = ""
+	} else if strings.TrimSpace(req.WorldGlbHash) != "" {
+		wc.WorldGlbHash = strings.TrimSpace(req.WorldGlbHash)
+		wc.GLBPath = ""
+	}
+	if req.ClearCover {
+		wc.ClearCover = true
+		wc.CoverPath = ""
+		wc.CoverHash = ""
+	} else if strings.TrimSpace(req.CoverPath) != "" {
+		wc.CoverPath = strings.TrimSpace(req.CoverPath)
+		wc.CoverHash = ""
+	} else if strings.TrimSpace(req.CoverHash) != "" {
+		wc.CoverHash = strings.TrimSpace(req.CoverHash)
+		wc.CoverPath = ""
+	}
+	if req.WorldRotationDeg != nil {
+		wc.WorldRotationDeg = *req.WorldRotationDeg
+	}
+	return coreSrv.UpdateWorld(wc)
+}
+
+func (e *embeddedServerHost) DeleteLocalWorld(worldID string) error {
+	e.mu.Lock()
+	running := e.running
+	coreSrv := e.coreSrv
+	e.mu.Unlock()
+	if !running || coreSrv == nil {
+		return fmt.Errorf("本地内置服务器未启动")
+	}
+	return coreSrv.DeleteWorld(strings.TrimSpace(worldID))
 }
 
 // CreateLocalRoom creates a room directly on the running local embedded server, supporting USD worlds,
@@ -408,9 +603,26 @@ func (e *embeddedServerHost) CreateLocalRoom(req LocalRoomCreateRequest) (protoc
 		maxP = defMax
 	}
 
-	if wt == protocol.WorldTypeUSD || req.Persistent || strings.TrimSpace(req.CoverPath) != "" {
+	if strings.TrimSpace(req.WorldID) != "" && strings.TrimSpace(req.USDZPath) == "" && strings.TrimSpace(req.CoverPath) == "" {
+		pers := req.Persistent
+		return coreSrv.CreateRoomFromRequest(nil, protocol.RoomCreateRequest{
+			WorldID:     strings.TrimSpace(req.WorldID),
+			Name:        strings.TrimSpace(req.Name),
+			Visibility:  req.Visibility,
+			Persistent:  &pers,
+			MaxPlayers:  maxP,
+			LayoutType:  &lay,
+			RoundRadius: req.RoundRadius,
+			WorldType:   req.WorldType,
+		})
+	}
+	if wt == protocol.WorldTypeUSD || req.Persistent || req.Visibility.IsPrivate() || strings.TrimSpace(req.CoverPath) != "" {
 		return coreSrv.CreatePersistentRoom(servercore.PersistentRoomConfig{
+			WorldID:          strings.TrimSpace(req.WorldID),
 			Name:             strings.TrimSpace(req.Name),
+			Visibility:       req.Visibility,
+			CreatorUUID:      strings.TrimSpace(req.CreatorUUID),
+			CreatorName:      strings.TrimSpace(req.CreatorName),
 			MaxPlayers:       maxP,
 			LayoutType:       lay,
 			RoundRadius:      radius,
@@ -422,6 +634,7 @@ func (e *embeddedServerHost) CreateLocalRoom(req LocalRoomCreateRequest) (protoc
 			CoverPath:        strings.TrimSpace(req.CoverPath),
 			CoverHash:        strings.TrimSpace(req.CoverHash),
 			WorldRotationDeg: req.WorldRotationDeg,
+			NonPersistent:    !req.Persistent && wt != protocol.WorldTypeUSD,
 		})
 	}
 	return coreSrv.CreateRoomWithOptions(
@@ -476,6 +689,7 @@ func (e *embeddedServerHost) UpdateLocalRoom(roomID uint32, req LocalRoomUpdateR
 		protocol.RoomUpdateRequest{
 			RoomID:      roomID,
 			Name:        strings.TrimSpace(req.Name),
+			Visibility:  req.Visibility,
 			MaxPlayers:  req.MaxPlayers,
 			LayoutType:  req.LayoutType,
 			RoundRadius: req.RoundRadius,

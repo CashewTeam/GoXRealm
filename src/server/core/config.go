@@ -45,6 +45,7 @@ type Config struct {
 	CoverCacheDir       string        `json:"coverCacheDir,omitempty"`
 	MaxWorldBytes       int64         `json:"maxWorldBytes,omitempty"`
 	RoomsConfigPath     string        `json:"roomsConfigPath,omitempty"`
+	WorldsConfigPath    string        `json:"worldsConfigPath,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -159,6 +160,11 @@ func (c *Config) ResolveRelativePaths(configPath string) {
 		c.RoomsConfigPath = DefaultRoomsConfigPath(configPath)
 	} else {
 		c.RoomsConfigPath = resolvePath(c.RoomsConfigPath)
+	}
+	if strings.TrimSpace(c.WorldsConfigPath) == "" {
+		c.WorldsConfigPath = DefaultWorldsConfigPath(configPath)
+	} else {
+		c.WorldsConfigPath = resolvePath(c.WorldsConfigPath)
 	}
 	if strings.TrimSpace(c.TLSCertFile) != "" {
 		c.TLSCertFile = resolvePath(c.TLSCertFile)

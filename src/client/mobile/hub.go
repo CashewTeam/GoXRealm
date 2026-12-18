@@ -27,6 +27,8 @@ const embeddedServerConnID = "__embedded__"
 type HubListener interface {
 	OnConnectionsChanged(snapshotJSON string)
 	OnServerRoomsUpdated(serverID string, roomsJSON string)
+	OnServerWorldsUpdated(serverID string, worldsJSON string)
+	OnWorldUploadProgress(serverID string, stage string, fileName string, sentBytes int64, totalBytes int64)
 	OnPresenceUpdated(presenceJSON string)
 	OnDirectMessage(payloadJSON string)
 	OnDirectMessageAck(payloadJSON string)
@@ -68,9 +70,10 @@ type hubServerConnView struct {
 	InRoom      bool                `json:"inRoom"`
 	RoomID      uint32              `json:"roomId,omitempty"`
 	RoomName    string              `json:"roomName,omitempty"`
-	RTTMs       int64               `json:"rttMs"`
-	LastError   string              `json:"lastError,omitempty"`
-	Rooms       []protocol.RoomInfo `json:"rooms"`
+	RTTMs       int64                `json:"rttMs"`
+	LastError   string               `json:"lastError,omitempty"`
+	Rooms       []protocol.RoomInfo  `json:"rooms"`
+	Worlds      []protocol.WorldInfo `json:"worlds"`
 }
 
 type hubConnectionsSnapshot struct {
@@ -79,16 +82,20 @@ type hubConnectionsSnapshot struct {
 }
 
 type hubAggregatedPresence struct {
-	UUID       string              `json:"uuid"`
-	Online     bool                `json:"online"`
-	Name       string              `json:"name,omitempty"`
-	ClientType protocol.ClientType `json:"clientType,omitempty"`
-	InRoom     bool                `json:"inRoom"`
-	ServerID   string              `json:"serverId,omitempty"`
-	ServerName string              `json:"serverName,omitempty"`
-	ServerAddr string              `json:"serverAddr,omitempty"`
-	RoomID     uint32              `json:"roomId,omitempty"`
-	RoomName   string              `json:"roomName,omitempty"`
+	UUID          string              `json:"uuid"`
+	Online        bool                `json:"online"`
+	Name          string              `json:"name,omitempty"`
+	ClientType    protocol.ClientType `json:"clientType,omitempty"`
+	InRoom        bool                `json:"inRoom"`
+	ServerID      string              `json:"serverId,omitempty"`
+	ServerName    string              `json:"serverName,omitempty"`
+	ServerAddr    string              `json:"serverAddr,omitempty"`
+	RoomID        uint32              `json:"roomId,omitempty"`
+	RoomName      string              `json:"roomName,omitempty"`
+	WorldID       string              `json:"worldId,omitempty"`
+	WorldName     string              `json:"worldName,omitempty"`
+	IsPrivateRoom bool                `json:"isPrivateRoom,omitempty"`
+	CanDirectJoin bool                `json:"canDirectJoin,omitempty"`
 }
 
 type managedHubConn struct {
@@ -107,6 +114,7 @@ type managedHubConn struct {
 	connectMu    sync.Mutex
 	client       *clientcore.Client
 	rooms        []protocol.RoomInfo
+	worlds       []protocol.WorldInfo
 	presence     map[string]protocol.UserPresence
 	connCancel   context.CancelFunc
 	loopGen      uint64
@@ -310,10 +318,9 @@ func (h *MobileHub) SetFriendUUIDsJSON(uuidsJSON string) error {
 	clients := h.connectedClientsLocked()
 	h.mu.Unlock()
 
-	if len(clean) > 0 {
-		for _, cl := range clients {
-			_ = cl.SubscribePresence(clean)
-		}
+	for _, cl := range clients {
+		_ = cl.SyncFriends(clean)
+		_ = cl.SubscribePresence(clean)
 	}
 	h.emitPresenceUpdated()
 	return nil
@@ -511,6 +518,7 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 	uuid := h.identityUUID
 	name := h.identityName
 	avatar := h.identityAvatar
+	initialFriends := append([]string(nil), h.friendUUIDs...)
 	h.mu.Unlock()
 
 	if isEmbedded && uuid != "" {
@@ -524,13 +532,14 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	_, err := cl.Connect(ctx, clientcore.ConnectOptions{
-		ServerAddr: addr,
-		UUID:       uuid,
-		Name:       name,
-		ClientType: protocol.ClientTypeXR,
-		AvatarHash: avatar,
-		Password:   pwd,
-		SocialOnly: true,
+		ServerAddr:  addr,
+		UUID:        uuid,
+		Name:        name,
+		ClientType:  protocol.ClientTypeXR,
+		AvatarHash:  avatar,
+		Password:    pwd,
+		SocialOnly:  true,
+		FriendUUIDs: initialFriends,
 	})
 	if err != nil {
 		h.mu.Lock()
@@ -555,6 +564,14 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 	go func() {
 		fCtx, fCancel := context.WithTimeout(h.rootCtx, 5*time.Second)
 		defer fCancel()
+		if worlds, wErr := cl.FetchWorlds(fCtx); wErr == nil {
+			h.mu.Lock()
+			if mc2 := h.conns[serverID]; mc2 != nil {
+				mc2.worlds = worlds
+			}
+			h.mu.Unlock()
+			h.emitWorldsUpdated(serverID, worlds)
+		}
 		if rooms, rErr := cl.FetchRooms(fCtx); rErr == nil {
 			h.mu.Lock()
 			if mc2 := h.conns[serverID]; mc2 != nil {
@@ -592,6 +609,7 @@ func (h *MobileHub) DisconnectServer(serverID string) error {
 	mc.state = "disconnected"
 	mc.lastError = ""
 	mc.rooms = nil
+	mc.worlds = nil
 	mc.presence = make(map[string]protocol.UserPresence)
 	cl := mc.client
 	h.mu.Unlock()
@@ -691,8 +709,8 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return "", err
 	}
-	if req.WorldType != nil && *req.WorldType == protocol.WorldTypeUSD {
-		return "", errors.New("USD 世界仅支持在本地内置服务器创建")
+	if strings.TrimSpace(req.WorldID) == "" && req.WorldType != nil && *req.WorldType == protocol.WorldTypeUSD {
+		return "", errors.New("请先在世界管理中添加自定义 3D 世界，再选择该世界创建房间")
 	}
 	h.mu.RLock()
 	mc := h.conns[serverID]
@@ -723,6 +741,9 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if cl != nil && cl.SessionToken() != "" {
+		httpReq.Header.Set("X-Session-Token", cl.SessionToken())
+	}
 	hc := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
@@ -745,6 +766,7 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 		return "", err
 	}
 	_, _ = h.FetchServerRoomsJSON(serverID, 4000)
+	_, _ = h.FetchServerWorldsJSON(serverID, 4000)
 	b, _ := json.Marshal(created)
 	return string(b), nil
 }
@@ -814,6 +836,7 @@ func (h *MobileHub) UpdateServerRoomJSON(serverID string, roomID int, reqJSON st
 	updated, err := cl.UpdateRoom(ctx, protocol.RoomUpdateRequest{
 		RoomID:      uint32(roomID),
 		Name:        strings.TrimSpace(req.Name),
+		Visibility:  req.Visibility,
 		MaxPlayers:  req.MaxPlayers,
 		LayoutType:  req.LayoutType,
 		RoundRadius: req.RoundRadius,
@@ -1660,6 +1683,32 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 			h.emitRoomsUpdated(serverID, rooms)
 			h.emitConnectionsChanged()
 		},
+		OnWorldList: func(ev protocol.WorldsResponse) {
+			worlds := append([]protocol.WorldInfo(nil), ev.Worlds...)
+			if worlds == nil {
+				worlds = []protocol.WorldInfo{}
+			}
+			h.mu.Lock()
+			if mc := h.conns[serverID]; mc != nil {
+				mc.worlds = worlds
+			}
+			h.mu.Unlock()
+			h.emitWorldsUpdated(serverID, worlds)
+			h.emitConnectionsChanged()
+		},
+		OnWorldsUpdated: func(ev protocol.WorldsUpdatedData) {
+			worlds := append([]protocol.WorldInfo(nil), ev.Worlds...)
+			if worlds == nil {
+				worlds = []protocol.WorldInfo{}
+			}
+			h.mu.Lock()
+			if mc := h.conns[serverID]; mc != nil {
+				mc.worlds = worlds
+			}
+			h.mu.Unlock()
+			h.emitWorldsUpdated(serverID, worlds)
+			h.emitConnectionsChanged()
+		},
 		OnPresenceResult: func(ev protocol.PresenceResultData) {
 			h.mu.Lock()
 			if mc := h.conns[serverID]; mc != nil {
@@ -1930,6 +1979,7 @@ func (h *MobileHub) handleServerDisconnected(serverID string, cl *clientcore.Cli
 	}
 	mc.lastError = errMsg
 	mc.rooms = nil
+	mc.worlds = nil
 	mc.presence = make(map[string]protocol.UserPresence)
 	h.mu.Unlock()
 
@@ -1977,6 +2027,10 @@ func (h *MobileHub) snapshotConnections() hubConnectionsSnapshot {
 		if rooms == nil {
 			rooms = []protocol.RoomInfo{}
 		}
+		worlds := append([]protocol.WorldInfo(nil), mc.worlds...)
+		if worlds == nil {
+			worlds = []protocol.WorldInfo{}
+		}
 		inRoom := mc.client != nil && mc.client.InRoom()
 		var roomID uint32
 		var roomName string
@@ -2005,6 +2059,7 @@ func (h *MobileHub) snapshotConnections() hubConnectionsSnapshot {
 			RTTMs:       rtt,
 			LastError:   mc.lastError,
 			Rooms:       rooms,
+			Worlds:      worlds,
 		})
 	}
 	return hubConnectionsSnapshot{
@@ -2036,16 +2091,20 @@ func (h *MobileHub) aggregatedPresence() map[string]hubAggregatedPresence {
 					name = cur.Name
 				}
 				result[uuid] = hubAggregatedPresence{
-					UUID:       uuid,
-					Online:     true,
-					Name:       name,
-					ClientType: up.ClientType,
-					InRoom:     up.InRoom,
-					ServerID:   mc.id,
-					ServerName: mc.name,
-					ServerAddr: mc.addr,
-					RoomID:     up.RoomID,
-					RoomName:   up.RoomName,
+					UUID:          uuid,
+					Online:        true,
+					Name:          name,
+					ClientType:    up.ClientType,
+					InRoom:        up.InRoom,
+					ServerID:      mc.id,
+					ServerName:    mc.name,
+					ServerAddr:    mc.addr,
+					RoomID:        up.RoomID,
+					RoomName:      up.RoomName,
+					WorldID:       up.WorldID,
+					WorldName:     up.WorldName,
+					IsPrivateRoom: up.IsPrivateRoom,
+					CanDirectJoin: up.CanDirectJoin,
 				}
 			}
 		}

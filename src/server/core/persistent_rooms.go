@@ -15,16 +15,21 @@ import (
 // PersistentRoomConfig defines a standalone server-configured room saved to disk (rooms.json)
 // so custom rooms (including USDZ worlds and room covers) survive server restarts.
 type PersistentRoomConfig struct {
-	RoomID           uint32                  `json:"roomId"`
-	Name             string                  `json:"name"`
-	MaxPlayers       int                     `json:"maxPlayers,omitempty"`
-	LayoutType       protocol.RoomLayoutType `json:"layoutType"`
-	RoundRadius      float32                 `json:"roundRadius,omitempty"`
-	WorldType        protocol.RoomWorldType  `json:"worldType"`
-	USDZPath         string                  `json:"usdzPath,omitempty"`
-	GLBPath          string                  `json:"glbPath,omitempty"`
-	CoverPath        string                  `json:"coverPath,omitempty"`
-	CoverHash        string                  `json:"coverHash,omitempty"`
+	RoomID                  uint32                  `json:"roomId"`
+	WorldID                 string                  `json:"worldId,omitempty"`
+	Name                    string                  `json:"name"`
+	Visibility              protocol.RoomVisibility `json:"visibility,omitempty"`
+	InviteCode              string                  `json:"inviteCode,omitempty"`
+	CreatorUUID             string                  `json:"creatorUuid,omitempty"`
+	CreatorName             string                  `json:"creatorName,omitempty"`
+	MaxPlayers              int                     `json:"maxPlayers,omitempty"`
+	LayoutType              protocol.RoomLayoutType `json:"layoutType"`
+	RoundRadius             float32                 `json:"roundRadius,omitempty"`
+	WorldType               protocol.RoomWorldType  `json:"worldType"`
+	USDZPath                string                  `json:"usdzPath,omitempty"`
+	GLBPath                 string                  `json:"glbPath,omitempty"`
+	CoverPath               string                  `json:"coverPath,omitempty"`
+	CoverHash               string                  `json:"coverHash,omitempty"`
 	WorldAssetHash          string                  `json:"worldAssetHash,omitempty"`
 	WorldGlbHash            string                  `json:"worldGlbHash,omitempty"`
 	WorldRotationDeg        [3]float32              `json:"worldRotationDeg,omitempty"`

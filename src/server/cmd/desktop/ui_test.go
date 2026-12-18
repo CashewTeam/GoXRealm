@@ -91,18 +91,18 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 			snap.Rooms[0].Players[0], snap.SocialPlayers[0], snap.Config.AdminUUIDs)
 	}
 
-	// Render all 3 MyGo Native UI tabs headlessly via ui.NewTester to verify zero layout/runtime panics
+	// Render all 4 MyGo Native UI tabs headlessly via ui.NewTester to verify zero layout/runtime panics
 	// and verify Snapshot()+View() stays fast (no per-frame OS syscalls like net.Interfaces).
 	app := NewServerApp(ctrl)
 	app.disableClipboard = true
 	tester := ui.NewTester(app.View, 980, 680)
 	start := time.Now()
-	for i := 0; i < 15; i++ {
-		app.activeTab = i % 3
+	for i := 0; i < 16; i++ {
+		app.activeTab = i % 4
 		tester.Frame()
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("15 UI frames took too long (%v); check for blocking syscalls in View()", elapsed)
+		t.Fatalf("16 UI frames took too long (%v); check for blocking syscalls in View()", elapsed)
 	}
 
 	if err := ctrl.SetPlayerAdmin(cli.PlayerUUID(), false); err != nil {
@@ -224,6 +224,7 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 	app := NewServerApp(ctrl)
 	app.disableClipboard = true
 	app.disableDialogs = true
+	app.activeTab = 1
 	app.openEditRoomEditor(ctrl.Snapshot().Rooms[1])
 	if app.roomRotX != "-90" || app.roomRotY != "45" || app.roomRotZ != "0" {
 		t.Fatalf("expected editor rotation strings (-90,45,0), got (%q,%q,%q)", app.roomRotX, app.roomRotY, app.roomRotZ)
@@ -359,6 +360,7 @@ func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
 	app := NewServerApp(ctrl)
 	app.disableClipboard = true
 	app.disableDialogs = true
+	app.activeTab = 1
 	tester := ui.NewTester(app.View, 980, 680)
 	tester.Frame()
 
@@ -366,9 +368,9 @@ func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
 		t.Fatalf("expected scrollable room list (MaxY >= 400), got MaxY=%v", app.roomsScroll.MaxY)
 	}
 
-	// Scroll down near the bottom of the room list.
+	// Scroll down near the bottom of the room list so room #10 and #11 are in view.
 	tester.Move(480, 460)
-	tester.Scroll(480, 460, 0, app.roomsScroll.MaxY)
+	tester.Scroll(480, 460, 0, app.roomsScroll.MaxY-100)
 	tester.Frame()
 	scrolledY := app.roomsScroll.Y
 	if scrolledY < 350 {
@@ -376,11 +378,11 @@ func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
 	}
 
 	// Verify tab switches & conditional banners preserve roomsScroll.Y.
-	app.activeTab = 1
-	tester.Frame()
 	app.activeTab = 2
 	tester.Frame()
-	app.activeTab = 0
+	app.activeTab = 3
+	tester.Frame()
+	app.activeTab = 1
 	tester.Frame()
 	if app.roomsScroll.Y != scrolledY {
 		t.Fatalf("expected roomsScroll.Y preserved across tab switches (%v), got %v", scrolledY, app.roomsScroll.Y)
@@ -421,10 +423,10 @@ func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
 
 	// Smoothly switch inline editing from room #10 directly to room #11 below it without jumping to top!
 	// Scroll down past the expanded #10 card so room #11's edit button is visible in the viewport.
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		if err := tester.Click(fmt.Sprintf("编辑房间 #%d", targetRoomB)); err == nil {
 			break
-		} else if attempt == 2 {
+		} else if attempt == 5 {
 			t.Fatalf("switch inline edit to room #%d: %v", targetRoomB, err)
 		}
 		tester.Move(480, 460)
@@ -497,7 +499,7 @@ func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
 
 	// Scroll down to bottom while create-room editor is still open at the top, then click edit on room #10.
 	tester.Move(480, 460)
-	tester.Scroll(480, 460, 0, app.roomsScroll.MaxY)
+	tester.Scroll(480, 460, 0, app.roomsScroll.MaxY-100)
 	tester.Frame()
 	if err := tester.Click(fmt.Sprintf("编辑房间 #%d", targetRoomA)); err != nil {
 		t.Fatalf("switch from top create-editor directly to bottom room #%d: %v", targetRoomA, err)
@@ -521,5 +523,116 @@ func TestDesktopInlineRoomEditPreservesScrollAndSwitchesSmoothly(t *testing.T) {
 	if app.roomEditorOpen || app.roomEditing || app.roomsScroll.Y < 300 {
 		t.Fatalf("expected collapsed inline editor with preserved scroll (Y>=300), got open=%v editing=%v Y=%v",
 			app.roomEditorOpen, app.roomEditing, app.roomsScroll.Y)
+	}
+}
+
+func TestDesktopServerWorldAndPrivateRoomUI(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	usdzPath := filepath.Join(tmp, "SpringHall.usdz")
+	if err := os.WriteFile(usdzPath, bytes.Repeat([]byte("USDZ-WORLD-UI-"), 1024), 0o644); err != nil {
+		t.Fatalf("write usdz: %v", err)
+	}
+
+	ctrl, err := NewServerController(cfgPath)
+	if err != nil {
+		t.Fatalf("new controller: %v", err)
+	}
+	defer ctrl.Close()
+
+	cfg := core.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AvatarCacheDir = filepath.Join(tmp, "cache", "avatars")
+	cfg.WorldCacheDir = filepath.Join(tmp, "cache", "worlds")
+	cfg.CoverCacheDir = filepath.Join(tmp, "cache", "covers")
+	if err := ctrl.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// 1. Create a custom world via controller -> auto-creates 1 persistent public room.
+	worldSnap, err := ctrl.CreateWorld(core.WorldConfig{
+		Name:                     "春日礼堂",
+		Description:              "樱花季活动大厅",
+		AutoCreatePersistentRoom: true,
+		USDZPath:                 usdzPath,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorld: %v", err)
+	}
+	if worldSnap.TotalRoomCount != 1 {
+		t.Fatalf("expected 1 auto-created room on new world, got %+v", worldSnap)
+	}
+
+	// 2. Create a private room under that world -> gets a 6-char invite code visible in desktop UI.
+	privInfo, err := ctrl.CreateRoom(core.PersistentRoomConfig{
+		WorldID:    worldSnap.WorldID,
+		Name:       "社团私密茶会",
+		Visibility: protocol.RoomVisibilityPrivate,
+		MaxPlayers: 6,
+		LayoutType: protocol.RoomLayoutRound,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom(private): %v", err)
+	}
+	if !privInfo.Visibility.IsPrivate() || len(privInfo.InviteCode) != core.InviteCodeLength {
+		t.Fatalf("expected private room with invite code, got %+v", privInfo)
+	}
+
+	app := NewServerApp(ctrl)
+	app.disableClipboard = true
+	app.disableDialogs = true
+	tester := ui.NewTester(app.View, 1060, 720)
+
+	// Tab 0 (世界管理): shows XR 世界 + 春日礼堂 + inline editor opens cleanly.
+	app.activeTab = 0
+	tester.Frame()
+	if !tester.HasText("世界库管理") || !tester.HasText("XR 世界") || !tester.HasText("春日礼堂") {
+		t.Fatal("expected Tab 0 to display 世界库管理, XR 世界, and 春日礼堂")
+	}
+	if err := tester.Click("编辑世界 " + worldSnap.WorldID); err != nil {
+		t.Fatalf("click inline edit world: %v", err)
+	}
+	tester.Frame()
+	if !app.worldEditorOpen || !app.worldEditing || app.worldEditID != worldSnap.WorldID {
+		t.Fatalf("expected inline world editor open for %s", worldSnap.WorldID)
+	}
+
+	// Click "+ 开房" -> switches to Tab 1 with world pre-selected and room editor open.
+	app.closeWorldEditor()
+	tester.Frame()
+	if err := tester.Click("在该世界开房 " + worldSnap.WorldID); err != nil {
+		t.Fatalf("click +开房: %v", err)
+	}
+	tester.Frame()
+	if app.activeTab != 1 || !app.roomEditorOpen || app.roomWorldID != worldSnap.WorldID {
+		t.Fatalf("expected Tab 1 room creator preselected to %s, got tab=%d open=%v wid=%s",
+			worldSnap.WorldID, app.activeTab, app.roomEditorOpen, app.roomWorldID)
+	}
+	app.closeRoomEditor()
+	tester.Frame()
+
+	// Tab 1 (房间与玩家): displays private room badge, plaintext invite code, and copy button works!
+	if !tester.HasText("🔒 私密房间") || !tester.HasText("联机码: "+privInfo.InviteCode) {
+		t.Fatalf("expected private room badge and invite code %q rendered on Rooms tab", privInfo.InviteCode)
+	}
+	if err := tester.Click(fmt.Sprintf("复制房间 #%d 联机码", privInfo.RoomID)); err != nil {
+		t.Fatalf("click copy invite code: %v", err)
+	}
+	tester.Frame()
+	if app.copyFeedbackText != "已复制联机码 "+privInfo.InviteCode {
+		t.Fatalf("expected copy feedback for %q, got %q", privInfo.InviteCode, app.copyFeedbackText)
+	}
+
+	// Delete custom world -> closes both rooms under it, leaving only xr_default + Lobby #0.
+	if err := ctrl.DeleteWorld(worldSnap.WorldID); err != nil {
+		t.Fatalf("DeleteWorld: %v", err)
+	}
+	snapAfter := ctrl.Snapshot()
+	if len(snapAfter.Worlds) != 1 || snapAfter.Worlds[0].WorldID != protocol.BuiltInXRWorldID || len(snapAfter.Rooms) != 1 {
+		t.Fatalf("expected only xr_default and Lobby #0 after DeleteWorld, got worlds=%d rooms=%d",
+			len(snapAfter.Worlds), len(snapAfter.Rooms))
 	}
 }

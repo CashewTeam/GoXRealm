@@ -49,6 +49,8 @@ func (l *testHubListener) OnServerRoomsUpdated(_ string, r string) {
 	default:
 	}
 }
+func (l *testHubListener) OnServerWorldsUpdated(string, string)                       {}
+func (l *testHubListener) OnWorldUploadProgress(string, string, string, int64, int64) {}
 func (l *testHubListener) OnPresenceUpdated(p string) {
 	select {
 	case l.presenceCh <- p:

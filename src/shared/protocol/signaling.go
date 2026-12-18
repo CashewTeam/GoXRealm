@@ -36,11 +36,108 @@ type HelloData struct {
 	ClientPubKey    string     `json:"clientPubKey,omitempty"`
 	RoomAuth        string     `json:"roomAuth,omitempty"`
 	Mode            string     `json:"mode,omitempty"`
+	FriendUUIDs     []string   `json:"friendUuids,omitempty"`
+	InviteCode      string     `json:"inviteCode,omitempty"`
+}
+
+type WorldInfo struct {
+	WorldID                  string         `json:"worldId"`
+	Name                     string         `json:"name"`
+	Description              string         `json:"description,omitempty"`
+	WorldType                RoomWorldType  `json:"worldType"`
+	BuiltIn                  bool           `json:"builtIn,omitempty"`
+	IsBuiltInDemo            bool           `json:"isBuiltInDemo,omitempty"`
+	AutoCreatePersistentRoom bool           `json:"autoCreatePersistentRoom,omitempty"`
+	DefaultMaxPlayers        int            `json:"defaultMaxPlayers,omitempty"`
+	DefaultLayoutType        RoomLayoutType `json:"defaultLayoutType,omitempty"`
+	DefaultRoundRadius       float32        `json:"defaultRoundRadius,omitempty"`
+	WorldAssetHash           string         `json:"worldAssetHash,omitempty"`
+	WorldAssetSize           int64          `json:"worldAssetSize,omitempty"`
+	WorldAssetPlainSize      int64          `json:"worldAssetPlainSize,omitempty"`
+	WorldAssetName           string         `json:"worldAssetName,omitempty"`
+	WorldAssetKind           string         `json:"worldAssetKind,omitempty"`
+	WorldAssetScene          string         `json:"worldAssetScene,omitempty"`
+	WorldAssetURL            string         `json:"worldAssetUrl,omitempty"`
+	WorldGlbHash             string         `json:"worldGlbHash,omitempty"`
+	WorldGlbSize             int64          `json:"worldGlbSize,omitempty"`
+	WorldRotationDeg         *[3]float32    `json:"worldRotationDeg,omitempty"`
+	CoverHash                string         `json:"coverHash,omitempty"`
+	CoverURL                 string         `json:"coverUrl,omitempty"`
+	VisibleRoomCount         int            `json:"visibleRoomCount"`
+	PublicRoomCount          int            `json:"publicRoomCount"`
+	FriendPrivateRoomCount   int            `json:"friendPrivateRoomCount,omitempty"`
+	OnlinePlayerCount        int            `json:"onlinePlayerCount"`
+}
+
+type WorldsResponse struct {
+	Worlds []WorldInfo `json:"worlds"`
+}
+
+type WorldsUpdatedData struct {
+	Worlds         []WorldInfo `json:"worlds"`
+	DeletedWorldID string      `json:"deletedWorldId,omitempty"`
+}
+
+type WorldCreateRequest struct {
+	WorldID                  string          `json:"worldId,omitempty"`
+	Name                     string          `json:"name"`
+	Description              string          `json:"description,omitempty"`
+	AutoCreatePersistentRoom *bool           `json:"autoCreatePersistentRoom,omitempty"`
+	DefaultMaxPlayers        int             `json:"defaultMaxPlayers,omitempty"`
+	DefaultLayoutType        *RoomLayoutType `json:"defaultLayoutType,omitempty"`
+	DefaultRoundRadius       *float32        `json:"defaultRoundRadius,omitempty"`
+	WorldAssetHash           string          `json:"worldAssetHash,omitempty"`
+	WorldGlbHash             string          `json:"worldGlbHash,omitempty"`
+	WorldRotationDeg         *[3]float32     `json:"worldRotationDeg,omitempty"`
+	CoverHash                string          `json:"coverHash,omitempty"`
+}
+
+type WorldUpdateRequest struct {
+	WorldID                  string          `json:"worldId"`
+	Name                     string          `json:"name,omitempty"`
+	Description              *string         `json:"description,omitempty"`
+	AutoCreatePersistentRoom *bool           `json:"autoCreatePersistentRoom,omitempty"`
+	DefaultMaxPlayers        int             `json:"defaultMaxPlayers,omitempty"`
+	DefaultLayoutType        *RoomLayoutType `json:"defaultLayoutType,omitempty"`
+	DefaultRoundRadius       *float32        `json:"defaultRoundRadius,omitempty"`
+	WorldAssetHash           string          `json:"worldAssetHash,omitempty"`
+	WorldGlbHash             string          `json:"worldGlbHash,omitempty"`
+	ClearWorldGlb            bool            `json:"clearWorldGlb,omitempty"`
+	WorldRotationDeg         *[3]float32     `json:"worldRotationDeg,omitempty"`
+	CoverHash                string          `json:"coverHash,omitempty"`
+	ClearCover               bool            `json:"clearCover,omitempty"`
+}
+
+type WorldDeleteRequest struct {
+	WorldID string `json:"worldId"`
+}
+
+type WorldCreatedData struct {
+	World WorldInfo `json:"world"`
+}
+
+type WorldUpdatedData struct {
+	World WorldInfo `json:"world"`
+}
+
+type WorldDeletedData struct {
+	WorldID string `json:"worldId"`
+}
+
+type FriendListSyncRequest struct {
+	FriendUUIDs []string `json:"friendUuids"`
 }
 
 type RoomInfo struct {
 	RoomID              uint32         `json:"roomId"`
+	WorldID             string         `json:"worldId,omitempty"`
+	WorldName           string         `json:"worldName,omitempty"`
 	Name                string         `json:"name"`
+	Visibility          RoomVisibility `json:"visibility,omitempty"`
+	InviteCode          string         `json:"inviteCode,omitempty"`
+	CreatorUUID         string         `json:"creatorUuid,omitempty"`
+	CreatorName         string         `json:"creatorName,omitempty"`
+	FriendHintNames     []string       `json:"friendHintNames,omitempty"`
 	LayoutType          RoomLayoutType `json:"layoutType"`
 	RoundRadius         float32        `json:"roundRadius,omitempty"`
 	WorldType           RoomWorldType  `json:"worldType"`
@@ -101,6 +198,7 @@ type WelcomeData struct {
 	UUID           string        `json:"uuid"`
 	IsAdmin        bool          `json:"isAdmin,omitempty"`
 	InRoom         bool          `json:"inRoom,omitempty"`
+	SessionToken   string        `json:"sessionToken,omitempty"`
 	ServerPubKey   string        `json:"serverPubKey,omitempty"`
 	RoomKeyEnc     string        `json:"roomKeyEnc,omitempty"`
 	Room           RoomInfo      `json:"room"`
@@ -215,7 +313,10 @@ type RoomsResponse struct {
 }
 
 type RoomCreateRequest struct {
+	WorldID     string          `json:"worldId,omitempty"`
 	Name        string          `json:"name"`
+	Visibility  RoomVisibility  `json:"visibility,omitempty"`
+	Persistent  *bool           `json:"persistent,omitempty"`
 	MaxPlayers  int             `json:"maxPlayers,omitempty"`
 	LayoutType  *RoomLayoutType `json:"layoutType,omitempty"`
 	RoundRadius *float32        `json:"roundRadius,omitempty"`
@@ -225,6 +326,7 @@ type RoomCreateRequest struct {
 type RoomUpdateRequest struct {
 	RoomID      uint32          `json:"roomId"`
 	Name        string          `json:"name"`
+	Visibility  *RoomVisibility `json:"visibility,omitempty"`
 	MaxPlayers  int             `json:"maxPlayers,omitempty"`
 	LayoutType  *RoomLayoutType `json:"layoutType,omitempty"`
 	RoundRadius *float32        `json:"roundRadius,omitempty"`
@@ -249,7 +351,8 @@ type RoomsUpdatedData struct {
 }
 
 type RoomSwitchRequest struct {
-	RoomID uint32 `json:"roomId"`
+	RoomID     uint32 `json:"roomId"`
+	InviteCode string `json:"inviteCode,omitempty"`
 }
 
 type RoomSwitchedData struct {
@@ -366,7 +469,8 @@ type DiscoveryInfo struct {
 }
 
 type RoomJoinRequest struct {
-	RoomID uint32 `json:"roomId"`
+	RoomID     uint32 `json:"roomId"`
+	InviteCode string `json:"inviteCode,omitempty"`
 }
 
 type RoomLeftData struct {
@@ -408,13 +512,17 @@ type PresenceQueryRequest struct {
 }
 
 type UserPresence struct {
-	UUID       string     `json:"uuid"`
-	Online     bool       `json:"online"`
-	Name       string     `json:"name,omitempty"`
-	ClientType ClientType `json:"clientType,omitempty"`
-	InRoom     bool       `json:"inRoom,omitempty"`
-	RoomID     uint32     `json:"roomId,omitempty"`
-	RoomName   string     `json:"roomName,omitempty"`
+	UUID          string     `json:"uuid"`
+	Online        bool       `json:"online"`
+	Name          string     `json:"name,omitempty"`
+	ClientType    ClientType `json:"clientType,omitempty"`
+	InRoom        bool       `json:"inRoom,omitempty"`
+	RoomID        uint32     `json:"roomId,omitempty"`
+	RoomName      string     `json:"roomName,omitempty"`
+	WorldID       string     `json:"worldId,omitempty"`
+	WorldName     string     `json:"worldName,omitempty"`
+	IsPrivateRoom bool       `json:"isPrivateRoom,omitempty"`
+	CanDirectJoin bool       `json:"canDirectJoin,omitempty"`
 }
 
 type PresenceResultData struct {

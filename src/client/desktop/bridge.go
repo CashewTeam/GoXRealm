@@ -686,6 +686,10 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("PUT /bridge/servers/{id}", b.handleServerUpdate)
 	mux.HandleFunc("DELETE /bridge/servers/{id}", b.handleServerDelete)
 	mux.HandleFunc("POST /bridge/servers/ping", b.handleServersPing)
+	mux.HandleFunc("GET /bridge/servers/{id}/worlds", b.handleServerWorldsGet)
+	mux.HandleFunc("POST /bridge/servers/{id}/worlds", b.handleServerWorldCreate)
+	mux.HandleFunc("PUT /bridge/servers/{id}/worlds/{worldId}", b.handleServerWorldUpdate)
+	mux.HandleFunc("DELETE /bridge/servers/{id}/worlds/{worldId}", b.handleServerWorldDelete)
 	mux.HandleFunc("GET /bridge/servers/{id}/rooms", b.handleServerRoomsGet)
 	mux.HandleFunc("POST /bridge/servers/{id}/rooms", b.handleServerRoomCreate)
 	mux.HandleFunc("GET /bridge/servers/{id}/rooms/{roomId}", b.handleServerRoomDetailGet)
@@ -726,6 +730,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("GET /bridge/rooms", b.handleRooms)
 	mux.HandleFunc("POST /bridge/rooms/create", b.handleRoomCreate)
 	mux.HandleFunc("POST /bridge/rooms/join", b.handleRoomJoin)
+	mux.HandleFunc("POST /bridge/rooms/join-by-code", b.handleRoomJoinByCode)
 	mux.HandleFunc("POST /bridge/rooms/leave", b.handleRoomLeave)
 	mux.HandleFunc("POST /bridge/rooms/switch", b.handleRoomSwitch)
 	mux.HandleFunc("POST /bridge/rooms/layout", b.handleRoomLayoutUpdate)
@@ -3125,7 +3130,8 @@ func (b *localBridge) handleServerRoomCreate(w http.ResponseWriter, r *http.Requ
 
 	var created protocol.RoomInfo
 	var err error
-	if id == embeddedServerConnID {
+	hasLocalRawFiles := strings.TrimSpace(req.USDZPath) != "" || strings.TrimSpace(req.GLBPath) != "" || strings.TrimSpace(req.CoverPath) != ""
+	if id == embeddedServerConnID && hasLocalRawFiles {
 		if b.embedded == nil {
 			writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "本地内置服务器不可用"})
 			return
@@ -3133,18 +3139,28 @@ func (b *localBridge) handleServerRoomCreate(w http.ResponseWriter, r *http.Requ
 		created, err = b.embedded.CreateLocalRoom(req)
 		if err == nil && b.multiMgr != nil {
 			_, _ = b.multiMgr.RefreshServerRooms(r.Context(), id)
+			_, _ = b.multiMgr.RefreshServerWorlds(r.Context(), id)
 		}
 	} else {
-		if (req.WorldType != nil && *req.WorldType == protocol.WorldTypeUSD) ||
-			strings.TrimSpace(req.USDZPath) != "" ||
-			strings.TrimSpace(req.GLBPath) != "" {
+		if id != embeddedServerConnID && strings.TrimSpace(req.WorldID) == "" &&
+			((req.WorldType != nil && *req.WorldType == protocol.WorldTypeUSD) ||
+				strings.TrimSpace(req.USDZPath) != "" ||
+				strings.TrimSpace(req.GLBPath) != "") {
 			writeBridgeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "USD 世界仅支持在本地内置服务器创建",
+				"error": "请先在世界管理中添加自定义 3D 世界，再选择对应世界创建房间",
 			})
 			return
 		}
+		var persPtr *bool
+		if req.Persistent {
+			p := true
+			persPtr = &p
+		}
 		created, err = b.multiMgr.CreateServerRoom(r.Context(), id, protocol.RoomCreateRequest{
+			WorldID:     strings.TrimSpace(req.WorldID),
 			Name:        req.Name,
+			Visibility:  req.Visibility,
+			Persistent:  persPtr,
 			MaxPlayers:  req.MaxPlayers,
 			LayoutType:  req.LayoutType,
 			RoundRadius: req.RoundRadius,
@@ -3291,6 +3307,7 @@ func (b *localBridge) handleServerRoomUpdate(w http.ResponseWriter, r *http.Requ
 	updated, rooms, err := b.multiMgr.UpdateServerRoom(r.Context(), id, protocol.RoomUpdateRequest{
 		RoomID:      uint32(rid64),
 		Name:        strings.TrimSpace(req.Name),
+		Visibility:  req.Visibility,
 		MaxPlayers:  req.MaxPlayers,
 		LayoutType:  req.LayoutType,
 		RoundRadius: req.RoundRadius,
@@ -3367,12 +3384,21 @@ func (b *localBridge) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		RoomID     uint32 `json:"roomId"`
 		ServerAddr string `json:"serverAddr"`
 		Password   string `json:"password"`
+		InviteCode string `json:"inviteCode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
-	res, err := b.multiMgr.JoinRoom(r.Context(), req.ServerID, req.RoomID, req.ServerAddr, req.Password)
+	var (
+		res map[string]any
+		err error
+	)
+	if strings.TrimSpace(req.InviteCode) != "" {
+		res, err = b.multiMgr.JoinRoomByInviteCode(r.Context(), normalizeBridgeServerID(req.ServerID), req.InviteCode)
+	} else {
+		res, err = b.multiMgr.JoinRoom(r.Context(), req.ServerID, req.RoomID, req.ServerAddr, req.Password)
+	}
 	if err != nil {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return

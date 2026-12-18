@@ -27,6 +27,13 @@ type Room struct {
 	Key        []byte
 
 	mu                     sync.RWMutex
+	worldID                string
+	worldName              string
+	visibility             protocol.RoomVisibility
+	inviteCode             string
+	creatorUUID            string
+	creatorName            string
+	creatorFriendSnapshot  map[string]struct{}
 	layoutType             protocol.RoomLayoutType
 	roundRadius            float32
 	worldType              protocol.RoomWorldType
@@ -83,6 +90,9 @@ func newRoomWithRadius(id uint32, name string, maxPlayers int, layoutType protoc
 		Name:        name,
 		MaxPlayers:  maxPlayers,
 		Key:         key,
+		worldID:     protocol.BuiltInXRWorldID,
+		worldName:   protocol.BuiltInXRWorldName,
+		visibility:  protocol.RoomVisibilityPublic,
 		layoutType:  protocol.NormalizeRoomLayout(layoutType),
 		roundRadius: protocol.NormalizeRoundRadius(roundRadius),
 		worldType:   protocol.NormalizeRoomWorldType(worldType),
@@ -239,6 +249,154 @@ func (r *Room) WorldType() protocol.RoomWorldType {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.worldType
+}
+
+func (r *Room) WorldID() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.worldID == "" {
+		return protocol.BuiltInXRWorldID
+	}
+	return r.worldID
+}
+
+func (r *Room) WorldName() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.worldName == "" && (r.worldID == "" || r.worldID == protocol.BuiltInXRWorldID) {
+		return protocol.BuiltInXRWorldName
+	}
+	return r.worldName
+}
+
+func (r *Room) SetWorldRef(worldID, worldName string) {
+	r.mu.Lock()
+	if strings.TrimSpace(worldID) == "" {
+		r.worldID = protocol.BuiltInXRWorldID
+		r.worldName = protocol.BuiltInXRWorldName
+	} else {
+		r.worldID = strings.TrimSpace(worldID)
+		r.worldName = strings.TrimSpace(worldName)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Room) Visibility() protocol.RoomVisibility {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return protocol.NormalizeRoomVisibility(r.visibility)
+}
+
+func (r *Room) IsPrivate() bool {
+	return r.Visibility().IsPrivate()
+}
+
+func (r *Room) InviteCode() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.inviteCode
+}
+
+func (r *Room) SetVisibility(vis protocol.RoomVisibility, inviteCode string) {
+	norm := protocol.NormalizeRoomVisibility(vis)
+	r.mu.Lock()
+	r.visibility = norm
+	if norm.IsPrivate() {
+		r.inviteCode = NormalizeInviteCode(inviteCode)
+	} else {
+		r.inviteCode = ""
+	}
+	r.mu.Unlock()
+}
+
+func (r *Room) CreatorUUID() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.creatorUUID
+}
+
+func (r *Room) CreatorName() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.creatorName
+}
+
+func (r *Room) SetCreator(uuid, name string, friendSnapshot map[string]struct{}) {
+	r.mu.Lock()
+	r.creatorUUID = protocol.NormalizeUUID(uuid)
+	r.creatorName = strings.TrimSpace(name)
+	if len(friendSnapshot) > 0 {
+		copied := make(map[string]struct{}, len(friendSnapshot))
+		for k := range friendSnapshot {
+			copied[k] = struct{}{}
+		}
+		r.creatorFriendSnapshot = copied
+	} else {
+		r.creatorFriendSnapshot = nil
+	}
+	r.mu.Unlock()
+}
+
+func (r *Room) CreatorHadFriend(uuid string) bool {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.creatorFriendSnapshot == nil {
+		return false
+	}
+	_, ok := r.creatorFriendSnapshot[norm]
+	return ok
+}
+
+func (r *Room) UpdateCreatorFriendSnapshot(friendSnapshot map[string]struct{}) {
+	r.mu.Lock()
+	if len(friendSnapshot) > 0 {
+		copied := make(map[string]struct{}, len(friendSnapshot))
+		for k := range friendSnapshot {
+			copied[k] = struct{}{}
+		}
+		r.creatorFriendSnapshot = copied
+	} else {
+		r.creatorFriendSnapshot = nil
+	}
+	r.mu.Unlock()
+}
+
+func (r *Room) HasPlayer(playerID uint32) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.players[playerID]
+	return ok
+}
+
+func (r *Room) HasPlayerUUID(uuid string) bool {
+	norm := protocol.NormalizeUUID(uuid)
+	if norm == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.players {
+		if p != nil && p.UUID == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Room) Members() []*Player {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*Player, 0, len(r.players))
+	for _, p := range r.players {
+		if p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (r *Room) WorldOwnerID() uint32 {
@@ -417,7 +575,12 @@ func (r *Room) PersistentConfig() PersistentRoomConfig {
 	}
 	return PersistentRoomConfig{
 		RoomID:           r.ID,
+		WorldID:          r.worldID,
 		Name:             r.Name,
+		Visibility:       protocol.NormalizeRoomVisibility(r.visibility),
+		InviteCode:       r.inviteCode,
+		CreatorUUID:      r.creatorUUID,
+		CreatorName:      r.creatorName,
 		MaxPlayers:       r.MaxPlayers,
 		LayoutType:       r.layoutType,
 		RoundRadius:      protocol.NormalizeRoundRadius(r.roundRadius),
@@ -714,19 +877,37 @@ func (r *Room) Count() int {
 }
 
 func (r *Room) Info() protocol.RoomInfo {
-	return r.info(false)
+	return r.info(false, false, nil)
 }
 
 func (r *Room) InfoForMember() protocol.RoomInfo {
-	return r.info(true)
+	return r.info(true, true, nil)
 }
 
-func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
+func (r *Room) InfoForViewer(includeInviteCode bool, friendHintNames []string) protocol.RoomInfo {
+	return r.info(false, includeInviteCode, friendHintNames)
+}
+
+func (r *Room) info(includeRoomKeyIV bool, includeInviteCode bool, friendHintNames []string) protocol.RoomInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	vis := protocol.NormalizeRoomVisibility(r.visibility)
+	wid := r.worldID
+	wname := r.worldName
+	if wid == "" {
+		wid = protocol.BuiltInXRWorldID
+		if wname == "" {
+			wname = protocol.BuiltInXRWorldName
+		}
+	}
 	info := protocol.RoomInfo{
 		RoomID:              r.ID,
+		WorldID:             wid,
+		WorldName:           wname,
 		Name:                r.Name,
+		Visibility:          vis,
+		CreatorUUID:         r.creatorUUID,
+		CreatorName:         r.creatorName,
 		LayoutType:          r.layoutType,
 		RoundRadius:         protocol.NormalizeRoundRadius(r.roundRadius),
 		WorldType:           r.worldType,
@@ -744,6 +925,12 @@ func (r *Room) info(includeRoomKeyIV bool) protocol.RoomInfo {
 		IsBuiltInDemo:       r.isBuiltInDemo,
 		PlayerCount:         len(r.players),
 		MaxPlayers:          r.MaxPlayers,
+	}
+	if includeInviteCode && vis.IsPrivate() {
+		info.InviteCode = r.inviteCode
+	}
+	if len(friendHintNames) > 0 {
+		info.FriendHintNames = append([]string(nil), friendHintNames...)
 	}
 	if r.worldType == protocol.WorldTypeUSD {
 		rot := NormalizeWorldRotationDeg(r.worldRotationDeg)
@@ -787,9 +974,23 @@ func (r *Room) Snapshot() RoomSnapshot {
 	if r.coverHash != "" {
 		coverURL = "/api/v1/covers/" + r.coverHash
 	}
+	wid := r.worldID
+	wname := r.worldName
+	if wid == "" {
+		wid = protocol.BuiltInXRWorldID
+		if wname == "" {
+			wname = protocol.BuiltInXRWorldName
+		}
+	}
 	return RoomSnapshot{
 		RoomID:              r.ID,
+		WorldID:             wid,
+		WorldName:           wname,
 		Name:                r.Name,
+		Visibility:          protocol.NormalizeRoomVisibility(r.visibility),
+		InviteCode:          r.inviteCode,
+		CreatorUUID:         r.creatorUUID,
+		CreatorName:         r.creatorName,
 		LayoutType:          r.layoutType,
 		RoundRadius:         protocol.NormalizeRoundRadius(r.roundRadius),
 		WorldType:           r.worldType,
