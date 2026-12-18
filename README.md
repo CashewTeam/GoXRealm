@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **GoXRealm PICO 客户端** | 本仓库 [Releases](https://github.com/CashewTeam/GoXRealm/releases)（APK 安装包） | 专为 PICO OS 6 打造的原生 Spatial 客户端，支持 VRM、多模态动捕、扫描共享空间与原生 USD 世界 |
 | **GoXRealm Server（独立服务端）** | 本开源仓库 · 详见 [`README.server.md`](README.server.md) | 纯 Go 单端口服务端（含图形管理台 `vrm-server-ui` 与无头版 `vrm-server`），托管房间、加密缓存与自定义 3D 世界 |
-| **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/GoXRealmGodot](https://github.com/CashewTeam/GoXRealmGodot) | 基于 Godot 4.7.2 的 PC 桌面 / PCVR / Meta Quest / AI Bot 客户端。Quest 的 [Go 桥接和联机测试](src/client/questbridge/) 在本仓库维护 |
+| **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/GoXRealmGodot](https://github.com/CashewTeam/GoXRealmGodot) | 基于 Godot 4.7.2 的 PC/Mac 桌面 / PCVR / Meta Quest / AI Bot 客户端。Quest 的 [Go 桥接和联机测试](src/client/questbridge/) 在本仓库维护 |
 | **World Toolkit（世界制作工具包）** | 本仓库 [`tools/world-toolkit/`](tools/world-toolkit/README.md) | 面向 AI Agent 与命令行的 3D 世界制作、多格式转双端地图（`.bundle` + `.glb`）与质检工具包 |
 
 ---
@@ -40,7 +40,7 @@
 
 ---
 
-## 多端共享能力（PICO · Quest · PC 桌面 · PCVR · AI Bot）
+## 多端共享能力（PICO · Quest · PC/Mac 桌面 · PCVR · AI Bot）
 
 - **全平台实时同房**：PICO 和 Quest 头显、Godot 桌面端 / PCVR 与 AI Bot 共用同一房间协议，实时同步 VRM 形象、25 Hz 骨骼/表情与头顶聊天气泡。
 - **跨端一致的世界体验**：PICO 扫描上传的房间网格自动同步至 Godot 端生成 Jolt 物理碰撞（支持楼梯、防穿模并允许穿门穿窗）；服务端托管的自定义世界自动为 PICO 下发 `.bundle`/`.usdz`、为 Godot 下发同名 `.glb`。
