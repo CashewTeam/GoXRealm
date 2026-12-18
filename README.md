@@ -1,8 +1,12 @@
-# GoXRealm
+<h1 align="center">GoXRealm</h1>
+
+<p align="center">
+  <img src="docs/images/cover.jpg" alt="GoXRealm Cover" width="100%" />
+</p>
 
 **GoXRealm** 是一款面向 **PICO OS 6 空间计算设备**、**Meta Quest 一体机**、**PC 桌面 / PCVR** 与 **AI Bot** 的跨平台 VRM 虚拟形象与混合现实（MR / XR / USD 世界）局域网 / 自托管多人联机应用生态。
 
-无需公网域名与 SSL 证书，只需开放 **1 个端口（默认 `25545`）**，就能让好友在真实透视空间、共享扫描房间或 3D 虚拟世界中以自定义 VRM 形象实时相聚、空间语音聊天，甚至邀请大模型 AI 角色一起进房互动。
+你可以使用自己的自建服务器，和好友在真实透视空间、共享扫描房间或 3D 虚拟世界中以自定义 VRM 形象实时相聚、空间语音聊天，甚至邀请大模型 AI 角色一起进房互动。
 
 ---
 
@@ -10,7 +14,7 @@
 
 | 组件 | 形态与获取方式 | 说明 |
 | :--- | :--- | :--- |
-| **GoXRealm PICO 客户端** | 本仓库 [Releases](https://github.com/CashewTeam/GoXRealm/releases)（APK 安装包） | 专为 PICO OS 6 打造的原生 Spatial 客户端，支持 VRM、多模态动捕、扫描共享空间与原生 USD 世界 |
+| **GoXRealm PICO 客户端** | 请前往 PICO Vibe Lab 下载 | 专为 PICO OS 6 打造的原生 Spatial 客户端，支持 VRM、多模态动捕、扫描共享空间与原生 USD 世界 |
 | **GoXRealm Server（独立服务端）** | 本开源仓库 · 详见 [`README.server.md`](README.server.md) | 纯 Go 单端口服务端（含图形管理台 `vrm-server-ui` 与无头版 `vrm-server`），托管房间、加密缓存与自定义 3D 世界 |
 | **GoXRealm Godot 客户端** | 独立开源仓库：[CashewTeam/GoXRealmGodot](https://github.com/CashewTeam/GoXRealmGodot) | 基于 Godot 4.7.2 的 PC/Mac 桌面 / PCVR / Meta Quest / AI Bot 客户端。Quest 的 [Go 桥接和联机测试](src/client/questbridge/) 在本仓库维护 |
 | **World Toolkit（世界制作工具包）** | 本仓库 [`tools/world-toolkit/`](tools/world-toolkit/README.md) | 面向 AI Agent 与命令行的 3D 世界制作、多格式转双端地图（`.bundle` + `.glb`）与质检工具包 |
