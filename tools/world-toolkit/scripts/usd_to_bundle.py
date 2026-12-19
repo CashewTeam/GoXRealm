@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 SUPPORTED_USD_EXTS = {".usdz", ".usd", ".usda", ".usdc"}
+ENV_IBL_HELPER_SCENE = "zzz_goxrealm_ibl"
 ENV_IBL_EXT_PRIORITY = {".exr": 5, ".hdr": 4, ".ktx": 3, ".png": 2, ".jpg": 1, ".jpeg": 1}
 ENV_IBL_EXACT_STEMS = ("env_ibl", "sky_ibl", "world_env")
 ENV_IBL_FALLBACK_KEYWORDS = ("sky_hdri", "skybox", "skydome", "sky_dome", "sky_")
@@ -138,6 +139,68 @@ def _build_ibl_picometa(source_meta: Optional[Dict[str, Any]] = None) -> Dict[st
     return meta
 
 
+def _source_has_authored_stage_env_ibl(src_path: str) -> bool:
+    """Return True if the input USD/USDZ already embeds a StageEnvironmentLightingComponent."""
+    needle = b"StageEnvironmentLightingComponent"
+    try:
+        if src_path.lower().endswith(".usdz"):
+            with zipfile.ZipFile(src_path, "r") as zf:
+                for info in zf.infolist():
+                    low = info.filename.lower()
+                    if not low.endswith((".usda", ".usd", ".usdc")):
+                        continue
+                    if info.file_size <= 0 or info.file_size > 32 * 1024 * 1024:
+                        continue
+                    if needle in zf.read(info.filename):
+                        return True
+            return False
+        if os.path.getsize(src_path) <= 32 * 1024 * 1024:
+            with open(src_path, "rb") as f:
+                return needle in f.read()
+    except Exception:
+        return False
+    return False
+
+
+def _build_ibl_holder_usda(rel_tex_path: str, ext: str, max_size: int = 128) -> str:
+    """Generate a tiny companion USDA scene that forces `spatialbundle` to prefilter
+    the skybox texture into a real `TEXTURE_CUBEMAP` (`R11F_G11F_B10F`, `ENV_LIGHTING`).
+    Note: `spatialbundle --texture-dir` ignores `.picometa` and always emits `TEXTURE_2D`,
+    which PICO's `StageEnvironmentLightingComponent` rejects at runtime.
+    """
+    is_ldr = ext.lower() in (".png", ".jpg", ".jpeg", ".webp")
+    src_cs = "SRGB_REC709" if is_ldr else "LINEAR_REC709"
+    dst_cs = "SRGB_DISPLAY_P3" if is_ldr else "LINEAR_DISPLAY_P3"
+    return (
+        '#usda 1.0\n'
+        'def Xform "GoXRealmEnvIblHolder"\n'
+        '{\n'
+        '    def SpatialComponent "StageEnvironmentLightingComponent"\n'
+        '    {\n'
+        '        uniform token info:id = "StageEnvironmentLightingComponent"\n'
+        '        uint64 info:typeId = 8323998322427533274\n'
+        '        float mIntensityExponent = 8.26\n'
+        '        token mMode = "SINGLE"\n'
+        '        float mSystemIBLScale = 0\n'
+        '\n'
+        '        def SpatialStruct "mIblTextureOne"\n'
+        '        {\n'
+        '            bool generateMipmap = 1\n'
+        '            uint64 info:typeId = 7057009229666234536\n'
+        f'            token maxSize = "MAXSIZE_{max_size}"\n'
+        '            token mipmapMode = "ENV_LIGHTING"\n'
+        f'            token sourceColorSpace = "{src_cs}"\n'
+        f'            token targetColorSpace = "{dst_cs}"\n'
+        '            token textureFormat = "R11F_G11F_B10F"\n'
+        f'            asset texturePath = @{rel_tex_path}@\n'
+        '            token textureShape = "TEXTURE_CUBEMAP"\n'
+        '            token textureType = "DEFAULT"\n'
+        '        }\n'
+        '    }\n'
+        '}\n'
+    )
+
+
 def find_env_ibl_in_usdz(usdz_path: str) -> Optional[Tuple[str, bytes, Optional[Dict[str, Any]]]]:
     """Find and read the highest-priority skybox/IBL texture inside a .usdz ZIP."""
     try:
@@ -216,7 +279,7 @@ def inspect_bundle_env_ibl(bundle_path: str) -> str:
                 raw = b""
     if not raw:
         return ""
-    for m in re.finditer(rb"(/textures/(?:env_ibl|sky_ibl|world_env)\.(?:exr|hdr|ktx|png|jpe?g))", raw, re.IGNORECASE):
+    for m in re.finditer(rb"(/?textures/(?:env_ibl|sky_ibl|world_env)\.(?:exr|hdr|ktx|png|jpe?g))", raw, re.IGNORECASE):
         cand = m.group(1).decode("ascii", "ignore")
         if not cand.lower().endswith(".raw"):
             return cand
@@ -313,7 +376,7 @@ def parse_asset_info_scenes(raw: bytes) -> List[str]:
                 except UnicodeDecodeError:
                     pass
 
-        if scene_name and scene_name not in seen:
+        if scene_name and scene_name.lower() != ENV_IBL_HELPER_SCENE and scene_name not in seen:
             seen.add(scene_name)
             scenes.append(scene_name)
     return scenes
@@ -460,8 +523,10 @@ def compile_usd_to_bundle(
         staged_in = os.path.join(in_dir, f"{ascii_stem}{ext}")
         shutil.copy2(src, staged_in)
 
-        # Resolve optional skybox/IBL texture to prefilter natively into the .bundle
-        tex_dir: Optional[str] = None
+        # Resolve optional skybox/IBL texture to prefilter natively into the .bundle as TEXTURE_CUBEMAP.
+        # Skip synthetic injection when the source USD/USDZ already embeds StageEnvironmentLightingComponent
+        # (unless the caller explicitly overrides via --env-map).
+        has_ibl_holder = False
         env_ibl_source: str = ""
         staged_env_ext: str = ""
         staged_env_bytes: Optional[bytes] = None
@@ -471,31 +536,41 @@ def compile_usd_to_bundle(
             env_ibl_source = os.path.abspath(env_map_path)
             staged_env_ext = Path(env_map_path).suffix.lower() or ".png"
             staged_env_bytes = Path(env_map_path).read_bytes()
-        elif ext == ".usdz":
-            found = find_env_ibl_in_usdz(src)
-            if found is not None:
-                env_ibl_source, staged_env_bytes, staged_env_meta = found
-                staged_env_ext = Path(env_ibl_source).suffix.lower() or ".png"
-        else:
-            found_file = find_env_ibl_in_dir(os.path.dirname(src))
-            if found_file:
-                env_ibl_source = found_file
-                staged_env_ext = Path(found_file).suffix.lower() or ".png"
-                staged_env_bytes = Path(found_file).read_bytes()
+        elif not _source_has_authored_stage_env_ibl(src):
+            if ext == ".usdz":
+                found = find_env_ibl_in_usdz(src)
+                if found is not None:
+                    env_ibl_source, staged_env_bytes, staged_env_meta = found
+                    staged_env_ext = Path(env_ibl_source).suffix.lower() or ".png"
+            else:
+                found_file = find_env_ibl_in_dir(os.path.dirname(src))
+                if found_file:
+                    env_ibl_source = found_file
+                    staged_env_ext = Path(found_file).suffix.lower() or ".png"
+                    staged_env_bytes = Path(found_file).read_bytes()
 
         if staged_env_bytes and staged_env_ext in ENV_IBL_EXT_PRIORITY:
-            tex_dir = os.path.join(stage_dir, "tex")
-            os.makedirs(tex_dir, exist_ok=True)
+            ibl_tex_dir = os.path.join(in_dir, "textures")
+            os.makedirs(ibl_tex_dir, exist_ok=True)
             norm_ext = ".jpg" if staged_env_ext == ".jpeg" else staged_env_ext
-            staged_tex = os.path.join(tex_dir, f"env_ibl{norm_ext}")
+            staged_tex = os.path.join(ibl_tex_dir, f"env_ibl{norm_ext}")
             Path(staged_tex).write_bytes(staged_env_bytes)
             if norm_ext != ".ktx":
                 meta_out = _build_ibl_picometa(staged_env_meta)
                 Path(staged_tex + ".picometa").write_text(
                     json.dumps(meta_out, indent=2) + "\n", encoding="utf-8"
                 )
+            holder_usda = os.path.join(in_dir, f"{ENV_IBL_HELPER_SCENE}.usda")
+            Path(holder_usda).write_text(
+                _build_ibl_holder_usda(f"./textures/env_ibl{norm_ext}", norm_ext, max_size=128),
+                encoding="utf-8",
+            )
+            has_ibl_holder = True
 
         tmp_out = os.path.join(stage_dir, f"{ascii_stem}.bundle")
+        formats = [fmt_arg]
+        if has_ibl_holder and "usda" not in formats:
+            formats.append("usda")
         cmd = [
             cli,
             "pack",
@@ -504,11 +579,9 @@ def compile_usd_to_bundle(
             "-o",
             tmp_out,
             "--formats",
-            fmt_arg,
+            *formats,
             "--override-output",
         ]
-        if tex_dir:
-            cmd.extend(["--texture-dir", tex_dir])
         if compress_textures:
             cmd.append("--compress-textures")
 

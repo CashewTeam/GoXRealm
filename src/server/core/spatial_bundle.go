@@ -243,7 +243,7 @@ func parseAssetInfoScenes(raw []byte) []string {
 			}
 		}
 
-		if sceneName == "" {
+		if sceneName == "" || strings.EqualFold(sceneName, "zzz_goxrealm_ibl") {
 			continue
 		}
 		if _, dup := seen[sceneName]; dup {
