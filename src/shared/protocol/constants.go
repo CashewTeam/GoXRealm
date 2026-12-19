@@ -5,14 +5,20 @@ const (
 	LobbyRoomID     uint32 = 0
 	LobbyRoomName          = "Public Lobby"
 
-	BuiltInXRWorldID   = "xr_default"
-	BuiltInXRWorldName = "XR 世界"
-	BuiltInDemoWorldID = "demo_spring_classroom"
+	BuiltInXRWorldID     = "xr_default"
+	BuiltInXRWorldName   = "XR 世界"
+	BuiltInDemoWorldID   = "demo_spring_classroom"
+	BuiltInCinemaWorldID = "demo_private_cinema"
 
 	BinaryHeaderSize     = 12
 	TransformPayloadSize = 28
 	MaxPlayerPhotoBytes  = 1024 * 1024
 )
+
+// IsBuiltInDemoWorldID reports whether worldID is one of the bundled built-in 3D worlds.
+func IsBuiltInDemoWorldID(worldID string) bool {
+	return worldID == BuiltInDemoWorldID || worldID == BuiltInCinemaWorldID
+}
 
 // ClientType identifies the type of connecting client.
 type ClientType uint8

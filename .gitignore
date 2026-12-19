@@ -1,5 +1,5 @@
 # Local test assets (VRM models & VRMA animations - not tracked in git)
-assets/
+/assets/
 
 # Runtime caches & local configs
 cache/

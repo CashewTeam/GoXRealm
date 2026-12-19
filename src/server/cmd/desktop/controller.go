@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"vrmlanserver/src/server/builtinworlds"
 	"vrmlanserver/src/server/core"
 	"vrmlanserver/src/server/transport"
 	"vrmlanserver/src/shared/apppath"
@@ -822,6 +823,28 @@ func (c *ServerController) Start() error {
 
 	coreSrv := core.NewServer(cfg)
 	subID, evCh := coreSrv.SubscribeEvents()
+	builtinDir := builtinworlds.DefaultExtractRoot(cfg.WorldCacheDir)
+	if prepared, bErr := builtinworlds.RegisterAll(coreSrv, builtinDir, cfg.MaxPlayers); bErr != nil {
+		c.appendLog(core.DebugEvent{
+			Timestamp: time.Now(),
+			Level:     core.LevelWarn,
+			Category:  "world",
+			Message:   fmt.Sprintf("register built-in worlds warning: %v", bErr),
+		})
+	} else if len(prepared) > 0 {
+		names := make([]string, 0, len(prepared))
+		for _, w := range prepared {
+			names = append(names, w.DisplayName)
+		}
+		c.appendLog(core.DebugEvent{
+			Timestamp: time.Now(),
+			Level:     core.LevelInfo,
+			Category:  "world",
+			Message:   fmt.Sprintf("built-in worlds ready (%d): %s", len(prepared), strings.Join(names, ", ")),
+		})
+		c.refreshOfflineWorlds()
+		c.refreshOfflineRooms()
+	}
 	gw := transport.NewServer(coreSrv)
 
 	runCtx, runCancel := context.WithCancel(context.Background())

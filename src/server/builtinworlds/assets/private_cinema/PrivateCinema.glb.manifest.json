@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "id": "private_cinema",
+  "worldId": "demo_private_cinema",
+  "displayName": "私人影院",
+  "description": "内置私人观影影院世界（支持 7 人并排巨幕观影，兼容 PICO 与 Godot 端）",
+  "defaultLayoutType": 1,
+  "usdzFileName": "PrivateCinema.usdz",
+  "glbFileName": "PrivateCinema.glb",
+  "shellFileName": "PrivateCinema.glb.shell",
+  "coverFileName": "PrivateCinema.cover.jpg",
+  "usdzSize": 10950890,
+  "usdzPlainSha256": "bb9ec6da7394427ca19cc5a4388ba9ace1616b9282397f2d40ec2abf1297f6f6",
+  "usdzBlobSha256": "fdee551c6dd937ab4f79a64b84639ff6368d08885d6123f3d8a24de5d369e989",
+  "glbSize": 4851512,
+  "glbPlainSha256": "7e6a132f129bd0358be27e2512c2cd57324dd3dd81aecba4abc80df6bfda3694",
+  "glbBlobSha256": "451f3b08dfa82bc5ba1f0bf3739eaf1ad1620fac0b2dbccf4e832a62b7428907",
+  "shellSize": 1325344,
+  "images": [
+    {
+      "usdzEntry": "textures/Ceiling.jpg",
+      "byteLength": 346213,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/Floor.jpg",
+      "byteLength": 324138,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/Gallery.jpg",
+      "byteLength": 633414,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/Joinery.jpg",
+      "byteLength": 361585,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/Lounge.jpg",
+      "byteLength": 274458,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/Luminaires.jpg",
+      "byteLength": 270707,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/Panels.jpg",
+      "byteLength": 255913,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/Recliners.jpg",
+      "byteLength": 418566,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/Timber.jpg",
+      "byteLength": 553540,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/Screen.jpg",
+      "byteLength": 87615,
+      "padBytes": 1
+    }
+  ]
+}

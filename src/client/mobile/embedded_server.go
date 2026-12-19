@@ -237,9 +237,23 @@ func (e *EmbeddedServer) SetPlayerAdmin(uuid string, isAdmin bool) bool {
 	return coreSrv.SetAdmin(uuid, isAdmin)
 }
 
-// RegisterDemoWorldRoom creates a persistent built-in USD world room (idempotent by name + WorldTypeUSD).
+// RegisterDemoWorldRoom creates a persistent built-in USD world room (idempotent by worldId/name + WorldTypeUSD).
 func (e *EmbeddedServer) RegisterDemoWorldRoom(
 	name string,
+	usdzPath string,
+	glbPath string,
+	coverPath string,
+	maxPlayers int,
+	layoutType int,
+) error {
+	return e.RegisterDemoWorldRoomWithID("", name, "", usdzPath, glbPath, coverPath, maxPlayers, layoutType)
+}
+
+// RegisterDemoWorldRoomWithID creates a persistent built-in USD world room with an explicit canonical worldID.
+func (e *EmbeddedServer) RegisterDemoWorldRoomWithID(
+	worldID string,
+	name string,
+	description string,
 	usdzPath string,
 	glbPath string,
 	coverPath string,
@@ -253,41 +267,16 @@ func (e *EmbeddedServer) RegisterDemoWorldRoom(
 	if !running || coreSrv == nil {
 		return errors.New("server is not running")
 	}
-
-	roomName := strings.TrimSpace(name)
-	if roomName == "" {
-		roomName = "春季教室 (演示)"
-	}
-	for _, r := range coreSrv.ListRooms() {
-		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
-			if !r.IsBuiltInDemo {
-				coreSrv.MarkRoomBuiltInDemo(r.RoomID, true)
-			}
-			return nil
-		}
-	}
-	preferredWID := protocol.BuiltInDemoWorldID
-	if existing, exists := coreSrv.GetWorldSnapshot(preferredWID); exists {
-		if strings.EqualFold(strings.TrimSpace(existing.Name), roomName) {
-			return nil
-		}
-		preferredWID = ""
-	}
-
-	_, err := coreSrv.CreateWorld(core.WorldConfig{
-		WorldID:                  preferredWID,
-		Name:                     roomName,
-		Description:              "内置演示世界（支持 PICO 与 Godot 端体验）",
-		WorldType:                protocol.WorldTypeUSD,
-		IsBuiltInDemo:            true,
-		AutoCreatePersistentRoom: true,
-		DefaultMaxPlayers:        maxPlayers,
-		DefaultLayoutType:        protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType)),
-		USDZPath:                 strings.TrimSpace(usdzPath),
-		GLBPath:                  strings.TrimSpace(glbPath),
-		CoverPath:                strings.TrimSpace(coverPath),
+	return coreSrv.EnsureBuiltInDemoWorld(core.BuiltInDemoWorldSpec{
+		WorldID:           strings.TrimSpace(worldID),
+		Name:              strings.TrimSpace(name),
+		Description:       strings.TrimSpace(description),
+		USDZPath:          strings.TrimSpace(usdzPath),
+		GLBPath:           strings.TrimSpace(glbPath),
+		CoverPath:         strings.TrimSpace(coverPath),
+		DefaultMaxPlayers: maxPlayers,
+		DefaultLayoutType: protocol.NormalizeRoomLayout(protocol.RoomLayoutType(layoutType)),
 	})
-	return err
 }
 
 type localEmbeddedWorldUpsertReq struct {

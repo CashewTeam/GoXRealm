@@ -475,6 +475,120 @@ func (s *Server) GetWorldsResponseForPlayer(viewer *Player) protocol.WorldsRespo
 	return protocol.WorldsResponse{Worlds: out}
 }
 
+// BuiltInDemoWorldSpec describes a bundled built-in 3D world registered idempotently on a server.
+type BuiltInDemoWorldSpec struct {
+	WorldID           string
+	Name              string
+	Description       string
+	USDZPath          string
+	GLBPath           string
+	CoverPath         string
+	DefaultMaxPlayers int
+	DefaultLayoutType protocol.RoomLayoutType
+}
+
+// EnsureBuiltInDemoWorld idempotently ensures a bundled built-in 3D world and its persistent public room exist.
+// Existing matching rooms or worlds are upgraded in-place to IsBuiltInDemo=true without duplicating rooms.
+func (s *Server) EnsureBuiltInDemoWorld(spec BuiltInDemoWorldSpec) error {
+	roomName := strings.TrimSpace(spec.Name)
+	if roomName == "" {
+		roomName = "春季教室 (演示)"
+	}
+	explicitWID := NormalizeWorldID(spec.WorldID)
+
+	ensureExistingWorld := func(wid string) (bool, error) {
+		if wid == "" {
+			return false, nil
+		}
+		s.mu.Lock()
+		existingWorld := s.worlds[wid]
+		if existingWorld != nil {
+			existingWorld.IsBuiltInDemo = true
+			existingWorld.AutoCreatePersistentRoom = true
+			for _, r := range s.rooms {
+				if r != nil && r.WorldID() == wid && r.IsPersistent() && !r.IsPrivate() && !r.IsBuiltInDemo() {
+					r.SetBuiltInDemo(true)
+				}
+			}
+		}
+		s.mu.Unlock()
+		if existingWorld == nil {
+			return false, nil
+		}
+		if !s.hasPersistentPublicRoomForWorld(wid) {
+			if _, err := s.createAutoPersistentRoomForWorld(existingWorld); err != nil {
+				return true, err
+			}
+			_ = s.persistRoomsToDisk()
+		}
+		_ = s.persistWorldsToDisk()
+		s.broadcastWorldsUpdated("")
+		s.broadcastRoomsUpdated(0)
+		return true, nil
+	}
+
+	// 1. If an explicit canonical worldID is specified and already registered, ensure it stays protected + persistent.
+	if explicitWID != "" {
+		if found, err := ensureExistingWorld(explicitWID); found {
+			return err
+		}
+	}
+
+	// 2. Legacy compatibility: upgrade an already-existing USD room with the exact same name.
+	for _, r := range s.ListRooms() {
+		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
+			if !r.IsBuiltInDemo {
+				s.MarkRoomBuiltInDemo(r.RoomID, true)
+			}
+			if r.WorldID != "" {
+				s.mu.Lock()
+				if w := s.worlds[r.WorldID]; w != nil && !w.IsBuiltInDemo {
+					w.IsBuiltInDemo = true
+				}
+				s.mu.Unlock()
+				_ = s.persistWorldsToDisk()
+			}
+			return nil
+		}
+	}
+
+	// 3. Resolve canonical worldID when not explicitly provided.
+	preferredWID := explicitWID
+	if preferredWID == "" {
+		if strings.EqualFold(roomName, "私人影院") {
+			preferredWID = protocol.BuiltInCinemaWorldID
+		} else {
+			preferredWID = protocol.BuiltInDemoWorldID
+		}
+		if existing, exists := s.GetWorldSnapshot(preferredWID); exists {
+			if strings.EqualFold(strings.TrimSpace(existing.Name), roomName) {
+				_, err := ensureExistingWorld(preferredWID)
+				return err
+			}
+			preferredWID = ""
+		}
+	}
+
+	desc := strings.TrimSpace(spec.Description)
+	if desc == "" {
+		desc = "内置世界（支持 PICO 与 Godot 端体验）"
+	}
+	_, err := s.CreateWorld(WorldConfig{
+		WorldID:                  preferredWID,
+		Name:                     roomName,
+		Description:              desc,
+		WorldType:                protocol.WorldTypeUSD,
+		IsBuiltInDemo:            true,
+		AutoCreatePersistentRoom: true,
+		DefaultMaxPlayers:        spec.DefaultMaxPlayers,
+		DefaultLayoutType:        protocol.NormalizeRoomLayout(spec.DefaultLayoutType),
+		USDZPath:                 strings.TrimSpace(spec.USDZPath),
+		GLBPath:                  strings.TrimSpace(spec.GLBPath),
+		CoverPath:                strings.TrimSpace(spec.CoverPath),
+	})
+	return err
+}
+
 // CreateWorld registers a new custom 3D world template, persists worlds.json,
 // optionally creates 1 persistent public room if AutoCreatePersistentRoom is true, and broadcasts updates.
 func (s *Server) CreateWorld(wc WorldConfig) (WorldSnapshot, error) {

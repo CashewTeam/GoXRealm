@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "id": "spring_classroom",
+  "displayName": "春季教室 (演示)",
+  "usdzFileName": "SpringClassroom.usdz",
+  "glbFileName": "SpringClassroom.glb",
+  "shellFileName": "SpringClassroom.glb.shell",
+  "coverFileName": "SpringClassroom.cover.jpg",
+  "usdzSize": 14593504,
+  "usdzPlainSha256": "c5586a56e7eaea29dca75d403bf0c35af1b35622461e348edb7253e37033b75e",
+  "usdzBlobSha256": "69f28ae18c5137462d88beac1a4c66276f06d44ea94b8383bd21c03f48d3e7ac",
+  "glbSize": 13209672,
+  "glbPlainSha256": "e3154232f85f2cc367dad951f2fbc5e5d7c7f78493f0c888eb9dbb7bba81c46b",
+  "glbBlobSha256": "d389e17cabac0e23d697f152e88bd1938ade884c0fca7f69781e7c079a15ea70",
+  "shellSize": 2293868,
+  "images": [
+    {
+      "usdzEntry": "textures/VeneerLight.jpg",
+      "byteLength": 478118,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/VeneerNormal.jpg",
+      "byteLength": 449295,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/VeneerColor.jpg",
+      "byteLength": 446107,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/VeneerSurface.jpg",
+      "byteLength": 571902,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/SteelLight.jpg",
+      "byteLength": 511070,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/SteelNormal.jpg",
+      "byteLength": 3621,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/SteelColor.jpg",
+      "byteLength": 108435,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/SteelSurface.jpg",
+      "byteLength": 31983,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/FloorLight.jpg",
+      "byteLength": 599601,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/FloorNormal.jpg",
+      "byteLength": 680377,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/FloorColor.jpg",
+      "byteLength": 691351,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/FloorSurface.jpg",
+      "byteLength": 730090,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/ShellLight.jpg",
+      "byteLength": 385466,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/ShellNormal.jpg",
+      "byteLength": 97529,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/ShellColor.jpg",
+      "byteLength": 88297,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/ShellSurface.jpg",
+      "byteLength": 104799,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/JoineryLight.jpg",
+      "byteLength": 261350,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/JoineryNormal.jpg",
+      "byteLength": 99070,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/JoineryColor.jpg",
+      "byteLength": 334861,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/JoinerySurface.jpg",
+      "byteLength": 114348,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/FrameLight.jpg",
+      "byteLength": 533140,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/FrameNormal.jpg",
+      "byteLength": 29110,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/FrameColor.jpg",
+      "byteLength": 82457,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/FrameSurface.jpg",
+      "byteLength": 138783,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/CorridorLight.jpg",
+      "byteLength": 444120,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/CorridorNormal.jpg",
+      "byteLength": 20829,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/CorridorColor.jpg",
+      "byteLength": 133810,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/CorridorSurface.jpg",
+      "byteLength": 46221,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/GardenLight.jpg",
+      "byteLength": 251588,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/FixturesLight.jpg",
+      "byteLength": 399412,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/FixturesNormal.jpg",
+      "byteLength": 9187,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/FixturesColor.jpg",
+      "byteLength": 95873,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/FixturesSurface.jpg",
+      "byteLength": 36646,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/LessonsLight.jpg",
+      "byteLength": 155951,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/LessonsNormal.jpg",
+      "byteLength": 4065,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/LessonsColor.jpg",
+      "byteLength": 181657,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/LessonsSurface.jpg",
+      "byteLength": 12223,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/ExhibitsLight.jpg",
+      "byteLength": 269617,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/ExhibitsNormal.jpg",
+      "byteLength": 4008,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/ExhibitsColor.jpg",
+      "byteLength": 297643,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/ExhibitsSurface.jpg",
+      "byteLength": 30346,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/ShelvesLight.jpg",
+      "byteLength": 317278,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/ShelvesNormal.jpg",
+      "byteLength": 73300,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/ShelvesColor.jpg",
+      "byteLength": 126246,
+      "padBytes": 2
+    },
+    {
+      "usdzEntry": "textures/ShelvesSurface.jpg",
+      "byteLength": 141067,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/GlassTint.jpg",
+      "byteLength": 821,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/FittingsLight.jpg",
+      "byteLength": 162187,
+      "padBytes": 1
+    },
+    {
+      "usdzEntry": "textures/FittingsNormal.jpg",
+      "byteLength": 26844,
+      "padBytes": 0
+    },
+    {
+      "usdzEntry": "textures/FittingsColor.jpg",
+      "byteLength": 41957,
+      "padBytes": 3
+    },
+    {
+      "usdzEntry": "textures/FittingsSurface.jpg",
+      "byteLength": 61661,
+      "padBytes": 3
+    }
+  ]
+}

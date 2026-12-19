@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"vrmlanserver/src/server/builtinworlds"
 	"vrmlanserver/src/server/core"
 	"vrmlanserver/src/server/transport"
 )
@@ -45,6 +46,17 @@ func main() {
 			)
 		}
 	}()
+
+	builtinDir := builtinworlds.DefaultExtractRoot(cfg.WorldCacheDir)
+	if prepared, bErr := builtinworlds.RegisterAll(coreSrv, builtinDir, cfg.MaxPlayers); bErr != nil {
+		log.Printf("register built-in worlds warning: %v", bErr)
+	} else {
+		fmt.Printf("Built-in 3D worlds ready (%d):", len(prepared))
+		for _, w := range prepared {
+			fmt.Printf(" %s[%s]", w.DisplayName, w.WorldID)
+		}
+		fmt.Println()
+	}
 
 	gw := transport.NewServer(coreSrv)
 	ctx, cancel := context.WithCancel(context.Background())

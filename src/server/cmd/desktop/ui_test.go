@@ -73,8 +73,8 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 	}
 
 	snap = ctrl.Snapshot()
-	if snap.Status.OnlinePlayers != 2 || snap.Status.InRoomPlayers != 1 || snap.Status.SocialPlayers != 1 || len(snap.Rooms) != 1 || len(snap.Rooms[0].Players) != 1 || len(snap.SocialPlayers) != 1 {
-		t.Fatalf("expected 1 room player + 1 social player, got online=%d inRoom=%d social=%d rooms=%+v socialList=%+v",
+	if snap.Status.OnlinePlayers != 2 || snap.Status.InRoomPlayers != 1 || snap.Status.SocialPlayers != 1 || len(snap.Rooms) != 3 || len(snap.Rooms[0].Players) != 1 || len(snap.SocialPlayers) != 1 {
+		t.Fatalf("expected 1 room player + 1 social player + 3 built-in rooms, got online=%d inRoom=%d social=%d rooms=%+v socialList=%+v",
 			snap.Status.OnlinePlayers, snap.Status.InRoomPlayers, snap.Status.SocialPlayers, snap.Rooms, snap.SocialPlayers)
 	}
 
@@ -225,7 +225,14 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 	app.disableClipboard = true
 	app.disableDialogs = true
 	app.activeTab = 1
-	app.openEditRoomEditor(ctrl.Snapshot().Rooms[1])
+	var createdSnap core.RoomSnapshot
+	for _, rm := range ctrl.Snapshot().Rooms {
+		if rm.RoomID == created.RoomID {
+			createdSnap = rm
+			break
+		}
+	}
+	app.openEditRoomEditor(createdSnap)
 	if app.roomRotX != "-90" || app.roomRotY != "45" || app.roomRotZ != "0" {
 		t.Fatalf("expected editor rotation strings (-90,45,0), got (%q,%q,%q)", app.roomRotX, app.roomRotY, app.roomRotZ)
 	}
@@ -298,12 +305,12 @@ func TestDesktopStandaloneRoomManagementPersistenceAndUI(t *testing.T) {
 		t.Fatalf("restored desktop room mismatch: %+v", *found)
 	}
 
-	// Delete room and verify removal persists
+	// Delete room and verify removal persists (leaving Lobby #0 + 2 built-in world rooms)
 	if err := ctrl2.DeleteRoom(created.RoomID); err != nil {
 		t.Fatalf("DeleteRoom: %v", err)
 	}
-	if len(ctrl2.Snapshot().Rooms) != 1 {
-		t.Fatalf("expected only Lobby remaining after delete, got %+v", ctrl2.Snapshot().Rooms)
+	if len(ctrl2.Snapshot().Rooms) != 3 {
+		t.Fatalf("expected Lobby + 2 built-in world rooms remaining after delete, got %+v", ctrl2.Snapshot().Rooms)
 	}
 }
 
@@ -626,13 +633,13 @@ func TestDesktopServerWorldAndPrivateRoomUI(t *testing.T) {
 		t.Fatalf("expected copy feedback for %q, got %q", privInfo.InviteCode, app.copyFeedbackText)
 	}
 
-	// Delete custom world -> closes both rooms under it, leaving only xr_default + Lobby #0.
+	// Delete custom world -> closes both rooms under it, leaving built-in worlds (xr_default + 2 built-in 3D worlds) & their rooms.
 	if err := ctrl.DeleteWorld(worldSnap.WorldID); err != nil {
 		t.Fatalf("DeleteWorld: %v", err)
 	}
 	snapAfter := ctrl.Snapshot()
-	if len(snapAfter.Worlds) != 1 || snapAfter.Worlds[0].WorldID != protocol.BuiltInXRWorldID || len(snapAfter.Rooms) != 1 {
-		t.Fatalf("expected only xr_default and Lobby #0 after DeleteWorld, got worlds=%d rooms=%d",
+	if len(snapAfter.Worlds) != 3 || snapAfter.Worlds[0].WorldID != protocol.BuiltInXRWorldID || len(snapAfter.Rooms) != 3 {
+		t.Fatalf("expected 3 built-in worlds and 3 rooms after DeleteWorld, got worlds=%d rooms=%d",
 			len(snapAfter.Worlds), len(snapAfter.Rooms))
 	}
 }

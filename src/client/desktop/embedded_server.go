@@ -34,12 +34,14 @@ type EmbeddedServerStatus struct {
 
 // EmbeddedDemoWorldSpec describes an optional built-in USD demo world room registered on the embedded server.
 type EmbeddedDemoWorldSpec struct {
-	Name       string `json:"name"`
-	USDZPath   string `json:"usdzPath"`
-	GLBPath    string `json:"glbPath"`
-	CoverPath  string `json:"coverPath"`
-	MaxPlayers int    `json:"maxPlayers,omitempty"`
-	LayoutType int    `json:"layoutType,omitempty"`
+	WorldID     string `json:"worldId,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	USDZPath    string `json:"usdzPath"`
+	GLBPath     string `json:"glbPath"`
+	CoverPath   string `json:"coverPath"`
+	MaxPlayers  int    `json:"maxPlayers,omitempty"`
+	LayoutType  int    `json:"layoutType,omitempty"`
 }
 
 // LocalRoomCreateRequest extends protocol.RoomCreateRequest with local-only embedded server fields
@@ -112,7 +114,7 @@ type embeddedServerHost struct {
 	cacheDir     string
 	cfg          clientcore.EmbeddedServerConfig
 	extraPathsFn func() []string
-	demoWorld    *EmbeddedDemoWorldSpec
+	demoWorlds   []EmbeddedDemoWorldSpec
 
 	coreSrv      *servercore.Server
 	gw           *transport.Server
@@ -195,16 +197,14 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 	}
 
 	e.mu.Lock()
-	var demoSpec *EmbeddedDemoWorldSpec
-	if e.demoWorld != nil {
-		cp := *e.demoWorld
-		demoSpec = &cp
-	}
+	demoSpecs := append([]EmbeddedDemoWorldSpec(nil), e.demoWorlds...)
 	e.mu.Unlock()
-	if demoSpec != nil && demoSpec.USDZPath != "" {
-		if st, statErr := os.Stat(demoSpec.USDZPath); statErr == nil && !st.IsDir() {
-			if err := e.registerDemoWorld(coreSrv, *demoSpec, cfg.MaxPlayers); err != nil {
-				fmt.Fprintf(os.Stderr, "register embedded demo world failed: %v\n", err)
+	for _, demoSpec := range demoSpecs {
+		if demoSpec.USDZPath != "" {
+			if st, statErr := os.Stat(demoSpec.USDZPath); statErr == nil && !st.IsDir() {
+				if err := e.registerDemoWorld(coreSrv, demoSpec, cfg.MaxPlayers); err != nil {
+					fmt.Fprintf(os.Stderr, "register embedded demo world %q failed: %v\n", demoSpec.Name, err)
+				}
 			}
 		}
 	}
@@ -354,19 +354,32 @@ func (e *embeddedServerHost) Status() EmbeddedServerStatus {
 	return st
 }
 
-// SetDemoWorld saves the built-in demo world spec and registers it immediately if the embedded server is running.
+// SetDemoWorld saves a built-in demo world spec (upserting by WorldID or Name) and registers it immediately if running.
 func (e *embeddedServerHost) SetDemoWorld(spec EmbeddedDemoWorldSpec) (EmbeddedServerStatus, error) {
+	spec.WorldID = strings.TrimSpace(spec.WorldID)
 	spec.Name = strings.TrimSpace(spec.Name)
 	if spec.Name == "" {
 		spec.Name = "春季教室 (演示)"
 	}
+	spec.Description = strings.TrimSpace(spec.Description)
 	spec.USDZPath = strings.TrimSpace(spec.USDZPath)
 	spec.GLBPath = strings.TrimSpace(spec.GLBPath)
 	spec.CoverPath = strings.TrimSpace(spec.CoverPath)
 
 	e.mu.Lock()
-	cp := spec
-	e.demoWorld = &cp
+	replaced := false
+	for i := range e.demoWorlds {
+		sameID := spec.WorldID != "" && strings.EqualFold(e.demoWorlds[i].WorldID, spec.WorldID)
+		sameName := strings.EqualFold(e.demoWorlds[i].Name, spec.Name)
+		if sameID || sameName {
+			e.demoWorlds[i] = spec
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		e.demoWorlds = append(e.demoWorlds, spec)
+	}
 	running := e.running
 	coreSrv := e.coreSrv
 	maxPlayers := e.cfg.MaxPlayers
@@ -381,43 +394,20 @@ func (e *embeddedServerHost) SetDemoWorld(spec EmbeddedDemoWorldSpec) (EmbeddedS
 }
 
 func (e *embeddedServerHost) registerDemoWorld(coreSrv *servercore.Server, spec EmbeddedDemoWorldSpec, fallbackMaxPlayers int) error {
-	roomName := strings.TrimSpace(spec.Name)
-	if roomName == "" {
-		roomName = "春季教室 (演示)"
-	}
-	for _, r := range coreSrv.ListRooms() {
-		if r.WorldType == protocol.WorldTypeUSD && strings.EqualFold(strings.TrimSpace(r.Name), roomName) {
-			if !r.IsBuiltInDemo {
-				coreSrv.MarkRoomBuiltInDemo(r.RoomID, true)
-			}
-			return nil
-		}
-	}
-	preferredWID := protocol.BuiltInDemoWorldID
-	if existing, exists := coreSrv.GetWorldSnapshot(preferredWID); exists {
-		if strings.EqualFold(strings.TrimSpace(existing.Name), roomName) {
-			return nil
-		}
-		preferredWID = ""
-	}
 	maxP := spec.MaxPlayers
 	if maxP <= 0 {
 		maxP = fallbackMaxPlayers
 	}
-	_, err := coreSrv.CreateWorld(servercore.WorldConfig{
-		WorldID:                  preferredWID,
-		Name:                     roomName,
-		Description:              "内置演示世界（支持 PICO 与 Godot 端体验）",
-		WorldType:                protocol.WorldTypeUSD,
-		IsBuiltInDemo:            true,
-		AutoCreatePersistentRoom: true,
-		DefaultMaxPlayers:        maxP,
-		DefaultLayoutType:        protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
-		USDZPath:                 spec.USDZPath,
-		GLBPath:                  spec.GLBPath,
-		CoverPath:                spec.CoverPath,
+	return coreSrv.EnsureBuiltInDemoWorld(servercore.BuiltInDemoWorldSpec{
+		WorldID:           spec.WorldID,
+		Name:              spec.Name,
+		Description:       spec.Description,
+		USDZPath:          spec.USDZPath,
+		GLBPath:           spec.GLBPath,
+		CoverPath:         spec.CoverPath,
+		DefaultMaxPlayers: maxP,
+		DefaultLayoutType: protocol.NormalizeRoomLayout(protocol.RoomLayoutType(spec.LayoutType)),
 	})
-	return err
 }
 
 func (e *embeddedServerHost) ListLocalWorlds() ([]servercore.WorldSnapshot, error) {
