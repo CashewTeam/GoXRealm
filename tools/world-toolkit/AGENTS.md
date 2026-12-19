@@ -32,9 +32,9 @@ python scripts/check_env.py --json
 ### Step 3 — 地图制作或源文件预处理（按输入形态分支）
 详细决策树见 `docs/03-authoring-and-convert.md`，世界尺寸与坐标规范见 `docs/02-world-spec.md`：
 - **用户已有 `.usdz/.usd/.bundle/.glb`**：直接进入 Step 4。
-- **用户提供 `.blend/.fbx/.obj`**：优先确认单位为米（1 unit = 1m）、Y-Up、**所有网格物体（Mesh / Node）与贴图均使用英文命名**、**场景面数推荐 ≤ 5 万面（不建议超过 10 万面）**、出生区 `(0, 0, 0)` 附近地面高度在 `Y = 0` 且半径 `2m~3.5m` 内无遮挡碰撞；同时**建议对静态场景进行光影烘焙（光照/阴影/GI/AO）提升视觉效果，并将无透明通道贴图采用 `JPG 4:4:4`（`subsampling=0, quality=88..92`）压缩以减小世界模型大小**（透明贴图与敏感法线贴图保留 PNG），然后可直接交由 `build_world.py`（自动调用 `blender_export_world.py`）处理。
+- **用户提供 `.blend/.fbx/.obj`**：优先确认单位为米（1 unit = 1m）、Y-Up、**所有网格物体（Mesh / Node）与贴图均使用英文命名**、**场景面数推荐 ≤ 5 万面（不建议超过 10 万面）**、出生区 `(0, 0, 0)` 附近地面高度在 `Y = 0` 且半径 `2m~3.5m` 内无遮挡碰撞；同时**建议对静态场景进行光影烘焙（光照/阴影/GI/AO）并将已烘焙光影的同材质静态网格尽量合并以减少 DrawCall，无透明通道贴图采用 `JPG 4:4:4`（`subsampling=0, quality=88..92`）压缩以减小世界模型大小**（透明贴图与敏感法线贴图保留 PNG），再交由 `build_world.py` 编译为启用 **ASTC 硬件纹理压缩** 的 `.bundle`（显存与带宽直降 4~6 倍）及同名 `.glb`。
 - **用户希望 AI 从零创作地图**：
-  - 可用 **Blender MCP** 或编写 headless Blender Python 脚本在 Blender 中建模/摆场、**执行 Cycles 静态光影烘焙并以 `JPG 4:4:4` 压缩不透明贴图**后保存 `.blend` 或导出 `.glb` + `.usdz`；
+  - 可用 **Blender MCP** 或编写 headless Blender Python 脚本在 Blender 中建模/摆场、**执行 Cycles 静态光影烘焙、按材质合并静态网格减少 DrawCall 并以 `JPG 4:4:4` 压缩不透明贴图**后保存 `.blend` 或导出 `.glb` + `.usdz`；
   - 也可使用 `pico-cli editor start` / `pico-cli editor bootstrap` 接入 PICO Spatial Editor 制作空间场景，再执行 `build_world.py`。
 
 ### Step 4 — 一键构建双端地图产物
@@ -68,5 +68,8 @@ python scripts/usdz_to_glb.py <input.usdz> <output.glb> --max-tex 2048
 1. **双端命名绑定**：服务端自动发现 Godot 配套模型的规则是**同目录、同名不同后缀**（如 `Cafe.bundle` 自动匹配 `Cafe.glb`）。请保持主文件与 `.glb` 位于同一目录且文件名主干一致。
 2. **英文（ASCII）命名要求（网格物体、贴图与文件名）**：场景内的**所有网格物体（Mesh / Object / Node / Prim）、材质名与贴图文件名/资源名必须使用英文**（仅限 ASCII 字母、数字、下划线 `_`），严禁使用中文或特殊符号，避免 USD / `spatialbundle` / glTF 解析异常或贴图丢失；最终地图主文件名也应使用英文（如 `SunsetCafe.bundle`、`SunsetCafe.glb`），便于 PICO 主场景名解析与跨平台同步。
 3. **ShaderGraph 必须编 `.bundle`**：若 `inspect_world.py` 报 `shader_graph_materials > 0`，PICO 端直接加载 `.usdz` 会丢失材质，必须编译为 `.bundle`。
-4. **光影烘焙与 JPG 4:4:4 贴图减重建议**：为兼顾移动端一体机帧率与高品质画面，建议在 DCC/Blender 阶段**将静态光影（GI、软阴影、AO）烘焙进贴图**；所有不含 Alpha 透明通道的颜色/烘焙/LDR 天空贴图**推荐使用 `JPG 4:4:4`（无色度子采样，如 Pillow `subsampling=0, quality=88..92`）压缩替代无损 PNG**，既保留锐利色彩细节又可将世界模型体积缩减 `60% ~ 85%`（带 Alpha 通道的透明贴图及易出断层的法线贴图保留 PNG）。
+4. **光影烘焙、网格合并、ASTC `.bundle` 与 JPG 4:4:4 建议**：
+   - 为兼顾移动端一体机帧率与高品质画面，建议在 DCC/Blender 阶段**将静态光影（GI、软阴影、AO）烘焙进贴图**，并**把已烘焙光影且共用材质的静态网格尽量合并以减少 DrawCall**（超大型室外场景按建筑区块分块合并）；
+   - PICO 端强烈推荐通过 `build_world.py` / `usd_to_bundle.py` **打包为 `.bundle` 并启用 ASTC 硬件纹理压缩**（默认开启 `--compress-textures`，请勿禁用），可将运行时显存占用与纹理采样带宽直接降低 **4~6 倍**；
+   - 所有不含 Alpha 透明通道的颜色/烘焙/LDR 天空贴图在源资产与 `.glb` 中**推荐使用 `JPG 4:4:4`（无色度子采样，如 Pillow `subsampling=0, quality=88..92`）压缩替代无损 PNG**，既保留锐利色彩细节又可将模型体积缩减 `60% ~ 85%`（带 Alpha 通道的透明贴图及易出断层的法线贴图保留 PNG）。
 5. **切勿直接修改独立服务端 Go 源码来内嵌转换器**：所有格式转换、材质烘焙与环境安装均保持在 `world-toolkit/` 中独立演进。

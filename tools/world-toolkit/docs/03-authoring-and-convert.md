@@ -21,9 +21,9 @@
 
 ### 路径 A：Blender 建模 / 组装（最通用、双端效果最可控）
 适用于“根据文字描述搭建室内场景”“整合 Sketchfab/PolyHaven/自有 FBX 资产拼地图”：
-1. **方式 1（有 Blender MCP 时）**：直接通过 Blender MCP 建模、摆放家具、设置 PBR 材质与灯光（**所有网格物体、材质与贴图必须使用英文命名**）、把地面放在 `Z = 0`（Blender Z-Up，导出 GLB/USDZ 时会自动转为 Y-Up）、原点周围留出 `2.5m` 半径活动区，建议用 Cycles 将静态光照/阴影/GI/AO 烘焙进贴图并将无透明贴图导出为 **JPG 4:4:4**，保存 `.blend`。
-2. **方式 2（无 MCP 时）**：编写一段独立 Blender Python 脚本并用 `blender --background --python make_map.py` 生成（含光照烘焙与 `JPG 4:4:4` 贴图压缩的）`.blend`。
-3. 调用统一构建入口：
+1. **方式 1（有 Blender MCP 时）**：直接通过 Blender MCP 建模、摆放家具、设置 PBR 材质与灯光（**所有网格物体、材质与贴图必须使用英文命名**）、把地面放在 `Z = 0`（Blender Z-Up，导出 GLB/USDZ 时会自动转为 Y-Up）、原点周围留出 `2.5m` 半径活动区，建议用 Cycles 将静态光照/阴影/GI/AO 烘焙进贴图、**将已烘焙光影且共享材质的静态网格尽量合并以减少 DrawCall**，并将无透明贴图导出为 **JPG 4:4:4**，保存 `.blend`。
+2. **方式 2（无 MCP 时）**：编写一段独立 Blender Python 脚本并用 `blender --background --python make_map.py` 生成（含光照烘焙、静态网格合并与 `JPG 4:4:4` 贴图压缩的）`.blend`。
+3. 调用统一构建入口（默认自动编译为启用 **ASTC 硬件纹理压缩** 的 `.bundle` + 同名 `.glb`）：
    ```bash
    python scripts/build_world.py MyMap.blend --out-dir ./out/MyMap --name MyMap --json
    ```
@@ -45,8 +45,12 @@
 - **命名规范（英文）**：导出或建模时确保场景内的**所有网格物体（Mesh / Object / Node）、材质与贴图文件均使用英文命名**（仅含 ASCII 字母、数字、下划线），避免中文命名导致转换、打包或跨端贴图引用失败。
 - **场景面数预算**：**推荐控制在 5 万面（50,000 三角面）以内，不建议超过 10 万面（100,000 三角面）**；如导入的高模超限，可在 Blender 中对装饰件添加 `Decimate`（精简修改器）或减面后再导出。
 - **贴图分辨率**：默认 `--max-tex 2048`（桌面与 PCVR 清晰度平衡）；低显存 / 追求更快进房加载可用 `--max-tex 1024`。
-- **光影烘焙（提升视觉效果，强烈推荐）**：建议在 Blender Cycles 或 DCC 工具中将静态光照、软阴影、全局光照（GI）与环境光遮蔽（AO）烘焙到贴图中（合并进 BaseColor 或使用 `UV1` Lightmap）。相比仅靠客户端实时光源，烘焙光影能在不增加 PICO 一体机实时渲染负担的前提下大幅提升空间立体感与视觉真实度。
-- **贴图压缩（推荐 JPG 4:4:4，减少世界模型大小）**：
+- **光影烘焙与网格合并（提升视觉与帧率，强烈推荐）**：
+  - 建议在 Blender Cycles 或 DCC 工具中将静态光照、软阴影、全局光照（GI）与环境光遮蔽（AO）烘焙到贴图中（合并进 BaseColor 或使用 `UV1` Lightmap）。
+  - **已烘焙光影的材质请尽量合并静态网格减少 DrawCall**：在 Blender 中把共用同一烘焙材质/图集的静态物件合并为更少的网格（超大型室外场景按建筑区块适度分块合并），可大幅降低 PICO 端 DrawCall 与 CPU/GPU 渲染开销。
+- **PICO 端优先打包 `.bundle` 并启用 ASTC 硬件纹理压缩**：
+  - `build_world.py` / `usd_to_bundle.py` 编译 `.bundle` 时默认启用 `spatialbundle --compress-textures`（ASTC 硬件纹理压缩，请勿关闭）。相比直接加载 `.usdz`（解压为 RGBA8888），**显存占用与纹理采样带宽可直接降低 4~6 倍**，是提升 PICO 一体机大场景帧率最关键的手段之一。
+- **源贴图与 `.glb` 压缩（推荐 JPG 4:4:4，减少世界模型大小）**：
   - 对所有**无 Alpha 透明通道**的颜色贴图、烘焙光影贴图与 LDR 天空球贴图，推荐使用 **JPG 4:4:4**（无色度抽样，如 Pillow `format="JPEG", quality=88..92, subsampling=0, optimize=True`）替代无损 PNG。
   - `JPG 4:4:4` 可避免普通 `4:2:0` JPEG 的色块边缘发糊与溢色，同时通常能将 `.usdz` / `.bundle` / `.glb` 地图体积减少 **`60% ~ 85%`**，大幅缩短客户端下载耗时（注：带 Alpha 透明度的镂空/贴花贴图必须保留 PNG；法线/粗糙度贴图若出现有损断层也建议保留 PNG，详见 `scripts/pack_demo_world.py` 示例）。
 - **保留原始 `.usdz` 便于后续再微调**：加上 `--keep-source`。

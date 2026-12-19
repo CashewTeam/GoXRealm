@@ -11,7 +11,7 @@ description: GoXRealm 3D 世界地图制作、格式转换（USD/USDZ/FBX/OBJ/Bl
 1. **先读总协议**：遵循同目录 [AGENTS.md](AGENTS.md) 的 5 步执行协议。
 2. **环境体检**：首先运行 `python scripts/check_env.py --json`，根据返回结果决定是否需要安装依赖。
 3. **按需装环境**：参考 [docs/01-env-setup.md](docs/01-env-setup.md)，使用 `scripts/setup_env.ps1`（Windows）或 `scripts/setup_env.sh`（macOS/Linux）安装独立 Python `.venv`（`usd-core`、`numpy`、`Pillow`）与官方 `@picoxr/pico-cli` / PICO Spatial Editor。
-4. **规范与制作**：制作新地图或检查现有模型时，核对 [docs/02-world-spec.md](docs/02-world-spec.md)（米制单位、Y-Up、网格物体与贴图必须使用英文命名、原点出生区、推荐面数 ≤ 5 万面 / 不建议超 10 万面、**建议烘焙静态光影（GI/阴影/AO）提升视觉效果**、**无透明通道贴图推荐使用 `JPG 4:4:4`（`subsampling=0`）压缩以减小世界模型体积**、2 GiB 限制、`rooms.json` 结构）和 [docs/03-authoring-and-convert.md](docs/03-authoring-and-convert.md)。
+4. **规范与制作**：制作新地图或检查现有模型时，核对 [docs/02-world-spec.md](docs/02-world-spec.md)（米制单位、Y-Up、网格物体与贴图必须使用英文命名、原点出生区、推荐面数 ≤ 5 万面 / 不建议超 10 万面、**建议烘焙静态光影（GI/阴影/AO）并将已烘焙光影的同材质静态网格尽量合并以减少 DrawCall**、**PICO 端强烈推荐打包成 `.bundle` 并启用 ASTC 硬件纹理压缩（显存与带宽直降 4~6 倍）**、**无透明通道贴图推荐使用 `JPG 4:4:4`（`subsampling=0`）压缩以减小世界模型体积**、2 GiB 限制、`rooms.json` 结构）和 [docs/03-authoring-and-convert.md](docs/03-authoring-and-convert.md)。
 5. **一键构建与质检**：
    - 构建：`python scripts/build_world.py <input> --out-dir <out> --name <Name> --json`
    - 质检：`python scripts/inspect_world.py <output_primary> --json`

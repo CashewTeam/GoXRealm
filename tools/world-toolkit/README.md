@@ -45,9 +45,10 @@ python scripts/inspect_world.py "D:\Worlds\MyScene\MyScene.bundle"
 
 ---
 
-## 贴图与画质最佳实践摘要
-- **建议烘焙静态光影（Baked Lighting）**：在 Blender / DCC 阶段将静态光照、软阴影、全局光照（GI）与环境光遮蔽（AO）烘焙到贴图中，无需增加 PICO 一体机实时渲染负担即可显著提升双端视觉层次感与真实度。
-- **推荐使用 `JPG 4:4:4` 贴图压缩**：对不含 Alpha 透明通道的颜色贴图、烘焙贴图与 LDR 天空贴图，推荐使用 **`JPG 4:4:4`**（无色度抽样，例如 Pillow `format="JPEG", quality=88..92, subsampling=0`）替代无损 PNG——既能避免普通 `4:2:0` JPEG 的彩边发糊，又能将 `.usdz` / `.bundle` / `.glb` 世界模型大小缩减 **`60% ~ 85%`**（含透明通道贴图与敏感法线贴图请保留 PNG）。
+## 贴图、打包与性能最佳实践摘要
+- **PICO 端优先打包 `.bundle` 并启用 ASTC 硬件纹理压缩**：使用 `build_world.py` / `usd_to_bundle.py` 编译 `.bundle`（默认开启 `spatialbundle --compress-textures` ASTC 压缩），相比直接加载 `.usdz`，可将运行时**显存占用与纹理带宽直接降低 4~6 倍**，显著提升大场景帧率。
+- **建议烘焙静态光影并合并网格减少 DrawCall**：在 Blender / DCC 阶段将静态光照、软阴影、全局光照（GI）与环境光遮蔽（AO）烘焙到贴图中，同时**将已烘焙光影且共享材质的静态网格尽量合并以减少 DrawCall**（超大型室外地图按建筑区块分块合并），无需增加实时渲染负担即可兼顾高画质与高帧率。
+- **推荐使用 `JPG 4:4:4` 压缩源贴图与 `.glb`**：对不含 Alpha 透明通道的颜色贴图、烘焙贴图与 LDR 天空贴图，推荐使用 **`JPG 4:4:4`**（无色度抽样，例如 Pillow `format="JPEG", quality=88..92, subsampling=0`）替代无损 PNG——既能避免普通 `4:2:0` JPEG 的彩边发糊，又能将世界模型下载体积缩减 **`60% ~ 85%`**（含透明通道贴图与敏感法线贴图请保留 PNG）。
 
 ---
 

@@ -10,7 +10,7 @@ GoXRealm 服务端支持以下 3D 世界文件格式（纯加载，不做运行�
 
 | 文件后缀 | 适用客户端 | 说明 |
 |---|---|---|
-| `.bundle` | **PICO 端（强烈推荐）** | PICO Spatial Editor / `spatialbundle` 预编译产物，完整支持 MaterialX / `SHADER_GRAPH` 材质与纹理压缩 |
+| `.bundle` | **PICO 端（强烈推荐）** | PICO Spatial Editor / `spatialbundle` 预编译产物，支持 MaterialX / `SHADER_GRAPH` 及 **ASTC 硬件纹理压缩（显存与采样带宽直降 4~6 倍）** |
 | `.usdz` / `.usd` / `.usdc` / `.usda` | **PICO 端（标准 PBR）** | 仅含标准 `UsdPreviewSurface` 材质的 USDZ 可被 PICO 直接加载；若包含 `SHADER_GRAPH` 则必须编译为 `.bundle` |
 | `.glb` / `.gltf` | **Godot 端（桌面 & PCVR）** | Godot 端优先下载房间关联的 `worldGlbHash`（`.glb`）；服务端也可在仅用 Godot 端时直接将 `.glb` 选作主世界文件 |
 
@@ -49,10 +49,14 @@ D:\Worlds\SunsetCafe\
 - **场景面数（三角面预算）**：**推荐控制在 5 万面（50,000 三角面）以内，不建议超过 10 万面（100,000 三角面）**。过高面数会导致 PICO 一体机掉帧，并显著增加 Godot 端 Jolt 静态碰撞网格的生成耗时与内存占用（`inspect_world.py` 会自动统计 GLB 三角面数并在超限时告警）。
 - **命名规范（网格物体与贴图必须使用英文）**：场景内所有的**网格物体（Mesh / Object / Node / Prim）名称、材质名以及贴图文件名/贴图资源名**必须使用**英文（仅限 ASCII 字母、数字、下划线 `_`）**，严禁包含中文、全角字符或特殊符号，避免 USD / `spatialbundle` / glTF 解析报错、贴图路径丢失或天空球/材质关键词识别失效。
 - **贴图分辨率**：推荐 `--max-tex 2048`（移动端/轻量化场景可用 `--max-tex 1024`），避免单张 8K 无压缩 PNG 导致显存暴涨。
-- **光影烘焙建议（Baked Lighting，强烈推荐）**：
+- **光影烘焙与静态网格合并建议（Baked Lighting + DrawCall 优化，强烈推荐）**：
   - 在导出 `.glb` / `.usdz` 前，强烈建议在 Blender（Cycles Bake）或其他 DCC 工具中将静态场景的**直接光照、软阴影、全局光照（GI / 间接反弹光）与环境光遮蔽（AO）提前烘焙进贴图**（可合并烘焙至 BaseColor / Albedo 贴图，或使用 `UV1` 独立 Lightmap 光照贴图）。
-  - **收益**：PICO 一体机受限于移动端算力与功耗，运行时不宜开启高开销实时全局光照与多光源软阴影；烘焙光影可在**零运行时额外光照开销**下显著增强空间纵深、角落接触阴影与画面质感，并让 PICO 端与 Godot 端的视觉表现高度一致。
-- **贴图压缩建议（推荐使用 JPG 4:4:4，大幅减小世界模型大小）**：
+  - **按材质合并静态网格以减少 DrawCall**：完成光影烘焙后，尽量把**使用相同烘焙材质（或合图图集）的静态建筑、墙体、地面与固定家具合并网格**（如 Blender 按材质 `Join`），避免几百个零碎物体产生过多 DrawCall 拖累 PICO 一体机 CPU/GPU 帧率（若是 100m 级超大型室外校园，建议按建筑/区域分块合并，兼顾低 DrawCall 与共享空间盒外裁剪效率）。
+  - **收益**：PICO 一体机受限于移动端算力与功耗，运行时不宜开启高开销实时全局光照与多光源软阴影；烘焙光影 + 网格合并可在**零运行时额外光照开销**下显著增强空间纵深、角落接触阴影与帧率表现，并让 PICO 端与 Godot 端的视觉表现高度一致。
+- **PICO 端强烈推荐打包为 `.bundle` 并启用 ASTC 硬件纹理压缩**：
+  - 原生 `.usdz` 中的 PNG/JPG 贴图在运行时会被解压为未压缩 RGBA8888 上传 GPU，多贴图场景极易吃满移动 GPU 显存与采样带宽；
+  - 使用 `build_world.py` / `usd_to_bundle.py` 打包为 `.bundle` 时默认会自动传入 `spatialbundle --compress-textures` 启用 **ASTC 硬件纹理压缩**（请勿添加 `--no-compress-textures`），可将运行时的**显存占用与纹理带宽直接降低 4~6 倍**，大幅缓解掉帧与过热降频。
+- **源文件与 Godot `.glb` 贴图压缩建议（推荐使用 JPG 4:4:4，大幅减小世界模型大小）**：
   - 对于**不含 Alpha 透明通道**的不透明颜色贴图（BaseColor / Albedo、烘焙光影合成贴图、独立 Lightmap、LDR 天空球贴图等），**推荐使用 `JPG 4:4:4`（无色度子采样 / No Chroma Subsampling）压缩替代无损 PNG**——例如在 Python Pillow 中使用 `rgb.save(buf, format="JPEG", quality=88, subsampling=0, optimize=True)`（品质建议 `88 ~ 92`），或在图像/DCC 软件导出 JPEG 时选择 `4:4:4`（`1x1, 1x1, 1x1` 采样，参考 `scripts/pack_demo_world.py`）。
   - **为什么选 `JPG 4:4:4`**：相比常规默认 `4:2:0` JPEG，`4:4:4` 完整保留全分辨率色度信息，可避免文字标牌、锐利色块边界与烘焙光影交界处出现彩边或色度溢色（Chroma Bleeding）；同时相比 2K 无损 PNG，通常可将贴图与最终 `.usdz` / `.bundle` / `.glb` 世界文件体积**缩减 `60% ~ 85%`**，显著加快局域网/远程首次进房下载与加载速度。
   - **通道与格式例外**：
