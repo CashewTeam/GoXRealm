@@ -35,6 +35,7 @@ type ClientListener interface {
 	OnPlayerRoleUpdated(eventJSON string)
 	OnChat(chatJSON string)
 	OnPlayerStatus(eventJSON string)
+	OnBrowserState(stateJSON string)
 	OnServerError(code string, message string)
 }
 
@@ -165,6 +166,15 @@ func NewMobileClient() *MobileClient {
 			}
 			if b, err := json.Marshal(ev); err == nil {
 				l.OnPlayerStatus(string(b))
+			}
+		},
+		OnBrowserState: func(ev protocol.BrowserStateData) {
+			l := m.getListener()
+			if l == nil {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				l.OnBrowserState(string(b))
 			}
 		},
 		OnServerError: func(ev protocol.ErrorData) {
@@ -504,6 +514,15 @@ func (m *MobileClient) SendVMCRaw(oscBundle []byte) error {
 // SendPlayerStatus broadcasts an ephemeral player status (such as "thinking" or "" to clear).
 func (m *MobileClient) SendPlayerStatus(status, text string, ttlMs int64) error {
 	return m.core.SendPlayerStatus(status, text, ttlMs)
+}
+
+// SendBrowserControl decodes a BrowserControlRequest JSON payload and sends it to the active room.
+func (m *MobileClient) SendBrowserControl(reqJSON string) error {
+	var req protocol.BrowserControlRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return err
+	}
+	return m.core.SendBrowserControl(req)
 }
 
 // PollRemoteStates returns all remote Transform and right-handed HumanoidPoseFrame updates

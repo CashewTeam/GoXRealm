@@ -85,6 +85,7 @@ func (l *testHubListener) OnXRWorldSync(string)         {}
 func (l *testHubListener) OnPlayerRoleUpdated(string)   {}
 func (l *testHubListener) OnChat(string)                {}
 func (l *testHubListener) OnPlayerStatus(string)        {}
+func (l *testHubListener) OnBrowserState(string)        {}
 func (l *testHubListener) OnServerError(string, string) {}
 func (l *testHubListener) OnDisconnected(string)        {}
 

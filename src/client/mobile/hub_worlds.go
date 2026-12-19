@@ -451,6 +451,9 @@ func (h *MobileHub) JoinRoomByInviteCodeJSON(serverID string, inviteCode string,
 			"players":        switched.Players,
 			"encrypted":      t.cl.IsEncrypted(),
 		}
+		if switched.Browser != nil {
+			payload["browser"] = switched.Browser
+		}
 		raw, _ := json.Marshal(payload)
 		h.emitConnectionsChanged()
 		if l := h.getListener(); l != nil {

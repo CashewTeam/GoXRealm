@@ -2,9 +2,13 @@ package core
 
 import (
 	"errors"
+	"math"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
@@ -17,6 +21,8 @@ var (
 	ErrSeatOccupied             = errors.New("seat is already occupied")
 	ErrInvalidSeat              = errors.New("invalid seat index")
 	ErrBuiltInDemoRoomProtected = errors.New("内置演示世界房间不可删除")
+	ErrInvalidBrowserURL        = errors.New("invalid browser url: only http:// and https:// are allowed")
+	ErrInvalidBrowserAction     = errors.New("invalid browser control action")
 )
 
 // Room manages a set of players sharing state, seat assignments, VMC poses, chat, voice, and an E2E room key.
@@ -71,6 +77,7 @@ type Room struct {
 	pendingResetReceived   map[int]bool
 	pendingResetMeshes     map[string]protocol.XRMeshChunkData
 	worldSyncMu            sync.Mutex // serializes XR mesh mutations, snapshots, and outbound batch ordering
+	browserState           protocol.BrowserStateData
 	players                map[uint32]*Player
 	seats                  map[int]uint32 // 1-based SeatIndex -> PlayerID
 }
@@ -96,9 +103,10 @@ func newRoomWithRadius(id uint32, name string, maxPlayers int, layoutType protoc
 		layoutType:  protocol.NormalizeRoomLayout(layoutType),
 		roundRadius: protocol.NormalizeRoundRadius(roundRadius),
 		worldType:   protocol.NormalizeRoomWorldType(worldType),
-		xrMeshes:    make(map[string]protocol.XRMeshChunkData),
-		players:     make(map[uint32]*Player),
-		seats:       make(map[int]uint32),
+		xrMeshes:     make(map[string]protocol.XRMeshChunkData),
+		browserState: protocol.BrowserStateData{RoomID: id},
+		players:      make(map[uint32]*Player),
+		seats:        make(map[int]uint32),
 	}
 }
 
@@ -150,13 +158,20 @@ func (r *Room) Add(p *Player) ([]protocol.PlayerState, int, protocol.Transform, 
 }
 
 func (r *Room) Remove(playerID uint32) (*Player, bool) {
-	p, ok, _ := r.RemoveAndCheckWorldOwner(playerID)
+	p, ok, _, _ := r.RemovePlayerWithEvents(playerID)
 	return p, ok
 }
 
 // RemoveAndCheckWorldOwner removes playerID and, if they were the active XR world owner,
 // clears the owner fields while preserving the room's worldType and last xrPlanes snapshot.
 func (r *Room) RemoveAndCheckWorldOwner(playerID uint32) (*Player, bool, *protocol.RoomWorldUpdatedData) {
+	p, ok, worldEv, _ := r.RemovePlayerWithEvents(playerID)
+	return p, ok, worldEv
+}
+
+// RemovePlayerWithEvents removes playerID, updates XR world owner and shared browser controller state,
+// resets the room browser when the room becomes empty, and returns any state updates to broadcast to remaining peers.
+func (r *Room) RemovePlayerWithEvents(playerID uint32) (*Player, bool, *protocol.RoomWorldUpdatedData, *protocol.BrowserStateData) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p, ok := r.players[playerID]
@@ -174,7 +189,348 @@ func (r *Room) RemoveAndCheckWorldOwner(playerID uint32) (*Player, bool, *protoc
 		ev := r.worldStateEventLocked(nil)
 		worldEv = &ev
 	}
-	return p, ok, worldEv
+	var browserEv *protocol.BrowserStateData
+	if len(r.players) == 0 {
+		nextRev := r.browserState.Revision
+		if r.browserState.Active || r.browserState.ControllerPlayerID != 0 {
+			nextRev++
+		}
+		r.browserState = protocol.BrowserStateData{
+			RoomID:   r.ID,
+			Active:   false,
+			Revision: nextRev,
+		}
+	} else if r.browserState.ControllerPlayerID == playerID {
+		nowMs := time.Now().UnixMilli()
+		r.projectBrowserPositionLocked(nowMs)
+		r.browserState.RoomID = r.ID
+		r.browserState.ControllerPlayerID = 0
+		r.browserState.ControllerName = ""
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		if r.browserState.Active {
+			ev := r.browserState
+			browserEv = &ev
+		}
+	}
+	return p, ok, worldEv, browserEv
+}
+
+// BrowserStateSnapshot returns a copy of the room's active browser state, or nil when inactive.
+func (r *Room) BrowserStateSnapshot() *protocol.BrowserStateData {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.browserState.Active {
+		return nil
+	}
+	cp := r.browserState
+	cp.RoomID = r.ID
+	return &cp
+}
+
+// ResetBrowserState clears the room's shared browser state.
+func (r *Room) ResetBrowserState() {
+	r.mu.Lock()
+	r.browserState = protocol.BrowserStateData{
+		RoomID:   r.ID,
+		Active:   false,
+		Revision: r.browserState.Revision + 1,
+	}
+	r.mu.Unlock()
+}
+
+func (r *Room) projectBrowserPositionLocked(nowMs int64) {
+	if !r.browserState.Active || r.browserState.IsLive || !r.browserState.Playing {
+		return
+	}
+	if r.browserState.ServerTimeMs <= 0 || nowMs <= r.browserState.ServerTimeMs {
+		return
+	}
+	rate := r.browserState.PlaybackRate
+	if rate <= 0 {
+		rate = 1.0
+	}
+	nextPos := r.browserState.PositionSec + (float64(nowMs-r.browserState.ServerTimeMs)/1000.0)*rate
+	if r.browserState.DurationSec > 0 && nextPos > r.browserState.DurationSec {
+		nextPos = r.browserState.DurationSec
+	}
+	if nextPos < 0 {
+		nextPos = 0
+	}
+	r.browserState.PositionSec = nextPos
+}
+
+func sanitizeBrowserURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return "", false
+		}
+	}
+	if len(s) > protocol.MaxBrowserURLLen {
+		cut := protocol.MaxBrowserURLLen
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	parsed, err := url.Parse(s)
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func sanitizeBrowserTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if runes := []rune(s); len(runes) > protocol.MaxBrowserTitleRunes {
+		return string(runes[:protocol.MaxBrowserTitleRunes])
+	}
+	return s
+}
+
+func sanitizeNonNegFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func sanitizePlaybackRate(v float64, fallback float64) float64 {
+	if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 && v <= 16 {
+		return v
+	}
+	if !math.IsNaN(fallback) && !math.IsInf(fallback, 0) && fallback > 0 && fallback <= 16 {
+		return fallback
+	}
+	return 1.0
+}
+
+// ApplyBrowserControl applies a member's shared browser control action against the room's authoritative state.
+// Returns (nextState, shouldBroadcast, err).
+func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRequest) (protocol.BrowserStateData, bool, error) {
+	if player == nil {
+		return protocol.BrowserStateData{}, false, errors.New("player is nil")
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	nowMs := time.Now().UnixMilli()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.browserState.RoomID = r.ID
+
+	switch action {
+	case protocol.BrowserActionTakeControl:
+		if strings.TrimSpace(req.URL) != "" {
+			cleanURL, ok := sanitizeBrowserURL(req.URL)
+			if !ok {
+				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
+			}
+			r.browserState.Active = true
+			r.browserState.URL = cleanURL
+			if title := sanitizeBrowserTitle(req.Title); title != "" {
+				r.browserState.Title = title
+			}
+			if req.HasVideo || req.IsLive {
+				r.browserState.HasVideo = true
+				r.browserState.IsLive = req.IsLive
+				r.browserState.Playing = req.Playing
+				if req.IsLive {
+					r.browserState.PositionSec = 0
+					r.browserState.DurationSec = 0
+					r.browserState.PlaybackRate = 1.0
+				} else {
+					r.browserState.PositionSec = sanitizeNonNegFloat(req.PositionSec)
+					r.browserState.DurationSec = sanitizeNonNegFloat(req.DurationSec)
+					r.browserState.PlaybackRate = sanitizePlaybackRate(req.PlaybackRate, 1.0)
+				}
+			}
+		} else {
+			r.projectBrowserPositionLocked(nowMs)
+		}
+		r.browserState.ControllerPlayerID = player.ID
+		r.browserState.ControllerName = player.Name
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		return r.browserState, true, nil
+
+	case protocol.BrowserActionReleaseControl:
+		if r.browserState.ControllerPlayerID != player.ID {
+			return r.browserState, false, nil
+		}
+		r.projectBrowserPositionLocked(nowMs)
+		r.browserState.ControllerPlayerID = 0
+		r.browserState.ControllerName = ""
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		return r.browserState, true, nil
+
+	case protocol.BrowserActionNavigate:
+		cleanURL, ok := sanitizeBrowserURL(req.URL)
+		if !ok {
+			return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
+		}
+		r.browserState.Active = true
+		r.browserState.ControllerPlayerID = player.ID
+		r.browserState.ControllerName = player.Name
+		r.browserState.URL = cleanURL
+		r.browserState.Title = sanitizeBrowserTitle(req.Title)
+		r.browserState.HasVideo = req.HasVideo || req.IsLive
+		r.browserState.IsLive = req.IsLive
+		r.browserState.Playing = req.Playing
+		if req.IsLive {
+			r.browserState.PositionSec = 0
+			r.browserState.DurationSec = 0
+			r.browserState.PlaybackRate = 1.0
+		} else {
+			r.browserState.PositionSec = sanitizeNonNegFloat(req.PositionSec)
+			r.browserState.DurationSec = sanitizeNonNegFloat(req.DurationSec)
+			r.browserState.PlaybackRate = sanitizePlaybackRate(req.PlaybackRate, 1.0)
+		}
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		return r.browserState, true, nil
+
+	case protocol.BrowserActionPlay, protocol.BrowserActionPause:
+		if strings.TrimSpace(req.URL) != "" {
+			cleanURL, ok := sanitizeBrowserURL(req.URL)
+			if !ok {
+				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
+			}
+			r.browserState.Active = true
+			r.browserState.URL = cleanURL
+		}
+		if !r.browserState.Active {
+			return r.browserState, false, nil
+		}
+		r.projectBrowserPositionLocked(nowMs)
+		r.browserState.ControllerPlayerID = player.ID
+		r.browserState.ControllerName = player.Name
+		if title := sanitizeBrowserTitle(req.Title); title != "" {
+			r.browserState.Title = title
+		}
+		r.browserState.HasVideo = true
+		if req.IsLive {
+			r.browserState.IsLive = true
+		}
+		r.browserState.Playing = action == protocol.BrowserActionPlay
+		if r.browserState.IsLive {
+			r.browserState.PositionSec = 0
+			r.browserState.DurationSec = 0
+			r.browserState.PlaybackRate = 1.0
+		} else {
+			if req.DurationSec > 0 {
+				r.browserState.DurationSec = sanitizeNonNegFloat(req.DurationSec)
+			}
+			if req.PositionSec > 0 || req.HasVideo || req.DurationSec > 0 {
+				r.browserState.PositionSec = sanitizeNonNegFloat(req.PositionSec)
+			}
+			r.browserState.PlaybackRate = sanitizePlaybackRate(req.PlaybackRate, r.browserState.PlaybackRate)
+		}
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		return r.browserState, true, nil
+
+	case protocol.BrowserActionSeek:
+		var cleanURL string
+		if strings.TrimSpace(req.URL) != "" {
+			var ok bool
+			cleanURL, ok = sanitizeBrowserURL(req.URL)
+			if !ok {
+				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
+			}
+		}
+		if req.IsLive || r.browserState.IsLive {
+			if r.browserState.IsLive {
+				r.browserState.PositionSec = 0
+				r.browserState.DurationSec = 0
+			}
+			return r.browserState, false, nil
+		}
+		if cleanURL != "" {
+			r.browserState.Active = true
+			r.browserState.URL = cleanURL
+		}
+		if !r.browserState.Active {
+			return r.browserState, false, nil
+		}
+		r.browserState.ControllerPlayerID = player.ID
+		r.browserState.ControllerName = player.Name
+		if title := sanitizeBrowserTitle(req.Title); title != "" {
+			r.browserState.Title = title
+		}
+		r.browserState.HasVideo = true
+		r.browserState.IsLive = false
+		r.browserState.Playing = req.Playing
+		r.browserState.PositionSec = sanitizeNonNegFloat(req.PositionSec)
+		if req.DurationSec > 0 {
+			r.browserState.DurationSec = sanitizeNonNegFloat(req.DurationSec)
+		}
+		r.browserState.PlaybackRate = sanitizePlaybackRate(req.PlaybackRate, r.browserState.PlaybackRate)
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		return r.browserState, true, nil
+
+	case protocol.BrowserActionHeartbeat:
+		if r.browserState.ControllerPlayerID == 0 || r.browserState.ControllerPlayerID != player.ID {
+			return r.browserState, false, nil
+		}
+		if strings.TrimSpace(req.URL) != "" {
+			cleanURL, ok := sanitizeBrowserURL(req.URL)
+			if !ok {
+				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
+			}
+			r.browserState.Active = true
+			r.browserState.URL = cleanURL
+		}
+		if !r.browserState.Active {
+			return r.browserState, false, nil
+		}
+		r.browserState.ControllerName = player.Name
+		if title := sanitizeBrowserTitle(req.Title); title != "" {
+			r.browserState.Title = title
+		}
+		r.browserState.HasVideo = req.HasVideo || req.IsLive
+		r.browserState.IsLive = req.IsLive
+		r.browserState.Playing = req.Playing
+		if req.IsLive {
+			r.browserState.PositionSec = 0
+			r.browserState.DurationSec = 0
+			r.browserState.PlaybackRate = 1.0
+		} else {
+			r.browserState.PositionSec = sanitizeNonNegFloat(req.PositionSec)
+			r.browserState.DurationSec = sanitizeNonNegFloat(req.DurationSec)
+			r.browserState.PlaybackRate = sanitizePlaybackRate(req.PlaybackRate, r.browserState.PlaybackRate)
+		}
+		r.browserState.Revision++
+		r.browserState.ServerTimeMs = nowMs
+		return r.browserState, true, nil
+
+	case protocol.BrowserActionClose:
+		r.browserState = protocol.BrowserStateData{
+			RoomID:       r.ID,
+			Active:       false,
+			Revision:     r.browserState.Revision + 1,
+			ServerTimeMs: nowMs,
+		}
+		return r.browserState, true, nil
+
+	default:
+		return protocol.BrowserStateData{}, false, ErrInvalidBrowserAction
+	}
 }
 
 // SelectSeat moves playerID into targetSeat (1..MaxPlayers) if it is unoccupied,

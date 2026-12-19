@@ -84,6 +84,7 @@ type Callbacks struct {
 	OnPresenceUpdate    func(ev protocol.PresenceUpdateData)
 	OnPlayerPhoto       func(photo protocol.PlayerPhotoBroadcastData)
 	OnPlayerStatus      func(ev protocol.PlayerStatusBroadcastData)
+	OnBrowserState      func(ev protocol.BrowserStateData)
 	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
 	OnPong              func(rttMs int64)
 	OnServerError       func(ev protocol.ErrorData)
@@ -224,6 +225,7 @@ type Client struct {
 	seatIndex      int
 	spawnTransform protocol.Transform
 	players        map[uint32]protocol.PlayerState
+	browserState   *protocol.BrowserStateData
 	sessionKey     []byte
 	sessionToken   string
 	roomKey        []byte
@@ -511,6 +513,12 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	for _, p := range welcome.Players {
 		c.players[p.PlayerID] = p
 	}
+	if welcome.Browser != nil {
+		cp := *welcome.Browser
+		c.browserState = &cp
+	} else {
+		c.browserState = nil
+	}
 	cb := c.callbacks
 	c.mu.Unlock()
 	c.inRoom.Store(inRoom)
@@ -546,6 +554,7 @@ func (c *Client) Disconnect() {
 	c.sessionToken = ""
 	c.roomKey = nil
 	c.players = make(map[uint32]protocol.PlayerState)
+	c.browserState = nil
 	c.mu.Unlock()
 	c.inRoom.Store(false)
 
@@ -697,6 +706,17 @@ func (c *Client) Players() []protocol.PlayerState {
 		list = append(list, p)
 	}
 	return list
+}
+
+// BrowserState returns a copy of the latest cached room shared-browser state, or nil if inactive/unset.
+func (c *Client) BrowserState() *protocol.BrowserStateData {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.browserState == nil {
+		return nil
+	}
+	cp := *c.browserState
+	return &cp
 }
 
 // ProbeServerHealth queries GET /api/v1/health on serverAddr and returns server metadata plus HTTP RTT in ms.
@@ -1066,6 +1086,15 @@ func (c *Client) SetWorldSubscribed(subscribed bool) error {
 	raw, err := protocol.MarshalEnvelope(protocol.TypeWorldSubscribe, c.seqText.Add(1), protocol.WorldSubscribeRequest{
 		Subscribed: subscribed,
 	})
+	if err != nil {
+		return err
+	}
+	return c.sendText(raw)
+}
+
+// SendBrowserControl sends a room shared-browser control action to the server.
+func (c *Client) SendBrowserControl(req protocol.BrowserControlRequest) error {
+	raw, err := protocol.MarshalEnvelope(protocol.TypeBrowserControl, c.seqText.Add(1), req)
 	if err != nil {
 		return err
 	}
@@ -1842,6 +1871,12 @@ func (c *Client) handleText(raw []byte) {
 			for _, p := range ev.Players {
 				c.players[p.PlayerID] = p
 			}
+			if ev.Browser != nil {
+				cp := *ev.Browser
+				c.browserState = &cp
+			} else {
+				c.browserState = nil
+			}
 			selfID := c.playerID
 			c.mu.Unlock()
 			c.inRoom.Store(true)
@@ -1860,6 +1895,7 @@ func (c *Client) handleText(raw []byte) {
 			c.spawnTransform = protocol.DefaultTransform()
 			c.roomKey = nil
 			c.players = make(map[uint32]protocol.PlayerState)
+			c.browserState = nil
 			c.mu.Unlock()
 			c.clearRemoteStates()
 			if cb.OnRoomLeft != nil {
@@ -2072,6 +2108,21 @@ func (c *Client) handleText(raw []byte) {
 		if json.Unmarshal(env.Data, &ev) == nil {
 			if cb.OnPlayerStatus != nil {
 				cb.OnPlayerStatus(ev)
+			}
+		}
+	case protocol.TypeBrowserState:
+		var ev protocol.BrowserStateData
+		if json.Unmarshal(env.Data, &ev) == nil {
+			c.mu.Lock()
+			if ev.Active {
+				cp := ev
+				c.browserState = &cp
+			} else {
+				c.browserState = nil
+			}
+			c.mu.Unlock()
+			if cb.OnBrowserState != nil {
+				cb.OnBrowserState(ev)
 			}
 		}
 	case protocol.TypePong:

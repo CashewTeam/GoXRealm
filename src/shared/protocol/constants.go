@@ -105,6 +105,22 @@ const (
 	TypeAdminAuth         = "admin_auth"
 	TypeAdminAuthResult   = "admin_auth_result"
 	TypeFriendListSync    = "friend_list_sync"
+	TypeBrowserControl    = "browser_control"
+	TypeBrowserState      = "browser_state"
+)
+
+const (
+	MaxBrowserURLLen     = 2048
+	MaxBrowserTitleRunes = 160
+
+	BrowserActionTakeControl    = "take_control"
+	BrowserActionReleaseControl = "release_control"
+	BrowserActionNavigate       = "navigate"
+	BrowserActionPlay           = "play"
+	BrowserActionPause          = "pause"
+	BrowserActionSeek           = "seek"
+	BrowserActionHeartbeat      = "heartbeat"
+	BrowserActionClose          = "close"
 )
 
 const (

@@ -31,6 +31,7 @@ type testListener struct {
 	playerRoleUpdatedCh chan protocol.PlayerRoleUpdatedData
 	chatCh              chan protocol.ChatBroadcastData
 	playerStatusCh      chan protocol.PlayerStatusBroadcastData
+	browserStateCh      chan protocol.BrowserStateData
 	serverErrCh         chan string
 }
 
@@ -49,6 +50,7 @@ func newTestListener() *testListener {
 		playerRoleUpdatedCh: make(chan protocol.PlayerRoleUpdatedData, 4),
 		chatCh:              make(chan protocol.ChatBroadcastData, 8),
 		playerStatusCh:      make(chan protocol.PlayerStatusBroadcastData, 8),
+		browserStateCh:      make(chan protocol.BrowserStateData, 8),
 		serverErrCh:         make(chan string, 4),
 	}
 }
@@ -135,6 +137,13 @@ func (l *testListener) OnPlayerStatus(eventJSON string) {
 	var ev protocol.PlayerStatusBroadcastData
 	if json.Unmarshal([]byte(eventJSON), &ev) == nil {
 		l.playerStatusCh <- ev
+	}
+}
+
+func (l *testListener) OnBrowserState(stateJSON string) {
+	var ev protocol.BrowserStateData
+	if json.Unmarshal([]byte(stateJSON), &ev) == nil {
+		l.browserStateCh <- ev
 	}
 }
 

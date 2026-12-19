@@ -1361,6 +1361,7 @@ func (s *Server) JoinRoomWithCode(playerID uint32, targetRoomID uint32, inviteCo
 		SpawnTransform: spawnTf,
 		Players:        existing,
 		RoomKeyEnc:     keyEnc,
+		Browser:        targetRoom.BrowserStateSnapshot(),
 	}, nil
 }
 
@@ -1437,6 +1438,7 @@ func (s *Server) SwitchRoomWithCode(playerID uint32, targetRoomID uint32, invite
 			SpawnTransform: protocol.ComputeSeatTransformWithRadius(targetRoom.LayoutType(), curSeat, targetRoom.RoundRadius()),
 			Players:        others,
 			RoomKeyEnc:     keyEnc,
+			Browser:        targetRoom.BrowserStateSnapshot(),
 		}, nil
 	}
 
@@ -1449,7 +1451,7 @@ func (s *Server) SwitchRoomWithCode(playerID uint32, targetRoomID uint32, invite
 	player.SetWorldSubscribed(false)
 
 	if oldRoom != nil {
-		_, _, worldEv := oldRoom.RemoveAndCheckWorldOwner(playerID)
+		_, _, worldEv, browserEv := oldRoom.RemovePlayerWithEvents(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
 			UUID:     player.UUID,
@@ -1459,6 +1461,9 @@ func (s *Server) SwitchRoomWithCode(playerID uint32, targetRoomID uint32, invite
 		}
 		if worldEv != nil && oldRoom.Count() > 0 {
 			s.broadcastRoomWorldUpdated(oldRoom, *worldEv)
+		}
+		if browserEv != nil && oldRoom.Count() > 0 {
+			s.broadcastBrowserState(oldRoom, *browserEv)
 		}
 		s.armEmptyRoomTimerIfEmpty(oldRoomID, true)
 	}
@@ -1486,6 +1491,7 @@ func (s *Server) SwitchRoomWithCode(playerID uint32, targetRoomID uint32, invite
 		SpawnTransform: spawnTf,
 		Players:        existing,
 		RoomKeyEnc:     keyEnc,
+		Browser:        targetRoom.BrowserStateSnapshot(),
 	}, nil
 }
 

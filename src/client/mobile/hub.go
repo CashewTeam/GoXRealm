@@ -46,6 +46,7 @@ type HubListener interface {
 	OnPlayerRoleUpdated(eventJSON string)
 	OnChat(chatJSON string)
 	OnPlayerStatus(eventJSON string)
+	OnBrowserState(stateJSON string)
 	OnServerError(code string, message string)
 	OnDisconnected(reason string)
 }
@@ -1031,6 +1032,9 @@ func (h *MobileHub) JoinServerRoomJSON(
 		"players":        switched.Players,
 		"encrypted":      cl.IsEncrypted(),
 	}
+	if switched.Browser != nil {
+		payload["browser"] = switched.Browser
+	}
 	raw, _ := json.Marshal(payload)
 	h.emitConnectionsChanged()
 	if l := h.getListener(); l != nil {
@@ -1506,6 +1510,18 @@ func (h *MobileHub) SetWorldSubscribed(subscribed bool) error {
 	return cl.SetWorldSubscribed(subscribed)
 }
 
+func (h *MobileHub) SendBrowserControl(reqJSON string) error {
+	cl := h.activeRoomClient()
+	if cl == nil {
+		return errors.New("not in room")
+	}
+	var req protocol.BrowserControlRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return err
+	}
+	return cl.SendBrowserControl(req)
+}
+
 func (h *MobileHub) DiscoverLANServersJSON(port int, timeoutMs int) (string, error) {
 	if port <= 0 {
 		port = 25545
@@ -1855,6 +1871,16 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 			if l := h.getListener(); l != nil {
 				if b, err := json.Marshal(ev); err == nil {
 					l.OnPlayerStatus(string(b))
+				}
+			}
+		},
+		OnBrowserState: func(ev protocol.BrowserStateData) {
+			if !isActiveRoom() {
+				return
+			}
+			if l := h.getListener(); l != nil {
+				if b, err := json.Marshal(ev); err == nil {
+					l.OnBrowserState(string(b))
 				}
 			}
 		},

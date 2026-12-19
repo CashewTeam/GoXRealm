@@ -214,8 +214,9 @@ type WelcomeData struct {
 	RoomKeyEnc           string        `json:"roomKeyEnc,omitempty"`
 	Room                 RoomInfo      `json:"room"`
 	SeatIndex            int           `json:"seatIndex,omitempty"`
-	SpawnTransform       Transform     `json:"spawnTransform"`
-	Players              []PlayerState `json:"players"`
+	SpawnTransform       Transform         `json:"spawnTransform"`
+	Players              []PlayerState     `json:"players"`
+	Browser              *BrowserStateData `json:"browser,omitempty"`
 }
 
 type PlayerJoinData = PlayerState
@@ -371,8 +372,9 @@ type RoomSwitchedData struct {
 	IsAdmin        *bool         `json:"isAdmin,omitempty"`
 	SeatIndex      int           `json:"seatIndex,omitempty"`
 	SpawnTransform Transform     `json:"spawnTransform"`
-	Players        []PlayerState `json:"players"`
-	RoomKeyEnc     string        `json:"roomKeyEnc,omitempty"`
+	Players        []PlayerState     `json:"players"`
+	RoomKeyEnc     string            `json:"roomKeyEnc,omitempty"`
+	Browser        *BrowserStateData `json:"browser,omitempty"`
 }
 
 type SeatSelectRequest struct {
@@ -546,4 +548,33 @@ type PresenceSubscribeRequest struct {
 
 type PresenceUpdateData struct {
 	User UserPresence `json:"user"`
+}
+
+type BrowserControlRequest struct {
+	Action       string  `json:"action"` // "take_control" | "release_control" | "navigate" | "play" | "pause" | "seek" | "heartbeat" | "close"
+	URL          string  `json:"url,omitempty"`
+	Title        string  `json:"title,omitempty"`
+	HasVideo     bool    `json:"hasVideo,omitempty"`
+	IsLive       bool    `json:"isLive,omitempty"`
+	Playing      bool    `json:"playing,omitempty"`
+	PositionSec  float64 `json:"positionSec,omitempty"`
+	DurationSec  float64 `json:"durationSec,omitempty"`
+	PlaybackRate float64 `json:"playbackRate,omitempty"`
+}
+
+type BrowserStateData struct {
+	RoomID             uint32  `json:"roomId"`
+	Active             bool    `json:"active"`
+	Revision           uint64  `json:"revision"`
+	ControllerPlayerID uint32  `json:"controllerPlayerId,omitempty"`
+	ControllerName     string  `json:"controllerName,omitempty"`
+	URL                string  `json:"url,omitempty"`
+	Title              string  `json:"title,omitempty"`
+	HasVideo           bool    `json:"hasVideo,omitempty"`
+	IsLive             bool    `json:"isLive,omitempty"`
+	Playing            bool    `json:"playing,omitempty"`
+	PositionSec        float64 `json:"positionSec,omitempty"`
+	DurationSec        float64 `json:"durationSec,omitempty"`
+	PlaybackRate       float64 `json:"playbackRate,omitempty"`
+	ServerTimeMs       int64   `json:"serverTimeMs,omitempty"`
 }

@@ -561,6 +561,12 @@ func (b *localBridge) makeClientCallbacks(serverID string, ownerFn func() *clien
 			}
 			b.emitEvent("player_status", ev)
 		},
+		OnBrowserState: func(ev protocol.BrowserStateData) {
+			if !isActive() {
+				return
+			}
+			b.emitEvent("browser_state", ev)
+		},
 		OnPong: func(rttMs int64) {
 			if !isActive() {
 				return
@@ -739,6 +745,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/xr/world-sync", b.handleXRWorldSync)
 	mux.HandleFunc("POST /bridge/world/subscribe", b.handleWorldSubscribe)
 	mux.HandleFunc("POST /bridge/world/ensure", b.handleWorldEnsure)
+	mux.HandleFunc("POST /bridge/browser/control", b.handleBrowserControl)
 	mux.HandleFunc("POST /bridge/players/role", b.handlePlayerRoleUpdate)
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
@@ -2415,7 +2422,7 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	writeBridgeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"playerId":       welcome.PlayerID,
 		"uuid":           welcome.UUID,
 		"clientType":     int(clientType),
@@ -2425,7 +2432,12 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		"spawnTransform": welcome.SpawnTransform,
 		"players":        welcome.Players,
 		"encrypted":      b.client.IsEncrypted(),
-	})
+	}
+	if welcome.Browser != nil {
+		resp["browser"] = welcome.Browser
+		b.emitEvent("browser_state", *welcome.Browser)
+	}
+	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
 func (b *localBridge) handleDiscover(w http.ResponseWriter, r *http.Request) {
@@ -2540,6 +2552,19 @@ func (b *localBridge) handleWorldSubscribe(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := b.activeClient().SetWorldSubscribed(req.Subscribed); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *localBridge) handleBrowserControl(w http.ResponseWriter, r *http.Request) {
+	var req protocol.BrowserControlRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid browser_control body"})
+		return
+	}
+	if err := b.activeClient().SendBrowserControl(req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2680,7 +2705,7 @@ func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 		srvID = b.multiMgr.ActiveRoomServerID()
 	}
 	inRoom := cl != nil && cl.IsConnected() && cl.InRoom()
-	writeBridgeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"connected": inRoom,
 		"inRoom":    inRoom,
 		"isAdmin":   cl != nil && cl.IsAdmin(),
@@ -2690,7 +2715,13 @@ func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"uuid":      cl.PlayerUUID(),
 		"rttMs":     cl.RTTMs(),
 		"players":   cl.Players(),
-	})
+	}
+	if cl != nil {
+		if bs := cl.BrowserState(); bs != nil {
+			resp["browser"] = bs
+		}
+	}
+	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
 func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request) {

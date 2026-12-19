@@ -1060,7 +1060,7 @@ func (m *multiServerManager) JoinRoom(
 
 	m.emitConnectionsUpdated()
 
-	return map[string]any{
+	res := map[string]any{
 		"serverId":       serverID,
 		"serverAddr":     srvAddr,
 		"playerId":       cl.PlayerID(),
@@ -1073,7 +1073,12 @@ func (m *multiServerManager) JoinRoom(
 		"spawnTransform": switched.SpawnTransform,
 		"players":        switched.Players,
 		"encrypted":      cl.IsEncrypted(),
-	}, nil
+	}
+	if switched.Browser != nil {
+		res["browser"] = switched.Browser
+		m.bridge.emitEvent("browser_state", *switched.Browser)
+	}
+	return res, nil
 }
 
 func (m *multiServerManager) LeaveRoom(ctx context.Context) error {

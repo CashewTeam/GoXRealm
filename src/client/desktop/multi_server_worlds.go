@@ -361,7 +361,7 @@ func (m *multiServerManager) JoinRoomByInviteCode(ctx context.Context, serverID 
 		}
 		m.emitConnectionsUpdated()
 
-		return map[string]any{
+		res := map[string]any{
 			"serverId":       t.id,
 			"serverAddr":     t.addr,
 			"playerId":       t.cl.PlayerID(),
@@ -374,7 +374,12 @@ func (m *multiServerManager) JoinRoomByInviteCode(ctx context.Context, serverID 
 			"spawnTransform": switched.SpawnTransform,
 			"players":        switched.Players,
 			"encrypted":      t.cl.IsEncrypted(),
-		}, nil
+		}
+		if switched.Browser != nil {
+			res["browser"] = switched.Browser
+			m.bridge.emitEvent("browser_state", *switched.Browser)
+		}
+		return res, nil
 	}
 
 	if lastErr != nil {

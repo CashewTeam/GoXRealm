@@ -1379,6 +1379,7 @@ func (s *Server) Stop() error {
 		r.mu.Lock()
 		r.players = make(map[uint32]*Player)
 		r.seats = make(map[int]uint32)
+		r.browserState = protocol.BrowserStateData{RoomID: r.ID}
 		r.mu.Unlock()
 		if id == protocol.LobbyRoomID || r.IsPersistent() {
 			if r.WorldType() == protocol.WorldTypeXR {
@@ -1699,6 +1700,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		SeatIndex:            seatIdx,
 		SpawnTransform:       spawnTf,
 		Players:              existing,
+		Browser:              room.BrowserStateSnapshot(),
 	}
 
 	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
@@ -1744,7 +1746,7 @@ func (s *Server) leaveRoomInternal(playerID uint32, reason string, armEmptyTimer
 	}
 
 	if oldRoom != nil {
-		_, _, worldEv := oldRoom.RemoveAndCheckWorldOwner(playerID)
+		_, _, worldEv, browserEv := oldRoom.RemovePlayerWithEvents(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
 			UUID:     player.UUID,
@@ -1754,6 +1756,9 @@ func (s *Server) leaveRoomInternal(playerID uint32, reason string, armEmptyTimer
 		}
 		if worldEv != nil && oldRoom.Count() > 0 {
 			s.broadcastRoomWorldUpdated(oldRoom, *worldEv)
+		}
+		if browserEv != nil && oldRoom.Count() > 0 {
+			s.broadcastBrowserState(oldRoom, *browserEv)
 		}
 		if armEmptyTimer {
 			s.armEmptyRoomTimerIfEmpty(oldRoomID, true)
@@ -1925,7 +1930,7 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		return
 	}
 	if wasInRoom && room != nil {
-		_, _, worldEv := room.RemoveAndCheckWorldOwner(playerID)
+		_, _, worldEv, browserEv := room.RemovePlayerWithEvents(playerID)
 		if leaveBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerLeave, 0, protocol.PlayerLeaveData{
 			PlayerID: playerID,
 			UUID:     player.UUID,
@@ -1935,6 +1940,9 @@ func (s *Server) UnregisterPlayer(playerID uint32, reason string) {
 		}
 		if worldEv != nil && room.Count() > 0 {
 			s.broadcastRoomWorldUpdated(room, *worldEv)
+		}
+		if browserEv != nil && room.Count() > 0 {
+			s.broadcastBrowserState(room, *browserEv)
 		}
 		s.armEmptyRoomTimerIfEmpty(roomID, true)
 		if room.IsPrivate() {
@@ -2626,6 +2634,29 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			}
 		}
 
+	case protocol.TypeBrowserControl:
+		if room == nil {
+			s.sendErrorSeq(player, env.Seq, "ROOM_NOT_FOUND", "room not found")
+			return
+		}
+		var req protocol.BrowserControlRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendErrorSeq(player, env.Seq, "INVALID_BROWSER_CONTROL", "invalid browser_control payload")
+			return
+		}
+		nextState, broadcast, err := room.ApplyBrowserControl(player, req)
+		if err != nil {
+			code := "INVALID_BROWSER_CONTROL"
+			if errors.Is(err, ErrInvalidBrowserURL) {
+				code = "INVALID_BROWSER_URL"
+			}
+			s.sendErrorSeq(player, env.Seq, code, err.Error())
+			return
+		}
+		if broadcast {
+			s.broadcastBrowserState(room, nextState)
+		}
+
 	case protocol.TypePlayerRoleUpdate:
 		if !player.IsAdmin() {
 			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected player_role_update from non-admin player %d (%s)", player.ID, player.Name))
@@ -2782,6 +2813,12 @@ func (s *Server) broadcastRoomsUpdated(deletedRoomID uint32) {
 
 func (s *Server) broadcastRoomWorldUpdated(room *Room, ev protocol.RoomWorldUpdatedData) {
 	if out, err := protocol.MarshalEnvelope(protocol.TypeRoomWorldUpdated, 0, ev); err == nil {
+		s.broadcastText(room, out, 0)
+	}
+}
+
+func (s *Server) broadcastBrowserState(room *Room, st protocol.BrowserStateData) {
+	if out, err := protocol.MarshalEnvelope(protocol.TypeBrowserState, 0, st); err == nil {
 		s.broadcastText(room, out, 0)
 	}
 }
