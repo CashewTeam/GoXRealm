@@ -690,6 +690,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/servers/{id}/worlds", b.handleServerWorldCreate)
 	mux.HandleFunc("PUT /bridge/servers/{id}/worlds/{worldId}", b.handleServerWorldUpdate)
 	mux.HandleFunc("DELETE /bridge/servers/{id}/worlds/{worldId}", b.handleServerWorldDelete)
+	mux.HandleFunc("POST /bridge/servers/{id}/world-admin-auth", b.handleServerWorldAdminAuth)
 	mux.HandleFunc("GET /bridge/servers/{id}/rooms", b.handleServerRoomsGet)
 	mux.HandleFunc("POST /bridge/servers/{id}/rooms", b.handleServerRoomCreate)
 	mux.HandleFunc("GET /bridge/servers/{id}/rooms/{roomId}", b.handleServerRoomDetailGet)
@@ -1768,6 +1769,12 @@ func decodeEmbeddedConfigOverlay(raw []byte, dst *clientcore.EmbeddedServerConfi
 				return fmt.Errorf("invalid roomPassword")
 			}
 			dst.RoomPassword = s
+		case "adminPassword":
+			s, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("invalid adminPassword")
+			}
+			dst.AdminPassword = s
 		case "voiceMaxDistance":
 			f, ok := v.(float64)
 			if !ok {

@@ -100,6 +100,27 @@ func VerifyRoomAuth(roomPassword, clientPubB64, providedAuth string) bool {
 	return hmac.Equal([]byte(expected), []byte(providedAuth))
 }
 
+// ComputeAdminAuth generates a non-plaintext proof of the server admin password bound to the live sessionToken.
+func ComputeAdminAuth(adminPassword, sessionToken string) string {
+	if adminPassword == "" || sessionToken == "" {
+		return ""
+	}
+	pwHash := sha256.Sum256([]byte("vrmlan-admin-pw:" + adminPassword))
+	mac := hmac.New(sha256.New, pwHash[:])
+	mac.Write([]byte("vrmlan-admin-auth-v1:"))
+	mac.Write([]byte(sessionToken))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyAdminAuth verifies providedAuth against adminPassword and sessionToken using constant-time compare.
+func VerifyAdminAuth(adminPassword, sessionToken, providedAuth string) bool {
+	if adminPassword == "" || sessionToken == "" || providedAuth == "" {
+		return false
+	}
+	expected := ComputeAdminAuth(adminPassword, sessionToken)
+	return hmac.Equal([]byte(expected), []byte(providedAuth))
+}
+
 // EncryptWithNonce encrypts plaintext with AES-256-GCM using the given 32-byte key and 12-byte nonce.
 func EncryptWithNonce(key, nonce, plaintext []byte) ([]byte, error) {
 	if len(key) != KeySize {

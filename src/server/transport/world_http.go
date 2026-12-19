@@ -51,7 +51,7 @@ func extractUploadFilename(r *http.Request) string {
 
 func (s *Server) handleAdminWorldAssetUpload(w http.ResponseWriter, r *http.Request) {
 	tok := extractAdminSessionToken(r)
-	if _, ok := s.core.ValidateAdminSessionToken(tok); !ok {
+	if _, ok := s.core.ValidateWorldAdminSessionToken(tok); !ok {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": core.ErrAdminRequired.Error()})
 		return
 	}
@@ -79,7 +79,7 @@ func (s *Server) handleAdminWorldAssetUpload(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleAdminCoverUpload(w http.ResponseWriter, r *http.Request) {
 	tok := extractAdminSessionToken(r)
-	if _, ok := s.core.ValidateAdminSessionToken(tok); !ok {
+	if _, ok := s.core.ValidateWorldAdminSessionToken(tok); !ok {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": core.ErrAdminRequired.Error()})
 		return
 	}

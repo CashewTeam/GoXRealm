@@ -100,7 +100,7 @@ func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID str
 	if cl == nil || !cl.IsConnected() {
 		return protocol.WorldInfo{}, nil, errors.New("server not connected")
 	}
-	if !cl.IsAdmin() {
+	if !cl.CanManageWorlds() {
 		return protocol.WorldInfo{}, nil, servercore.ErrAdminRequired
 	}
 
@@ -195,7 +195,7 @@ func (m *multiServerManager) UpdateServerWorld(ctx context.Context, serverID, wo
 	if cl == nil || !cl.IsConnected() {
 		return protocol.WorldInfo{}, nil, errors.New("server not connected")
 	}
-	if !cl.IsAdmin() {
+	if !cl.CanManageWorlds() {
 		return protocol.WorldInfo{}, nil, servercore.ErrAdminRequired
 	}
 
@@ -284,7 +284,7 @@ func (m *multiServerManager) DeleteServerWorld(ctx context.Context, serverID, wo
 	if cl == nil || !cl.IsConnected() {
 		return nil, errors.New("server not connected")
 	}
-	if !cl.IsAdmin() {
+	if !cl.CanManageWorlds() {
 		return nil, servercore.ErrAdminRequired
 	}
 	if err := cl.DeleteWorld(ctx, wid); err != nil {
@@ -383,7 +383,60 @@ func (m *multiServerManager) JoinRoomByInviteCode(ctx context.Context, serverID 
 	return nil, servercore.ErrInvalidInviteCode
 }
 
+func (m *multiServerManager) VerifyServerWorldAdmin(ctx context.Context, serverID, password string) error {
+	if serverID == embeddedServerConnID {
+		return nil
+	}
+	m.mu.RLock()
+	mc := m.conns[serverID]
+	var cl *clientcore.Client
+	if mc != nil {
+		cl = mc.client
+	}
+	m.mu.RUnlock()
+	if mc == nil {
+		return errors.New("server not found")
+	}
+	if cl == nil || !cl.IsConnected() {
+		return errors.New("server not connected")
+	}
+	if err := cl.VerifyWorldAdminPassword(ctx, password); err != nil {
+		return err
+	}
+	m.emitConnectionsUpdated()
+	return nil
+}
+
 // --- Local HTTP Bridge handlers for Worlds & Invite-Code Join ---
+
+func (b *localBridge) handleServerWorldAdminAuth(w http.ResponseWriter, r *http.Request) {
+	id := normalizeBridgeServerID(r.PathValue("id"))
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := b.multiMgr.VerifyServerWorldAdmin(r.Context(), id, req.Password); err != nil {
+		status := http.StatusForbidden
+		msg := err.Error()
+		if strings.Contains(msg, "RATE_LIMITED") {
+			status = http.StatusTooManyRequests
+		} else if strings.Contains(msg, "INVALID_ADMIN_PASSWORD") || strings.Contains(msg, "密码错误") {
+			status = http.StatusUnauthorized
+		} else if strings.Contains(msg, "not found") {
+			status = http.StatusNotFound
+		}
+		writeBridgeJSON(w, status, map[string]string{"error": msg})
+		return
+	}
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"serverId":           id,
+		"worldAdminUnlocked": true,
+	})
+}
 
 func (b *localBridge) handleServerWorldsGet(w http.ResponseWriter, r *http.Request) {
 	id := normalizeBridgeServerID(r.PathValue("id"))

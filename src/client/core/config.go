@@ -139,6 +139,7 @@ type EmbeddedServerConfig struct {
 	MaxPlayers         int                     `json:"maxPlayers"`
 	DefaultRoomLayout  protocol.RoomLayoutType `json:"defaultRoomLayout"`
 	RoomPassword       string                  `json:"roomPassword"`
+	AdminPassword      string                  `json:"adminPassword,omitempty"`
 	VoiceMaxDistance   float32                 `json:"voiceMaxDistance"`
 	EnableLANDiscovery bool                    `json:"enableLanDiscovery"`
 	AutoStart          bool                    `json:"autoStart"`

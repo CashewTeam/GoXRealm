@@ -124,7 +124,7 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 	if cl == nil || !cl.IsConnected() {
 		return "", errors.New("server not connected")
 	}
-	if !cl.IsAdmin() {
+	if !cl.CanManageWorlds() {
 		return "", servercore.ErrAdminRequired
 	}
 
@@ -228,7 +228,7 @@ func (h *MobileHub) UpdateServerWorldJSON(serverID string, worldID string, reqJS
 	if cl == nil || !cl.IsConnected() {
 		return "", errors.New("server not connected")
 	}
-	if !cl.IsAdmin() {
+	if !cl.CanManageWorlds() {
 		return "", servercore.ErrAdminRequired
 	}
 
@@ -330,7 +330,7 @@ func (h *MobileHub) DeleteServerWorld(serverID string, worldID string, timeoutMs
 	if cl == nil || !cl.IsConnected() {
 		return errors.New("server not connected")
 	}
-	if !cl.IsAdmin() {
+	if !cl.CanManageWorlds() {
 		return servercore.ErrAdminRequired
 	}
 	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
@@ -340,6 +340,39 @@ func (h *MobileHub) DeleteServerWorld(serverID string, worldID string, timeoutMs
 	}
 	_, _ = h.FetchServerWorldsJSON(serverID, 4000)
 	_, _ = h.FetchServerRoomsJSON(serverID, 4000)
+	return nil
+}
+
+// VerifyServerWorldAdmin verifies the remote server's admin password on the active connection
+// to unlock remote world creation/editing/deletion and asset uploads.
+func (h *MobileHub) VerifyServerWorldAdmin(serverID string, password string, timeoutMs int) error {
+	if timeoutMs <= 0 {
+		timeoutMs = 8000
+	}
+	h.mu.RLock()
+	mc := h.conns[serverID]
+	var cl *clientcore.Client
+	isEmbedded := serverID == embeddedServerConnID
+	if mc != nil {
+		cl = mc.client
+		isEmbedded = isEmbedded || mc.isEmbedded
+	}
+	h.mu.RUnlock()
+	if isEmbedded {
+		return nil
+	}
+	if mc == nil {
+		return errors.New("server not found")
+	}
+	if cl == nil || !cl.IsConnected() {
+		return errors.New("server not connected")
+	}
+	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	if err := cl.VerifyWorldAdminPassword(ctx, password); err != nil {
+		return err
+	}
+	h.emitConnectionsChanged()
 	return nil
 }
 

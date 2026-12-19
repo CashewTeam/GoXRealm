@@ -816,10 +816,60 @@ func (s *Server) ValidateSessionToken(token string) (*Player, bool) {
 	return nil, false
 }
 
+// AdminPassword returns the configured world management admin password (empty if disabled).
+func (s *Server) AdminPassword() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.AdminPassword
+}
+
+// AdminPasswordEnabled reports whether the server requires an admin password for remote world management.
+func (s *Server) AdminPasswordEnabled() bool {
+	return s.AdminPassword() != ""
+}
+
+// SetAdminPassword updates the admin password at runtime and resets existing remote world-admin unlocks
+// if the password changed.
+func (s *Server) SetAdminPassword(password string) {
+	s.mu.Lock()
+	changed := s.cfg.AdminPassword != password
+	s.cfg.AdminPassword = password
+	if changed {
+		for _, p := range s.players {
+			if p != nil {
+				p.SetWorldAdmin(false)
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// CanManageWorlds reports whether player is authorized to create/update/delete remote worlds and upload world assets.
+// When an admin password is configured on the server, the player must have verified that password on this connection;
+// otherwise it falls back to UUID-based admin privileges.
+func (s *Server) CanManageWorlds(player *Player) bool {
+	if player == nil {
+		return false
+	}
+	if s.AdminPasswordEnabled() {
+		return player.IsWorldAdmin()
+	}
+	return player.IsAdmin()
+}
+
 // ValidateAdminSessionToken returns the live online admin player matching token, if any.
 func (s *Server) ValidateAdminSessionToken(token string) (*Player, bool) {
 	p, ok := s.ValidateSessionToken(token)
 	if !ok || !p.IsAdmin() {
+		return nil, false
+	}
+	return p, true
+}
+
+// ValidateWorldAdminSessionToken returns the live online player authorized to manage worlds/upload world assets.
+func (s *Server) ValidateWorldAdminSessionToken(token string) (*Player, bool) {
+	p, ok := s.ValidateSessionToken(token)
+	if !ok || !s.CanManageWorlds(p) {
 		return nil, false
 	}
 	return p, true
@@ -832,7 +882,7 @@ func (s *Server) AdminCreateWorld(playerID uint32, req protocol.WorldCreateReque
 	if !ok || player == nil {
 		return protocol.WorldInfo{}, errors.New("player not found")
 	}
-	if !player.IsAdmin() {
+	if !s.CanManageWorlds(player) {
 		return protocol.WorldInfo{}, ErrAdminRequired
 	}
 	autoCreate := true
@@ -880,7 +930,7 @@ func (s *Server) AdminUpdateWorld(playerID uint32, req protocol.WorldUpdateReque
 	if !ok || player == nil {
 		return protocol.WorldInfo{}, errors.New("player not found")
 	}
-	if !player.IsAdmin() {
+	if !s.CanManageWorlds(player) {
 		return protocol.WorldInfo{}, ErrAdminRequired
 	}
 	if existing == nil {
@@ -949,7 +999,7 @@ func (s *Server) AdminDeleteWorld(playerID uint32, worldID string) error {
 	if !ok || player == nil {
 		return errors.New("player not found")
 	}
-	if !player.IsAdmin() {
+	if !s.CanManageWorlds(player) {
 		return ErrAdminRequired
 	}
 	return s.DeleteWorld(worldID)

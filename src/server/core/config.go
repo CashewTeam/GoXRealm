@@ -29,6 +29,7 @@ type Config struct {
 	DefaultRoundRadius   float32                 `json:"defaultRoundRadius,omitempty"`
 	DefaultRoomWorldType protocol.RoomWorldType  `json:"defaultRoomWorldType,omitempty"`
 	RoomPassword         string                  `json:"roomPassword"`
+	AdminPassword        string                  `json:"adminPassword,omitempty"`
 	AvatarCacheDir      string        `json:"avatarCacheDir"`
 	MaxAvatarBytes      int64         `json:"maxAvatarBytes"`
 	MaxCacheBytes       int64         `json:"maxCacheBytes"`

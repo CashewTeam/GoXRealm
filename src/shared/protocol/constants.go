@@ -102,6 +102,8 @@ const (
 	TypeWorldUpdated      = "world_updated"
 	TypeWorldDelete       = "world_delete"
 	TypeWorldDeleted      = "world_deleted"
+	TypeAdminAuth         = "admin_auth"
+	TypeAdminAuthResult   = "admin_auth_result"
 	TypeFriendListSync    = "friend_list_sync"
 )
 

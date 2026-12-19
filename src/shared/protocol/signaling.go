@@ -124,6 +124,16 @@ type WorldDeletedData struct {
 	WorldID string `json:"worldId"`
 }
 
+type AdminAuthRequest struct {
+	AdminAuth string `json:"adminAuth"`
+}
+
+type AdminAuthResultData struct {
+	OK         bool   `json:"ok"`
+	WorldAdmin bool   `json:"worldAdmin"`
+	Message    string `json:"message,omitempty"`
+}
+
 type FriendListSyncRequest struct {
 	FriendUUIDs []string `json:"friendUuids"`
 }
@@ -194,17 +204,18 @@ type PlayerState struct {
 }
 
 type WelcomeData struct {
-	PlayerID       uint32        `json:"playerId"`
-	UUID           string        `json:"uuid"`
-	IsAdmin        bool          `json:"isAdmin,omitempty"`
-	InRoom         bool          `json:"inRoom,omitempty"`
-	SessionToken   string        `json:"sessionToken,omitempty"`
-	ServerPubKey   string        `json:"serverPubKey,omitempty"`
-	RoomKeyEnc     string        `json:"roomKeyEnc,omitempty"`
-	Room           RoomInfo      `json:"room"`
-	SeatIndex      int           `json:"seatIndex,omitempty"`
-	SpawnTransform Transform     `json:"spawnTransform"`
-	Players        []PlayerState `json:"players"`
+	PlayerID             uint32        `json:"playerId"`
+	UUID                 string        `json:"uuid"`
+	IsAdmin              bool          `json:"isAdmin,omitempty"`
+	AdminPasswordEnabled bool          `json:"adminPasswordEnabled,omitempty"`
+	InRoom               bool          `json:"inRoom,omitempty"`
+	SessionToken         string        `json:"sessionToken,omitempty"`
+	ServerPubKey         string        `json:"serverPubKey,omitempty"`
+	RoomKeyEnc           string        `json:"roomKeyEnc,omitempty"`
+	Room                 RoomInfo      `json:"room"`
+	SeatIndex            int           `json:"seatIndex,omitempty"`
+	SpawnTransform       Transform     `json:"spawnTransform"`
+	Players              []PlayerState `json:"players"`
 }
 
 type PlayerJoinData = PlayerState

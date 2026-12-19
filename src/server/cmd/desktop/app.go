@@ -108,6 +108,7 @@ type ServerApp struct {
 	cfgDefaultLayout   int // 0 = Round, 1 = Side by side
 	cfgDefaultRoundRad string
 	cfgRoomPassword    string
+	cfgAdminPassword   string
 	cfgAvatarCacheDir  string
 	cfgMaxAvatarMB     string
 	cfgMaxCacheMB      string
@@ -717,6 +718,7 @@ func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	a.cfgDefaultLayout = int(protocol.NormalizeRoomLayout(cfg.DefaultRoomLayout))
 	a.cfgDefaultRoundRad = strconv.FormatFloat(float64(protocol.NormalizeRoundRadius(cfg.DefaultRoundRadius)), 'f', -1, 32)
 	a.cfgRoomPassword = cfg.RoomPassword
+	a.cfgAdminPassword = cfg.AdminPassword
 	a.cfgAvatarCacheDir = cfg.AvatarCacheDir
 	a.cfgMaxAvatarMB = strconv.FormatInt(cfg.MaxAvatarBytes/(1024*1024), 10)
 	a.cfgMaxCacheMB = strconv.FormatInt(cfg.MaxCacheBytes/(1024*1024), 10)
@@ -784,6 +786,7 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		DefaultRoomLayout:   protocol.NormalizeRoomLayout(protocol.RoomLayoutType(a.cfgDefaultLayout)),
 		DefaultRoundRadius:  float32(defaultRoundRadius),
 		RoomPassword:        a.cfgRoomPassword,
+		AdminPassword:       a.cfgAdminPassword,
 		AvatarCacheDir:      strings.TrimSpace(a.cfgAvatarCacheDir),
 		MaxAvatarBytes:      maxAvatarMB * 1024 * 1024,
 		MaxCacheBytes:       maxCacheMB * 1024 * 1024,
@@ -1801,6 +1804,9 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					})
 					ui.Field(c, "房间密码（可选，启用后校验密码并混入会话加密）", func() {
 						ui.TextInput(c, &a.cfgRoomPassword).FillWidth().Placeholder("留空表示无密码（仍自动 ECDH 加密）")
+					})
+					ui.Field(c, "管理密码（可选，远端客户端管理世界时需要输入验证）", func() {
+						ui.TextInput(c, &a.cfgAdminPassword).FillWidth().Placeholder("留空不启用密码验证（仅管理员 UUID 可管理远端世界）")
 					})
 					ui.Field(c, "可选 TLS 证书路径 (cert.pem，留空走零证书模式)", func() {
 						ui.TextInput(c, &a.cfgTLSCertFile).FillWidth().Placeholder("留空即可")

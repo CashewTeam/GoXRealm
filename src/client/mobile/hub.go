@@ -63,10 +63,13 @@ type hubServerConnView struct {
 	Name        string              `json:"name"`
 	Addr        string              `json:"addr"`
 	AutoConnect bool                `json:"autoConnect"`
-	HasPassword bool                `json:"hasPassword"`
-	IsEmbedded  bool                `json:"isEmbedded"`
-	IsAdmin     bool                `json:"isAdmin"`
-	State       string              `json:"state"`
+	HasPassword          bool                 `json:"hasPassword"`
+	IsEmbedded           bool                 `json:"isEmbedded"`
+	IsAdmin              bool                 `json:"isAdmin"`
+	AdminPasswordEnabled bool                 `json:"adminPasswordEnabled"`
+	WorldAdminUnlocked   bool                 `json:"worldAdminUnlocked"`
+	CanManageWorlds      bool                 `json:"canManageWorlds"`
+	State                string               `json:"state"`
 	InRoom      bool                `json:"inRoom"`
 	RoomID      uint32              `json:"roomId,omitempty"`
 	RoomName    string              `json:"roomName,omitempty"`
@@ -2043,23 +2046,31 @@ func (h *MobileHub) snapshotConnections() hubConnectionsSnapshot {
 		if mc.client != nil && mc.client.IsConnected() && mc.client.RTTMs() > 0 {
 			rtt = mc.client.RTTMs()
 		}
-		isAdmin := mc.isEmbedded || mc.id == embeddedServerConnID || (mc.client != nil && mc.client.IsConnected() && mc.client.IsAdmin())
+		isEmbedded := mc.isEmbedded || mc.id == embeddedServerConnID
+		connected := mc.client != nil && mc.client.IsConnected()
+		isAdmin := isEmbedded || (connected && mc.client.IsAdmin())
+		adminPwdEnabled := !isEmbedded && connected && mc.client.AdminPasswordEnabled()
+		worldAdminUnlocked := isEmbedded || (connected && mc.client.WorldAdminUnlocked())
+		canManageWorlds := isEmbedded || (connected && mc.client.CanManageWorlds())
 		out = append(out, hubServerConnView{
-			ID:          mc.id,
-			Name:        mc.name,
-			Addr:        mc.addr,
-			AutoConnect: mc.autoConnect,
-			HasPassword: mc.password != "",
-			IsEmbedded:  mc.isEmbedded,
-			IsAdmin:     isAdmin,
-			State:       mc.state,
-			InRoom:      inRoom,
-			RoomID:      roomID,
-			RoomName:    roomName,
-			RTTMs:       rtt,
-			LastError:   mc.lastError,
-			Rooms:       rooms,
-			Worlds:      worlds,
+			ID:                   mc.id,
+			Name:                 mc.name,
+			Addr:                 mc.addr,
+			AutoConnect:          mc.autoConnect,
+			HasPassword:          mc.password != "",
+			IsEmbedded:           mc.isEmbedded,
+			IsAdmin:              isAdmin,
+			AdminPasswordEnabled: adminPwdEnabled,
+			WorldAdminUnlocked:   worldAdminUnlocked,
+			CanManageWorlds:      canManageWorlds,
+			State:                mc.state,
+			InRoom:               inRoom,
+			RoomID:               roomID,
+			RoomName:             roomName,
+			RTTMs:                rtt,
+			LastError:            mc.lastError,
+			Rooms:                rooms,
+			Worlds:               worlds,
 		})
 	}
 	return hubConnectionsSnapshot{

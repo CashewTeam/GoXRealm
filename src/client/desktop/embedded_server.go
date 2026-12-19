@@ -140,7 +140,11 @@ func (e *embeddedServerHost) SetConfig(cfg clientcore.EmbeddedServerConfig) {
 	cfg.Normalize()
 	e.mu.Lock()
 	e.cfg = cfg
+	coreSrv := e.coreSrv
 	e.mu.Unlock()
+	if coreSrv != nil {
+		coreSrv.SetAdminPassword(cfg.AdminPassword)
+	}
 }
 
 func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID string) (EmbeddedServerStatus, error) {
@@ -165,6 +169,7 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 	srvCfg.MaxPlayers = cfg.MaxPlayers
 	srvCfg.DefaultRoomLayout = cfg.DefaultRoomLayout
 	srvCfg.RoomPassword = cfg.RoomPassword
+	srvCfg.AdminPassword = cfg.AdminPassword
 	srvCfg.VoiceMaxDistance = cfg.VoiceMaxDistance
 	srvCfg.EnableLANDiscovery = cfg.EnableLANDiscovery
 	srvCfg.AvatarCacheTTLDays = cfg.AvatarCacheTTLDays

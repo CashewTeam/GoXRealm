@@ -215,10 +215,12 @@ type Client struct {
 	cancel         context.CancelFunc
 	connected      bool
 	serverBase     string // normalized "http(s)://host:port"
-	playerID       uint32
-	playerUUID     string
-	isAdmin        bool
-	room           protocol.RoomInfo
+	playerID             uint32
+	playerUUID           string
+	isAdmin              bool
+	adminPasswordEnabled bool
+	worldAdminUnlocked   bool
+	room                 protocol.RoomInfo
 	seatIndex      int
 	spawnTransform protocol.Transform
 	players        map[uint32]protocol.PlayerState
@@ -497,6 +499,8 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 		c.playerUUID = clientUUID
 	}
 	c.isAdmin = welcome.IsAdmin
+	c.adminPasswordEnabled = welcome.AdminPasswordEnabled
+	c.worldAdminUnlocked = false
 	c.room = welcome.Room
 	c.seatIndex = welcome.SeatIndex
 	c.spawnTransform = welcome.SpawnTransform
@@ -535,6 +539,9 @@ func (c *Client) Disconnect() {
 	c.sess = nil
 	c.cancel = nil
 	c.connected = false
+	c.isAdmin = false
+	c.adminPasswordEnabled = false
+	c.worldAdminUnlocked = false
 	c.sessionKey = nil
 	c.sessionToken = ""
 	c.roomKey = nil
@@ -592,6 +599,33 @@ func (c *Client) PlayerUUID() string {
 func (c *Client) IsAdmin() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.isAdmin
+}
+
+func (c *Client) AdminPasswordEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.adminPasswordEnabled
+}
+
+func (c *Client) WorldAdminUnlocked() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.worldAdminUnlocked
+}
+
+// CanManageWorlds reports whether this client session can currently perform remote world management.
+// When the server configures an admin password, password verification on this session is required;
+// otherwise it falls back to UUID-based admin status.
+func (c *Client) CanManageWorlds() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.connected {
+		return false
+	}
+	if c.adminPasswordEnabled {
+		return c.worldAdminUnlocked
+	}
 	return c.isAdmin
 }
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -188,6 +189,39 @@ func (c *Client) DeleteWorld(ctx context.Context, worldID string) error {
 		WorldID: strings.TrimSpace(worldID),
 	})
 	return err
+}
+
+// VerifyWorldAdminPassword proves knowledge of the server's admin password bound to this session's token
+// to unlock remote world management (world_create/world_update/world_delete & asset/cover uploads).
+func (c *Client) VerifyWorldAdminPassword(ctx context.Context, password string) error {
+	tok := c.SessionToken()
+	if !c.IsConnected() || tok == "" {
+		return errors.New("server not connected")
+	}
+	if password == "" {
+		return errors.New("管理密码不能为空")
+	}
+	proof := vrmcrypto.ComputeAdminAuth(password, tok)
+	env, err := c.sendRequestAndWait(ctx, protocol.TypeAdminAuth, protocol.AdminAuthRequest{
+		AdminAuth: proof,
+	})
+	if err != nil {
+		return err
+	}
+	var res protocol.AdminAuthResultData
+	if err := json.Unmarshal(env.Data, &res); err != nil {
+		return err
+	}
+	if !res.OK || !res.WorldAdmin {
+		if res.Message != "" {
+			return errors.New(res.Message)
+		}
+		return errors.New("管理密码验证失败")
+	}
+	c.mu.Lock()
+	c.worldAdminUnlocked = true
+	c.mu.Unlock()
+	return nil
 }
 
 // UploadWorldAssetFile streams a local .bundle/.usdz/.glb file to POST /api/v1/admin/world-assets

@@ -28,6 +28,7 @@ type Player struct {
 	roomID          uint32
 	inRoom          bool
 	isAdmin         bool
+	worldAdmin      bool
 	worldSubscribed bool
 	seatIndex       int
 	avatarHash      string
@@ -40,6 +41,7 @@ type Player struct {
 	watchedUUIDs    map[string]struct{}
 	friendUUIDs     map[string]struct{}
 	inviteFailTimes []time.Time
+	adminFailTimes  []time.Time
 
 	sender Sender
 }
@@ -145,6 +147,19 @@ func (p *Player) IsAdmin() bool {
 func (p *Player) SetAdmin(isAdmin bool) {
 	p.mu.Lock()
 	p.isAdmin = isAdmin
+	p.lastActiveAt = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *Player) IsWorldAdmin() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.worldAdmin
+}
+
+func (p *Player) SetWorldAdmin(worldAdmin bool) {
+	p.mu.Lock()
+	p.worldAdmin = worldAdmin
 	p.lastActiveAt = time.Now()
 	p.mu.Unlock()
 }
@@ -260,6 +275,37 @@ func (p *Player) RecordInviteCodeFailure(now time.Time) {
 		}
 	}
 	p.inviteFailTimes = append(kept, now)
+}
+
+const MaxAdminAuthFailsPerMin = 10
+
+// AllowAdminAuthAttempt checks whether the player has exceeded the per-minute failed admin password rate limit.
+func (p *Player) AllowAdminAuthAttempt(now time.Time) bool {
+	cutoff := now.Add(-time.Minute)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept := p.adminFailTimes[:0]
+	for _, t := range p.adminFailTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	p.adminFailTimes = kept
+	return len(p.adminFailTimes) < MaxAdminAuthFailsPerMin
+}
+
+// RecordAdminAuthFailure records a failed admin password verification for sliding-window rate limiting.
+func (p *Player) RecordAdminAuthFailure(now time.Time) {
+	cutoff := now.Add(-time.Minute)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept := p.adminFailTimes[:0]
+	for _, t := range p.adminFailTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	p.adminFailTimes = append(kept, now)
 }
 
 func (p *Player) Touch() {

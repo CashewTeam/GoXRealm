@@ -1660,12 +1660,13 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		s.mu.Unlock()
 
 		welcome := protocol.WelcomeData{
-			PlayerID:     pid,
-			UUID:         playerUUID,
-			IsAdmin:      isAdmin,
-			InRoom:       false,
-			SessionToken: player.SessionToken(),
-			ServerPubKey: serverPub,
+			PlayerID:             pid,
+			UUID:                 playerUUID,
+			IsAdmin:              isAdmin,
+			AdminPasswordEnabled: s.AdminPasswordEnabled(),
+			InRoom:               false,
+			SessionToken:         player.SessionToken(),
+			ServerPubKey:         serverPub,
 		}
 		s.notifyPresenceChanged(playerUUID)
 		s.events.Publish(LevelInfo, "social", fmt.Sprintf("player online (social mode): uuid=%s id=%d name=%q type=%s encrypted=%v",
@@ -1686,17 +1687,18 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	s.mu.Unlock()
 
 	welcome := protocol.WelcomeData{
-		PlayerID:       pid,
-		UUID:           playerUUID,
-		IsAdmin:        isAdmin,
-		InRoom:         true,
-		SessionToken:   player.SessionToken(),
-		ServerPubKey:   serverPub,
-		RoomKeyEnc:     roomKeyEnc,
-		Room:           room.InfoForMember(),
-		SeatIndex:      seatIdx,
-		SpawnTransform: spawnTf,
-		Players:        existing,
+		PlayerID:             pid,
+		UUID:                 playerUUID,
+		IsAdmin:              isAdmin,
+		AdminPasswordEnabled: s.AdminPasswordEnabled(),
+		InRoom:               true,
+		SessionToken:         player.SessionToken(),
+		ServerPubKey:         serverPub,
+		RoomKeyEnc:           roomKeyEnc,
+		Room:                 room.InfoForMember(),
+		SeatIndex:            seatIdx,
+		SpawnTransform:       spawnTf,
+		Players:              existing,
 	}
 
 	if joinBytes, err := protocol.MarshalEnvelope(protocol.TypePlayerJoin, 0, player.State()); err == nil {
@@ -2268,6 +2270,37 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.sendText(player, out)
 		}
 
+	case protocol.TypeAdminAuth:
+		var req protocol.AdminAuthRequest
+		if err := json.Unmarshal(env.Data, &req); err != nil {
+			s.sendErrorSeq(player, env.Seq, "INVALID_ADMIN_AUTH", "invalid admin_auth payload")
+			return
+		}
+		adminPwd := s.AdminPassword()
+		if adminPwd == "" {
+			s.sendErrorSeq(player, env.Seq, "ADMIN_PASSWORD_NOT_SET", "服务端未设置管理密码")
+			return
+		}
+		now := time.Now()
+		if !player.AllowAdminAuthAttempt(now) {
+			s.sendErrorSeq(player, env.Seq, "RATE_LIMITED", "管理密码尝试次数过多，请稍后再试")
+			return
+		}
+		if !vrmcrypto.VerifyAdminAuth(adminPwd, player.SessionToken(), strings.TrimSpace(req.AdminAuth)) {
+			player.RecordAdminAuthFailure(now)
+			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected admin_auth from player %d (%s): invalid admin password", player.ID, player.Name))
+			s.sendErrorSeq(player, env.Seq, "INVALID_ADMIN_PASSWORD", "管理密码错误")
+			return
+		}
+		player.SetWorldAdmin(true)
+		s.events.Publish(LevelInfo, "auth", fmt.Sprintf("player %d (%s) unlocked remote world management via admin password", player.ID, player.Name))
+		if out, err := protocol.MarshalEnvelope(protocol.TypeAdminAuthResult, env.Seq, protocol.AdminAuthResultData{
+			OK:         true,
+			WorldAdmin: true,
+		}); err == nil {
+			s.sendText(player, out)
+		}
+
 	case protocol.TypeRoomList:
 		if out, err := protocol.MarshalEnvelope(protocol.TypeRoomList, env.Seq, s.GetRoomsResponseForPlayer(player)); err == nil {
 			s.sendText(player, out)
@@ -2446,11 +2479,6 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			room.ID, layout.String(), roundRadius, player.ID, player.Name))
 
 	case protocol.TypeRoomWorldUpdate:
-		if !player.IsAdmin() {
-			s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected room_world_update from non-admin player %d (%s)", player.ID, player.Name))
-			s.sendError(player, "FORBIDDEN", "仅管理员可修改房间世界状态")
-			return
-		}
 		if room == nil {
 			s.sendError(player, "ROOM_NOT_FOUND", "room not found")
 			return
@@ -2472,6 +2500,11 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 		switch action {
 		case protocol.RoomWorldActionSetType:
+			if !player.IsAdmin() {
+				s.events.Publish(LevelWarn, "auth", fmt.Sprintf("rejected room_world_update (set_type) from non-admin player %d (%s)", player.ID, player.Name))
+				s.sendError(player, "FORBIDDEN", "仅管理员可修改房间世界类型")
+				return
+			}
 			if protocol.NormalizeRoomWorldType(req.WorldType) == protocol.WorldTypeUSD {
 				if !s.USDWorldsEnabled() {
 					s.sendError(player, "USD_WORLD_DISABLED", ErrUSDWorldDisabled.Error())
@@ -2498,7 +2531,11 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 			s.events.Publish(LevelInfo, "room", fmt.Sprintf("room #%d XR world taken over by player %d (%s)",
 				room.ID, player.ID, player.Name))
 		case protocol.RoomWorldActionRelease:
-			ev, ok := room.ReleaseXRWorld(player.ID, true)
+			if !player.IsAdmin() && room.WorldOwnerID() != player.ID {
+				s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管者或管理员可停止接管")
+				return
+			}
+			ev, ok := room.ReleaseXRWorld(player.ID, player.IsAdmin())
 			if !ok {
 				return
 			}
@@ -2521,8 +2558,8 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		}
 
 	case protocol.TypeXRWorldSync:
-		if room == nil || !player.IsAdmin() || room.WorldOwnerID() != player.ID {
-			s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管管理员可上传空间网格")
+		if room == nil || room.WorldOwnerID() != player.ID {
+			s.sendError(player, "FORBIDDEN", "仅当前 XR 世界接管者可上传空间网格")
 			return
 		}
 		var req protocol.XRWorldSyncData

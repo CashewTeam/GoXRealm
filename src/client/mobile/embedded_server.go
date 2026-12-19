@@ -56,6 +56,7 @@ type EmbeddedServer struct {
 	subID            uint64
 	running          bool
 	worldsConfigPath string
+	adminPassword    string
 	listener         EmbeddedServerListener
 }
 
@@ -67,6 +68,17 @@ func (e *EmbeddedServer) SetWorldsConfigPath(path string) {
 	e.mu.Lock()
 	e.worldsConfigPath = strings.TrimSpace(path)
 	e.mu.Unlock()
+}
+
+// SetAdminPassword configures the optional admin password required by remote clients managing worlds.
+func (e *EmbeddedServer) SetAdminPassword(password string) {
+	e.mu.Lock()
+	e.adminPassword = password
+	coreSrv := e.coreSrv
+	e.mu.Unlock()
+	if coreSrv != nil {
+		coreSrv.SetAdminPassword(password)
+	}
 }
 
 func (e *EmbeddedServer) SetEventListener(l EmbeddedServerListener) {
@@ -109,6 +121,7 @@ func (e *EmbeddedServer) StartWithHost(
 	}
 	e.mu.Lock()
 	worldsPath := e.worldsConfigPath
+	adminPwd := e.adminPassword
 	e.mu.Unlock()
 	if worldsPath != "" {
 		cfg.WorldsConfigPath = worldsPath
@@ -119,6 +132,7 @@ func (e *EmbeddedServer) StartWithHost(
 		cfg.MaxPlayers = maxPlayers
 	}
 	cfg.RoomPassword = roomPassword
+	cfg.AdminPassword = adminPwd
 	cfg.DefaultRoomLayout = protocol.NormalizeRoomLayout(protocol.RoomLayoutType(defaultLayout))
 	cfg.DefaultRoomWorldType = protocol.NormalizeRoomWorldType(protocol.RoomWorldType(defaultWorld))
 	if cfg.DefaultRoomWorldType == protocol.WorldTypeUSD {
