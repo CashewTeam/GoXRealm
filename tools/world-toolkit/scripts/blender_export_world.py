@@ -103,16 +103,20 @@ def main() -> int:
     if args.out_usdz:
         out_usdz = os.path.abspath(args.out_usdz)
         os.makedirs(os.path.dirname(out_usdz), exist_ok=True)
-        kwargs = {
-            "filepath": out_usdz,
+        # Blender 5 replaced export_textures. Falling back to default options
+        # silently writes a Z-up stage, even when the sibling GLB is Y-up.
+        supported = bpy.ops.wm.usd_export.get_rna_type().properties
+        options = {
             "export_materials": True,
             "export_textures": True,
+            "export_textures_mode": "NEW",
             "generate_preview_surface": True,
+            "convert_orientation": True,
+            "export_global_forward_selection": "NEGATIVE_Z",
+            "export_global_up_selection": "Y",
         }
-        try:
-            bpy.ops.wm.usd_export(**kwargs)
-        except TypeError:
-            bpy.ops.wm.usd_export(filepath=out_usdz)
+        kwargs = {key: value for key, value in options.items() if key in supported}
+        bpy.ops.wm.usd_export(filepath=out_usdz, **kwargs)
         print(f"EXPORTED_USDZ={out_usdz}")
 
     return 0
