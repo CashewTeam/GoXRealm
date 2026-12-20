@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 
-	clientcore "vrmlanserver/src/client/core"
 	"vrmlanserver/src/client/desktop"
 )
 
@@ -34,6 +33,10 @@ func Start(dataDir string) (string, error) {
 }
 
 func StartWithPublicServers(dataDir, serversJSON string) (string, error) {
+	return StartWithProfile(dataDir, serversJSON, "")
+}
+
+func StartWithProfile(dataDir, serversJSON, initialName string) (string, error) {
 	host.Lock()
 	defer host.Unlock()
 	if host.cancel != nil {
@@ -45,17 +48,6 @@ func StartWithPublicServers(dataDir, serversJSON string) (string, error) {
 	if err := os.MkdirAll(filepath.Join(dataDir, "bridge_cache", "client_avatars"), 0700); err != nil {
 		return "", err
 	}
-	// A fresh headset has no standalone server at localhost. The embedded
-	// server registers itself when the user starts it from the Worlds tab.
-	configPath := filepath.Join(dataDir, "client_config.json")
-	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
-		if err := clientcore.SaveProfileStore(configPath, clientcore.ClientProfileStore{ConfigVersion: 2}); err != nil {
-			return "", err
-		}
-	} else if err != nil {
-		return "", err
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(handshakeWriter, 1)
 	done := make(chan error, 1)
@@ -64,7 +56,8 @@ func StartWithPublicServers(dataDir, serversJSON string) (string, error) {
 			PublicServersJSON: serversJSON,
 			Edition:           "quest",
 			ListenAddr:        "127.0.0.1:0",
-			ConfigPath:        configPath,
+			ConfigPath:        filepath.Join(dataDir, "client_config.json"),
+			InitialName:       initialName,
 			BotConfigPath:     filepath.Join(dataDir, "bot_config.json"),
 			Stdout:            ready,
 		})

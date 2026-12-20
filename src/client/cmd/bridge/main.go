@@ -18,6 +18,7 @@ func main() {
 	edition := flag.String("edition", "sidecar", "bridge runtime edition (sidecar or bot)")
 	botMode := flag.Bool("bot", false, "start with AI Bot gateway enabled")
 	apiAddr := flag.String("api-addr", "", "override Bot automation HTTP/WS/MCP listen address")
+	initialName := flag.String("initial-name", "", "nickname for a new profile store only")
 	publicPath := flag.String("public-servers", "", "optional path to packaged public server list")
 	serverAddr := flag.String("server", "", "optional target VRMLanServer address to connect automatically on launch")
 	password := flag.String("password", "", "optional room password for -server")
@@ -50,6 +51,7 @@ func main() {
 
 	if err := desktop.RunSidecar(ctx, desktop.SidecarOptions{
 		PublicServersJSON: string(publicServers),
+		InitialName:       *initialName,
 		ListenAddr:        *listenAddr,
 		ConfigPath:        *cfgPath,
 		BotConfigPath:     *botCfgPath,

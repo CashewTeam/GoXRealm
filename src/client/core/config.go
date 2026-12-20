@@ -640,17 +640,24 @@ func (s *ClientProfileStore) DeleteProfile(uuid string) bool {
 // LoadOrCreateProfileStore loads client_config.json (auto-migrating legacy single-profile files),
 // or initializes a new store with one default profile.
 func LoadOrCreateProfileStore(path string) (ClientProfileStore, error) {
+	return LoadOrCreateProfileStoreWithDefaults(path, "", true)
+}
+
+// LoadOrCreateProfileStoreWithDefaults applies first-run choices only to a
+// missing store. An upgrade or second window must keep the existing identity.
+func LoadOrCreateProfileStoreWithDefaults(path, initialName string, addLocalServer bool) (ClientProfileStore, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			store := ClientProfileStore{
-				ConfigVersion: 2,
-				Servers: []SavedServer{{
+			store := ClientProfileStore{ConfigVersion: 2}
+			store.CreateProfile(initialName)
+			if addLocalServer {
+				store.Servers = []SavedServer{{
 					Name:        "本地服务器",
 					Host:        "127.0.0.1",
 					Port:        25545,
 					AutoConnect: true,
-				}},
+				}}
 			}
 			store.Normalize()
 			if saveErr := SaveProfileStore(path, store); saveErr != nil {

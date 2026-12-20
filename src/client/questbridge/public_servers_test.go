@@ -50,7 +50,7 @@ func TestPublicServerAnnouncements(t *testing.T) {
 		}
 	}
 	syncServers("[]")
-	ready, err := StartWithPublicServers(t.TempDir(), raw)
+	ready, err := StartWithProfile(t.TempDir(), raw, "初次见面 Quest")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +115,10 @@ func TestPublicServerAnnouncements(t *testing.T) {
 		return ""
 	}
 	id := check(&notice)
+	players := srv.ListSocialPlayers()
+	if len(players) != 2 || (players[0].Name != "初次见面 Quest" && players[1].Name != "初次见面 Quest") {
+		t.Fatal("first public connection did not use the chosen nickname")
+	}
 	// Opting out must preserve the active connection, including live updates.
 	disabled := fmt.Sprintf(`["%s"]`, id)
 	if err := hub.SyncServersWithPreferencesJSON("[]", disabled, false, "", "", ""); err != nil {

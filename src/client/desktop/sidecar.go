@@ -23,6 +23,7 @@ type SidecarAutoConnect struct {
 // SidecarOptions configures the headless vrm-bridge Sidecar runner for external engines (e.g. Godot 4).
 type SidecarOptions struct {
 	PublicServersJSON string
+	InitialName       string
 	ListenAddr        string
 	ConfigPath        string
 	BotConfigPath     string
@@ -97,13 +98,12 @@ func RunSidecar(ctx context.Context, opts SidecarOptions) error {
 	if err != nil {
 		return err
 	}
-	// On a fresh install a packaged LAN server may also be listening on
-	// localhost. Avoid signing into the same server twice with one identity.
-	if len(defaults) > 0 {
-		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-			if err := clientcore.SaveProfileStore(cfgPath, clientcore.ClientProfileStore{ConfigVersion: 2}); err != nil {
-				return err
-			}
+	// Persist the selected name before the manager starts any auto-connects.
+	// Quest and packaged servers do not need an extra localhost connection.
+	localDefault := edition != "quest" && len(defaults) == 0
+	if !localDefault || opts.InitialName != "" {
+		if _, err := clientcore.LoadOrCreateProfileStoreWithDefaults(cfgPath, opts.InitialName, localDefault); err != nil {
+			return err
 		}
 	}
 	bridge := newLocalBridge(bridgeOptions{
