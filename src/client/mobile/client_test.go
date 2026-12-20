@@ -580,8 +580,9 @@ func TestMobileEmbeddedServerChatVoiceAndRooms(t *testing.T) {
 
 	// Voice PCM16 round-trip + Little-Endian PollVoiceFrames decoding
 	pcm640 := make([]byte, 640)
-	for i := range pcm640 {
-		pcm640[i] = byte((i * 7) & 0xff)
+	for i := range 320 {
+		sample := int16(12000 * math.Sin(2*math.Pi*440*float64(i)/16000))
+		binary.LittleEndian.PutUint16(pcm640[i*2:], uint16(sample))
 	}
 	if err := m1.SendVoicePCM16(pcm640); err != nil {
 		t.Fatalf("SendVoicePCM16: %v", err)
@@ -606,8 +607,20 @@ func TestMobileEmbeddedServerChatVoiceAndRooms(t *testing.T) {
 	pid := binary.LittleEndian.Uint32(polled[2:6])
 	flags := binary.LittleEndian.Uint16(polled[10:12])
 	dlen := binary.LittleEndian.Uint16(polled[12:14])
-	if count != 1 || pid != uint32(m1.PlayerID()) || flags != protocol.FlagVoicePCM16 || dlen != 640 || !bytes.Equal(polled[14:], pcm640) {
+	if count != 1 || pid != uint32(m1.PlayerID()) || flags != protocol.FlagVoicePCM16 || dlen != 640 {
 		t.Fatalf("unexpected voice frame header/payload: count=%d pid=%d flags=%d len=%d", count, pid, flags, dlen)
+	}
+	// Opus has lookahead and is lossy. Check for the transmitted tone in
+	// the second half of the decoded PCM frame regardless of phase.
+	var sine, cosine float64
+	for i := 160; i < 320; i++ {
+		sample := float64(int16(binary.LittleEndian.Uint16(polled[14+i*2:])))
+		angle := 2 * math.Pi * 440 * float64(i) / 16000
+		sine += sample * math.Sin(angle)
+		cosine += sample * math.Cos(angle)
+	}
+	if math.Hypot(sine, cosine)/80 < 1000 {
+		t.Fatal("missing 440 Hz voice signal")
 	}
 	if empty, err := m2.PollVoiceFrames(16); err != nil || empty != nil {
 		t.Fatalf("expected empty queue on second PollVoiceFrames, len=%d err=%v", len(empty), err)

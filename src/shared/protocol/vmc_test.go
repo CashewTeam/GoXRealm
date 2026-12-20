@@ -254,3 +254,41 @@ func TestCompactPoseAndRemoteStatesRoundTrip(t *testing.T) {
 		t.Fatal("expected truncated remote states to fail")
 	}
 }
+
+func TestPackedVMCReconstructsBonesAndKeepsExtensionData(t *testing.T) {
+	frame := HumanoidPoseFrame{
+		Bones: []HumanoidBonePose{
+			{Bone: BoneHips, HasPos: true, Pos: [3]float32{.125, .92, -.2}, Rot: [4]float32{0, 0, 0, 1}},
+			{Bone: BoneLeftThumbMetacarpal, Rot: [4]float32{0, -.7071068, 0, .7071068}},
+		},
+		CustomBlends: map[string]float32{"GrinCustom": .25},
+		ApplyBlend:   true,
+	}
+	original := EncodePoseToVMCBundle(frame)
+	packed, ok := PackVMC(original)
+	if !ok || len(packed) >= len(original) {
+		t.Fatal("pose not packed")
+	}
+	bundle, ok := UnpackVMC(packed)
+	if !ok {
+		t.Fatal("pose not unpacked")
+	}
+	got, err := DecodeVMCBundleToPose(bundle, 0)
+	if err != nil || len(got.Bones) != 2 || got.Bones[0].Pos != frame.Bones[0].Pos || !got.ApplyBlend || got.CustomBlends["GrinCustom"] != .25 {
+		t.Fatalf("pose or custom blend lost: %+v %v", got, err)
+	}
+	for i, b := range got.Bones {
+		if b.Bone != frame.Bones[i].Bone {
+			t.Fatalf("bone alias changed: %v", b.Bone)
+		}
+		for axis, q := range b.Rot {
+			assertCloseF32(t, q, frame.Bones[i].Rot[axis], 1.0/32768, "Q15 rotation")
+		}
+	}
+	if _, ok := UnpackVMC(packed[:len(packed)-1]); ok {
+		t.Fatal("truncated extension accepted")
+	}
+	if _, ok := PackVMC([]byte("not a VMC bundle")); ok {
+		t.Fatal("unknown OSC must pass through unchanged")
+	}
+}

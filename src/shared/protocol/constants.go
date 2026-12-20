@@ -54,6 +54,7 @@ const (
 	FlagNone       uint16 = 0x0000
 	FlagVoiceOpus  uint16 = 0x0001
 	FlagVoicePCM16 uint16 = 0x0002
+	FlagPackedVMC  uint16 = 0x0200
 	FlagEncrypted  uint16 = 0x0100
 )
 

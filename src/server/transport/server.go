@@ -38,9 +38,9 @@ func (s *Server) SetUplinkMbps(mbps int) {
 	s.downloads.setUplink(mbps)
 }
 
-// DownloadBudgetMbps is the current aggregate limit for HTTP asset bodies. Zero means unlimited.
+// DownloadBudgetMbps is the current aggregate limit for HTTP asset bodies. Zero means paused or disabled according to UplinkMbps.
 func (s *Server) DownloadBudgetMbps() float64 {
-	return float64(s.downloads.rate(time.Now())) * 8 / 1_000_000
+	return float64(max(0, s.downloads.rate(time.Now()))) * 8 / 1_000_000
 }
 
 // Start binds ListenAddr and begins serving HTTP API + WebSocket on a single TCP port

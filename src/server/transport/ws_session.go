@@ -99,6 +99,7 @@ func (s *wsSession) SendBinary(data []byte) bool {
 		switch hdr.MsgType {
 		case protocol.MsgTransform, protocol.MsgVMCOSC:
 			key := rtFrameKey{playerID: hdr.PlayerID, msgType: hdr.MsgType}
+			s.downloads.trackMotion(motionStream{receiver: s.done, key: key}, len(data))
 			s.mu.Lock()
 			first := len(s.latestRT) == 0
 			s.latestRT[key] = data
@@ -137,7 +138,7 @@ func (s *wsSession) enqueueVoice(data []byte) {
 		if s.onDrop != nil {
 			s.onDrop()
 		}
-		s.downloads.record(now, 0, wsVoiceMaxAge)
+		s.downloads.record(now, 0, wsVoiceMaxAge, false)
 	}
 	s.notify()
 }
@@ -157,7 +158,7 @@ func (s *wsSession) takeVoice() []byte {
 		age := now.Sub(frame.queued)
 		s.pressure.observe(now, age)
 		if age >= slowWrite {
-			s.downloads.record(now, 0, age)
+			s.downloads.record(now, 0, age, false)
 		}
 		if age < wsVoiceMaxAge {
 			return frame.data
@@ -249,7 +250,8 @@ func (s *wsSession) writeLoop(ctx context.Context) {
 		}
 
 		now := time.Now()
-		wait := s.pressure.motionInterval(now) - now.Sub(lastBatch)
+		interval := max(s.pressure.motionInterval(now), s.downloads.motionInterval(now))
+		wait := interval - now.Sub(lastBatch)
 		if len(batch) == 0 && wait <= 0 {
 			batch = s.motionKeys(batch)
 			if len(batch) > 0 {
@@ -298,6 +300,11 @@ func (s *wsSession) writeFrame(parent context.Context, typ websocket.MessageType
 	now := time.Now()
 	delay := now.Sub(start)
 	s.pressure.observe(now, delay)
-	s.downloads.record(now, len(data), delay)
+	motion := false
+	if typ == websocket.MessageBinary {
+		hdr, _, decodeErr := protocol.DecodeBinaryFrame(data)
+		motion = decodeErr == nil && (hdr.MsgType == protocol.MsgVMCOSC || hdr.MsgType == protocol.MsgTransform)
+	}
+	s.downloads.record(now, len(data)+8, delay, motion)
 	return err
 }

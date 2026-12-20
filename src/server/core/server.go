@@ -1655,6 +1655,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		s.mu.Unlock()
 
 		welcome := protocol.WelcomeData{
+			CompactMedia:         hello.CompactMedia,
 			PlayerID:             pid,
 			UUID:                 playerUUID,
 			IsAdmin:              isAdmin,
@@ -1685,6 +1686,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	s.mu.Unlock()
 
 	welcome := protocol.WelcomeData{
+		CompactMedia:         hello.CompactMedia,
 		PlayerID:             pid,
 		UUID:                 playerUUID,
 		IsAdmin:              isAdmin,
@@ -2737,6 +2739,12 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 		senderPos = player.State().Transform.Pos
 	}
 
+	// Build the other representation at most once, and only for a mixed room.
+	packed := hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags == protocol.FlagPackedVMC
+	if packed && !player.compactMedia {
+		return
+	}
+	var alternate []byte
 	targets := room.Targets(playerID)
 	for _, target := range targets {
 		if target.sender == nil {
@@ -2751,9 +2759,34 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 				continue
 			}
 		}
-		if target.sender.SendBinary(relay) {
+		frame := relay
+		if hdr.MsgType == protocol.MsgVMCOSC && target.compactMedia != packed && (packed || hdr.Flags == protocol.FlagNone) {
+			if alternate == nil {
+				converted := hdr
+				converted.PlayerID = playerID
+				if packed {
+					osc, valid := protocol.UnpackVMC(payload)
+					if !valid {
+						return
+					}
+					converted.Flags = protocol.FlagNone
+					alternate = protocol.EncodeBinaryFrame(converted, osc)
+				} else if compact, ok := protocol.PackVMC(payload); ok {
+					converted.Flags = protocol.FlagPackedVMC
+					alternate = protocol.EncodeBinaryFrame(converted, compact)
+				} else {
+					alternate = relay
+				}
+			}
+			frame = alternate
+		}
+		// A legacy listener may join just before the sender receives player_join.
+		if hdr.MsgType == protocol.MsgVoice && hdr.Flags&protocol.FlagVoiceOpus != 0 && player.compactMedia && !target.compactMedia {
+			continue
+		}
+		if target.sender.SendBinary(frame) {
 			s.txPackets.Add(1)
-			s.txBytes.Add(uint64(len(relay)))
+			s.txBytes.Add(uint64(len(frame)))
 		} else {
 			s.droppedFrames.Add(1)
 		}

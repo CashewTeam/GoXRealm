@@ -108,17 +108,20 @@ type remotePlayerState struct {
 }
 
 type clientSession struct {
-	conn      *websocket.Conn
-	textCh    chan []byte
-	binFIFOCh chan []byte
-	latestMu  sync.Mutex
-	latestTF  []byte
-	latestVMC []byte
-	rtNotify  chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
-	errMu     sync.Mutex
-	closeErr  error
+	compactMedia  bool
+	voiceEncoder  opusSender
+	voiceDecoders opusReceivers
+	conn          *websocket.Conn
+	textCh        chan []byte
+	binFIFOCh     chan []byte
+	latestMu      sync.Mutex
+	latestTF      []byte
+	latestVMC     []byte
+	rtNotify      chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
+	errMu         sync.Mutex
+	closeErr      error
 }
 
 func newClientSession(conn *websocket.Conn) *clientSession {
@@ -422,6 +425,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	roomAuth := vrmcrypto.ComputeRoomAuth(opts.Password, clientPubB64)
 	helloBytes, err := protocol.MarshalEnvelope(protocol.TypeHello, c.seqText.Add(1), protocol.HelloData{
 		ProtocolVersion: protocol.ProtocolVersion,
+		CompactMedia:    true,
 		UUID:            clientUUID,
 		Name:            name,
 		ClientType:      opts.ClientType,
@@ -496,6 +500,8 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	sess := newClientSession(conn)
+	sess.compactMedia = welcome.CompactMedia
+	sess.voiceDecoders = make(opusReceivers)
 
 	c.mu.Lock()
 	c.conn = conn
@@ -1405,21 +1411,48 @@ func (c *Client) SendRawBinary(frame []byte) error {
 	connected := c.connected
 	pid := c.playerID
 	roomKey := c.roomKey
+	hdr, payload, err := protocol.DecodeBinaryFrame(frame)
+	// The server cannot transcode encrypted speech. A single older peer
+	// switches this room's senders back to PCM until that peer leaves.
+	useOpus := err == nil && sess != nil && sess.compactMedia && hdr.MsgType == protocol.MsgVoice && hdr.Flags == protocol.FlagVoicePCM16
+	if useOpus {
+		for _, peer := range c.players {
+			if peer.PlayerID != pid && !peer.CompactMedia {
+				useOpus = false
+				break
+			}
+		}
+	}
 	c.mu.RUnlock()
 	if !connected || sess == nil {
 		return errors.New("not connected")
 	}
-
 	out := frame
-	hdr, payload, err := protocol.DecodeBinaryFrame(frame)
 	if err == nil {
+		if sess.compactMedia && hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags == protocol.FlagNone {
+			if packed, ok := protocol.PackVMC(payload); ok {
+				hdr.Flags = protocol.FlagPackedVMC
+				out = protocol.EncodeBinaryFrame(hdr, packed)
+			}
+		}
+		if useOpus {
+			if packet := sess.voiceEncoder.encode(payload); packet != nil {
+				hdr.Flags = protocol.FlagVoiceOpus
+				payload = packet
+				if len(roomKey) != vrmcrypto.KeySize {
+					out = protocol.EncodeBinaryFrame(hdr, packet)
+				}
+			}
+		}
 		if hdr.MsgType == protocol.MsgVoice && len(roomKey) == vrmcrypto.KeySize && (hdr.Flags&protocol.FlagEncrypted == 0) {
 			hdr.PlayerID = pid
 			hdr.Flags |= protocol.FlagEncrypted
 			nonce := vrmcrypto.BinaryFrameNonce(hdr)
-			if ct, encErr := vrmcrypto.EncryptWithNonce(roomKey, nonce[:], payload); encErr == nil {
-				out = protocol.EncodeBinaryFrame(hdr, ct)
+			ct, encErr := vrmcrypto.EncryptWithNonce(roomKey, nonce[:], payload)
+			if encErr != nil {
+				return encErr
 			}
+			out = protocol.EncodeBinaryFrame(hdr, ct)
 		}
 		switch hdr.MsgType {
 		case protocol.MsgTransform:
@@ -1776,7 +1809,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 
 		switch mt {
 		case websocket.MessageText:
-			c.handleText(data)
+			c.handleText(data, sess)
 		case websocket.MessageBinary:
 			hdr, payload, err := protocol.DecodeBinaryFrame(data)
 			if err != nil {
@@ -1786,6 +1819,18 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 			outFrame := data
 			outPayload := payload
 
+			if hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags&protocol.FlagPackedVMC != 0 {
+				if !sess.compactMedia {
+					continue
+				}
+				var ok bool
+				outPayload, ok = protocol.UnpackVMC(payload)
+				if !ok {
+					continue
+				}
+				hdr.Flags &^= protocol.FlagPackedVMC
+				outFrame = protocol.EncodeBinaryFrame(hdr, outPayload)
+			}
 			if hdr.MsgType == protocol.MsgVoice {
 				if hdr.Flags&protocol.FlagEncrypted != 0 {
 					c.mu.RLock()
@@ -1802,6 +1847,14 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 					hdr.Flags &^= protocol.FlagEncrypted
 					outFrame = protocol.EncodeBinaryFrame(hdr, plain)
 					outPayload = plain
+				}
+				if sess.compactMedia && hdr.Flags == protocol.FlagVoiceOpus {
+					outPayload = sess.voiceDecoders.decode(hdr.PlayerID, outPayload)
+					if outPayload == nil {
+						continue
+					}
+					hdr.Flags = protocol.FlagVoicePCM16
+					outFrame = protocol.EncodeBinaryFrame(hdr, outPayload)
 				}
 				if hdr.PlayerID != c.PlayerID() && len(outPayload) > 0 && len(outPayload) <= 0xFFFF {
 					c.enqueueVoiceFrame(hdr.PlayerID, hdr.SeqNum, hdr.Flags, outPayload)
@@ -1840,7 +1893,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 	}
 }
 
-func (c *Client) handleText(raw []byte) {
+func (c *Client) handleText(raw []byte, sess *clientSession) {
 	var env protocol.Envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return
@@ -1871,6 +1924,7 @@ func (c *Client) handleText(raw []byte) {
 		if json.Unmarshal(env.Data, &ev) == nil {
 			c.mu.Lock()
 			delete(c.players, ev.PlayerID)
+			delete(sess.voiceDecoders, ev.PlayerID)
 			c.mu.Unlock()
 			c.deleteRemoteState(ev.PlayerID)
 			if cb.OnPlayerLeave != nil {
@@ -1913,6 +1967,7 @@ func (c *Client) handleText(raw []byte) {
 			if len(nextKey) == vrmcrypto.KeySize {
 				c.roomKey = nextKey
 			}
+			clear(sess.voiceDecoders)
 			c.players = make(map[uint32]protocol.PlayerState, len(ev.Players))
 			for _, p := range ev.Players {
 				c.players[p.PlayerID] = p
@@ -1940,6 +1995,7 @@ func (c *Client) handleText(raw []byte) {
 			c.seatIndex = 0
 			c.spawnTransform = protocol.DefaultTransform()
 			c.roomKey = nil
+			clear(sess.voiceDecoders)
 			c.players = make(map[uint32]protocol.PlayerState)
 			c.browserState = nil
 			c.mu.Unlock()

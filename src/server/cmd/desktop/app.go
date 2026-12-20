@@ -928,6 +928,8 @@ func (a *ServerApp) renderMetricsStrip(c *ui.Context, snap DashboardSnapshot) {
 		if snap.Running {
 			if snap.DownloadMbps > 0 {
 				bandwidthDetail += fmt.Sprintf(" · 下载上限 %.2f Mbps", snap.DownloadMbps)
+			} else if snap.Config.UplinkMbps > 0 {
+				bandwidthDetail += " · 下载暂停，优先保障实时通信"
 			} else {
 				bandwidthDetail += " · 下载不限速"
 			}
