@@ -193,7 +193,7 @@ func (s *Server) handleWorldGet(w http.ResponseWriter, r *http.Request) {
 	if meta.BundleScene != "" {
 		w.Header().Set("X-World-Scene-Name", meta.BundleScene)
 	}
-	http.ServeContent(w, r, serveName, modTime, f)
+	http.ServeContent(s.downloads.wrap(w, r), r, serveName, modTime, f)
 }
 
 func (s *Server) handleCoverHead(w http.ResponseWriter, r *http.Request) {
@@ -242,5 +242,5 @@ func (s *Server) handleCoverGet(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, hash, modTime, f)
+	http.ServeContent(s.downloads.wrap(w, r), r, hash, modTime, f)
 }

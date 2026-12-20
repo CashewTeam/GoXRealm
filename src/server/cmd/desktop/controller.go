@@ -40,6 +40,7 @@ type DashboardSnapshot struct {
 	RxPktsPerSec     float64
 	TxPktsPerSec     float64
 	RxKBPerSec       float64
+	DownloadMbps     float64
 	TxKBPerSec       float64
 	Logs             []core.DebugEvent
 	LastError        string
@@ -966,11 +967,15 @@ func (c *ServerController) SaveConfig(cfg core.Config) error {
 	c.mu.Lock()
 	c.cfg = cfg
 	server := c.coreSrv
+	gateway := c.gw
 	if !c.running {
 		c.lanAddresses = lanAddrs
 	}
 	c.lastError = ""
 	c.mu.Unlock()
+	if gateway != nil {
+		gateway.SetUplinkMbps(cfg.UplinkMbps)
+	}
 	if server != nil {
 		server.SetAnnouncement(cfg.Announcement)
 	}
@@ -1059,6 +1064,7 @@ func (c *ServerController) Close() {
 
 func (c *ServerController) Snapshot() DashboardSnapshot {
 	c.mu.Lock()
+	gateway := c.gw
 	running := c.running
 	coreSrv := c.coreSrv
 	cfg := c.cfg
@@ -1089,6 +1095,9 @@ func (c *ServerController) Snapshot() DashboardSnapshot {
 		LastError:        lastError,
 	}
 
+	if gateway != nil {
+		snap.DownloadMbps = gateway.DownloadBudgetMbps()
+	}
 	if coreSrv != nil {
 		snap.Status = coreSrv.GetStatus()
 		snap.Worlds = coreSrv.ListWorlds()

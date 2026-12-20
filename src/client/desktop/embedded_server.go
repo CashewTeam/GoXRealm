@@ -165,6 +165,7 @@ func (e *embeddedServerHost) Start(cfg clientcore.EmbeddedServerConfig, hostUUID
 	}
 
 	srvCfg := servercore.DefaultConfig()
+	srvCfg.UplinkMbps = 0 // Local embedded rooms do not share the public server uplink.
 	srvCfg.EnableUSDWorlds = true
 	srvCfg.ServerName = cfg.ServerName
 	srvCfg.ListenAddr = fmt.Sprintf(":%d", cfg.Port)

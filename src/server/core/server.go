@@ -2689,6 +2689,11 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 	}
 }
 
+// RecordDroppedFrame includes frames evicted after the transport accepted them.
+func (s *Server) RecordDroppedFrame() {
+	s.droppedFrames.Add(1)
+}
+
 // HandleBinaryFrame validates the 12-byte header, overwrites PlayerID to prevent spoofing,
 // updates cached transform when applicable, and relays the frame to other room members.
 func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {

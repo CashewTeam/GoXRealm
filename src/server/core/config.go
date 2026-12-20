@@ -37,6 +37,7 @@ type Config struct {
 	AvatarCacheTTLDays   int                     `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
 	HeartbeatTimeoutSec  int                     `json:"heartbeatTimeoutSec"`
 	EmptyRoomTTL         time.Duration           `json:"emptyRoomTtl,omitempty"`
+	UplinkMbps           int                     `json:"uplinkMbps"` // Shared upload budget for downloads, 0 disables shaping.
 	VoiceMaxDistance     float32                 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
 	EnableLANDiscovery   bool                    `json:"enableLanDiscovery"`
 	AdminUUIDs           []string                `json:"adminUuids,omitempty"`
@@ -64,6 +65,7 @@ func DefaultConfig() Config {
 		AvatarCacheTTLDays:  7,
 		HeartbeatTimeoutSec: 15,
 		EmptyRoomTTL:        DefaultEmptyRoomTTL,
+		UplinkMbps:          10,
 		VoiceMaxDistance:    0,
 		EnableLANDiscovery:  true,
 	}
@@ -103,6 +105,9 @@ func (c *Config) Normalize() {
 	}
 	if c.AvatarCacheTTLDays < 0 {
 		c.AvatarCacheTTLDays = 0
+	}
+	if c.UplinkMbps < 0 || c.UplinkMbps > 10000 {
+		c.UplinkMbps = def.UplinkMbps
 	}
 	if c.HeartbeatTimeoutSec <= 0 {
 		c.HeartbeatTimeoutSec = def.HeartbeatTimeoutSec

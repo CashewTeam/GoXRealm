@@ -19,7 +19,8 @@ import (
 
 // Server exposes the unified single-port HTTP + WebSocket gateway for core.Server.
 type Server struct {
-	core *core.Server
+	core      *core.Server
+	downloads *downloadLimiter
 
 	mu        sync.Mutex
 	httpSrv   *http.Server
@@ -29,7 +30,17 @@ type Server struct {
 }
 
 func NewServer(coreSrv *core.Server) *Server {
-	return &Server{core: coreSrv}
+	return &Server{core: coreSrv, downloads: newDownloadLimiter(coreSrv.Config().UplinkMbps)}
+}
+
+// SetUplinkMbps updates the shared download budget, including transfers in progress.
+func (s *Server) SetUplinkMbps(mbps int) {
+	s.downloads.setUplink(mbps)
+}
+
+// DownloadBudgetMbps is the current aggregate limit for HTTP asset bodies. Zero means unlimited.
+func (s *Server) DownloadBudgetMbps() float64 {
+	return float64(s.downloads.rate(time.Now())) * 8 / 1_000_000
 }
 
 // Start binds ListenAddr and begins serving HTTP API + WebSocket on a single TCP port
@@ -204,6 +215,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := newWSSession(conn)
+	sess.downloads = s.downloads
+	sess.onDrop = s.core.RecordDroppedFrame
 	defer sess.Close("handler_exit")
 
 	// Phase 1 handshake: client must send "hello" text frame within timeout.
@@ -243,7 +256,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := sess.SendText(welcomeBytes); err != nil {
+	// Send the welcome before any voice or movement queued during registration.
+	if err := sess.writeFrame(r.Context(), websocket.MessageText, welcomeBytes); err != nil {
 		return
 	}
 

@@ -56,13 +56,14 @@ func TestWSSessionConflatesTransformAndVMCPreservingVoiceFIFO(t *testing.T) {
 		t.Fatal("expected Voice frames to enqueue")
 	}
 
-	batch := sess.takeLatestRT()
+	batch := sess.motionKeys(nil)
 	if len(batch) != 3 {
 		t.Fatalf("expected 3 conflated realtime entries (p7 tf, p7 vmc, p9 tf), got %d", len(batch))
 	}
 
 	seen := make(map[rtFrameKey]uint32, len(batch))
-	for _, frame := range batch {
+	for _, key := range batch {
+		frame := sess.takeMotion(key)
 		hdr, _, err := protocol.DecodeBinaryFrame(frame)
 		if err != nil {
 			t.Fatalf("decode batch frame: %v", err)
@@ -79,16 +80,13 @@ func TestWSSessionConflatesTransformAndVMCPreservingVoiceFIFO(t *testing.T) {
 		t.Fatalf("expected player 9 latest Transform seq=1, got %d", got)
 	}
 
-	if extra := sess.takeLatestRT(); len(extra) != 0 {
+	if extra := sess.motionKeys(nil); len(extra) != 0 {
 		t.Fatalf("expected drained latestRT map, got %d remaining", len(extra))
 	}
 
 	// Verify MsgVoice frames remained FIFO and ordered.
-	if len(sess.binCh) != 2 {
-		t.Fatalf("expected 2 FIFO voice frames in binCh, got %d", len(sess.binCh))
-	}
-	f1 := <-sess.binCh
-	f2 := <-sess.binCh
+	f1 := sess.takeVoice()
+	f2 := sess.takeVoice()
 	h1, _, _ := protocol.DecodeBinaryFrame(f1)
 	h2, _, _ := protocol.DecodeBinaryFrame(f2)
 	if h1.SeqNum != 100 || h2.SeqNum != 101 {

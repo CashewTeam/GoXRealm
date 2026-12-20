@@ -114,6 +114,7 @@ type ServerApp struct {
 	cfgMaxAvatarMB     string
 	cfgMaxCacheMB      string
 	cfgAvatarTTLDays   string
+	cfgUplinkMbps      string
 	cfgVoiceMaxDist    string
 	cfgHeartbeatSec    string
 	cfgEnableDiscovery bool
@@ -725,6 +726,7 @@ func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	a.cfgMaxAvatarMB = strconv.FormatInt(cfg.MaxAvatarBytes/(1024*1024), 10)
 	a.cfgMaxCacheMB = strconv.FormatInt(cfg.MaxCacheBytes/(1024*1024), 10)
 	a.cfgAvatarTTLDays = strconv.Itoa(cfg.AvatarCacheTTLDays)
+	a.cfgUplinkMbps = strconv.Itoa(cfg.UplinkMbps)
 	a.cfgVoiceMaxDist = strconv.FormatFloat(float64(cfg.VoiceMaxDistance), 'f', -1, 32)
 	a.cfgHeartbeatSec = strconv.Itoa(cfg.HeartbeatTimeoutSec)
 	a.cfgEnableDiscovery = cfg.EnableLANDiscovery
@@ -748,6 +750,10 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 	ttlDays, err := strconv.Atoi(strings.TrimSpace(a.cfgAvatarTTLDays))
 	if err != nil || ttlDays < 0 || ttlDays > 3650 {
 		return core.Config{}, fmt.Errorf("缓存过期天数必须为 0~3650 的整数（0 表示不过期）")
+	}
+	uplink, err := strconv.Atoi(strings.TrimSpace(a.cfgUplinkMbps))
+	if err != nil || uplink < 0 || uplink > 10000 {
+		return core.Config{}, fmt.Errorf("上行带宽必须为 0~10000 的整数（0 表示不限速）")
 	}
 	voiceDist, err := strconv.ParseFloat(strings.TrimSpace(a.cfgVoiceMaxDist), 32)
 	if err != nil || voiceDist < 0 {
@@ -798,6 +804,7 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		MaxCacheBytes:       maxCacheMB * 1024 * 1024,
 		AvatarCacheTTLDays:  ttlDays,
 		HeartbeatTimeoutSec: hbSec,
+		UplinkMbps:          uplink,
 		VoiceMaxDistance:    float32(voiceDist),
 		EnableLANDiscovery:  a.cfgEnableDiscovery,
 		AdminUUIDs:          append([]string(nil), prev.AdminUUIDs...),
@@ -917,11 +924,19 @@ func (a *ServerApp) renderMetricsStrip(c *ui.Context, snap DashboardSnapshot) {
 			fmt.Sprintf("↓%.0f / ↑%.0f pkt/s", snap.RxPktsPerSec, snap.TxPktsPerSec),
 			fmt.Sprintf("累计 ↓%d / ↑%d 包", snap.Status.RxPackets, snap.Status.TxPackets),
 		)
+		bandwidthDetail := fmt.Sprintf("丢帧 %d", snap.Status.DroppedFrames)
+		if snap.Running {
+			if snap.DownloadMbps > 0 {
+				bandwidthDetail += fmt.Sprintf(" · 下载上限 %.2f Mbps", snap.DownloadMbps)
+			} else {
+				bandwidthDetail += " · 下载不限速"
+			}
+		}
 		a.metricCard(
 			c,
 			"实时带宽",
 			fmt.Sprintf("↓%.1f / ↑%.1f KB/s", snap.RxKBPerSec, snap.TxKBPerSec),
-			fmt.Sprintf("丢弃实时帧: %d", snap.Status.DroppedFrames),
+			bandwidthDetail,
 		)
 		a.metricCard(
 			c,
@@ -1839,6 +1854,9 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Field(c, "缓存自动过期天数 (天，0 = 不过期)", func() {
 						ui.TextInput(c, &a.cfgAvatarTTLDays).FillWidth().Placeholder("7")
 					})
+					ui.Field(c, "上行带宽 (Mbps，0 = 不限制资源下载)", func() {
+						ui.TextInput(c, &a.cfgUplinkMbps).FillWidth().Placeholder("10")
+					})
 					ui.Field(c, "语音最大传播距离 (米，0 = 房间内不限制)", func() {
 						ui.TextInput(c, &a.cfgVoiceMaxDist).FillWidth().Placeholder("0")
 					})
@@ -1860,7 +1878,7 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 						a.configFeedback = "保存失败：" + err.Error()
 						a.configFeedbackErr = true
 					} else {
-						a.configFeedback = "配置已保存（公告立即生效，其他设置重启生效）"
+						a.configFeedback = "配置已保存（公告和上行带宽立即生效，其他设置重启生效）"
 						a.configFeedbackErr = false
 					}
 				}

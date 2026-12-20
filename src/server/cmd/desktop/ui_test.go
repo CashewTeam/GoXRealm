@@ -44,6 +44,17 @@ func TestServerControllerLifecycleAndNativeUIViews(t *testing.T) {
 		t.Fatalf("expected running server with bound addr, got %+v", snap)
 	}
 
+	if snap.DownloadMbps != 9.5 {
+		t.Fatalf("expected 9.5 Mbps idle download budget, got %v", snap.DownloadMbps)
+	}
+	cfg.UplinkMbps = 20
+	if err := ctrl.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if updated := ctrl.Snapshot(); updated.DownloadMbps != 19 || updated.BoundAddr != snap.BoundAddr {
+		t.Fatal("uplink change was not applied to the running server")
+	}
+
 	// Connect a real client/core instance and verify Rooms snapshot reflects it
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

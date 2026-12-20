@@ -92,5 +92,5 @@ func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, hash+".vrm", modTime, rs)
+	http.ServeContent(s.downloads.wrap(w, r), r, hash+".vrm", modTime, rs)
 }

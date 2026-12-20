@@ -107,6 +107,7 @@ func (e *EmbeddedServer) StartWithHost(
 	e.mu.Unlock()
 
 	cfg := core.DefaultConfig()
+	cfg.UplinkMbps = 0 // Local embedded rooms do not share the public server uplink.
 	cfg.EnableUSDWorlds = true
 	if strings.TrimSpace(serverName) != "" {
 		cfg.ServerName = strings.TrimSpace(serverName)
