@@ -1,0 +1,148 @@
+name: Release server
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: '构建 Windows x64'
+        type: boolean
+        default: true
+      linux:
+        description: '构建 Linux x64'
+        type: boolean
+        default: true
+      macos:
+        description: '构建 macOS ARM64'
+        type: boolean
+        default: true
+      tag:
+        description: 'Release tag（可选，如 v1.2.0，留空仅构建）'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.platforms.outputs.selected }}
+    steps:
+      - name: Select platforms
+        id: platforms
+        shell: python
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          import json
+          import os
+
+          inputs = json.loads(os.environ["INPUTS"])
+          platforms = {
+              "windows": {"os": "windows-latest", "target": "windows-amd64"},
+              "linux": {"os": "ubuntu-latest", "target": "linux-amd64"},
+              "macos": {"os": "macos-15", "target": "macos-arm64"},
+          }
+          selected = [config for key, config in platforms.items() if inputs[key]]
+          if not selected:
+              raise SystemExit("请至少选择一个构建平台")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("selected=" + json.dumps(selected), file=output)
+
+      - name: Validate version
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ || "$TAG" == *..* || "$TAG" == *. ]]; then
+            echo "::error::Expected v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '0'
+      PACKAGE: GoXRealm-Server-${{ inputs.tag || format('build-{0}', github.run_number) }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 ./src/server/builtinworlds
+      - name: Build Windows CLI and GUI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = "bin/server"
+          New-Item -ItemType Directory -Force -Path $out, packages | Out-Null
+          go build -trimpath -o "$out/vrm-server.exe" ./src/server/cmd/headless
+          if ($LASTEXITCODE) { exit 1 }
+          go build -trimpath -ldflags="-H=windowsgui" -o "$out/vrm-server-ui.exe" ./src/server/cmd/desktop
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item tools/world-toolkit -Destination $out -Recurse
+          Copy-Item README.server.md -Destination $out
+          Compress-Archive "$out/*" "packages/$env:PACKAGE.zip"
+      - name: Build Unix CLI and GUI
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir packages
+          bash scripts/build.sh --server-only
+          cp README.server.md bin/server/
+          test -x bin/server/vrm-server
+          test -x bin/server/vrm-server-ui
+          test -f bin/server/world-toolkit/README.md
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign --verify --deep --strict bin/server/GoXRealmServer.app
+            ditto -c -k --norsrc bin/server "packages/$PACKAGE.zip"
+          else
+            tar -C bin/server -czf "packages/$PACKAGE.tar.gz" .
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: package-${{ matrix.target }}
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [prepare, build]
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+      - name: Publish GitHub Release
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --generate-notes ./*
