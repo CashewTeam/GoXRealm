@@ -2,14 +2,41 @@ package main
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"vrmlanserver/src/client/desktop"
 )
+
+// Set by the desktop build overlay. Standalone bridges have no defaults.
+var serverListKey, serverListData string
+
+func packagedServers() ([]byte, error) {
+	key, err := base64.StdEncoding.DecodeString(serverListKey)
+	if err != nil {
+		return nil, err
+	}
+	data, err := base64.StdEncoding.DecodeString(serverListData)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	return gcm.Open(nil, nil, data, nil)
+}
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:0", "loopback HTTP/WS listen address")
@@ -32,6 +59,13 @@ func main() {
 		data, err := os.ReadFile(*publicPath)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "cannot read public server list:", err)
+			os.Exit(1)
+		}
+		publicServers = data
+	} else if serverListData != "" && !*botMode && !strings.EqualFold(*edition, "bot") {
+		data, err := packagedServers()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cannot decrypt packaged public server list")
 			os.Exit(1)
 		}
 		publicServers = data
