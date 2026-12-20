@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,24 +61,25 @@ type hubServerInput struct {
 }
 
 type hubServerConnView struct {
-	ID          string              `json:"id"`
-	Name        string              `json:"name"`
-	Addr        string              `json:"addr"`
-	AutoConnect bool                `json:"autoConnect"`
-	HasPassword          bool                 `json:"hasPassword"`
-	IsEmbedded           bool                 `json:"isEmbedded"`
-	IsAdmin              bool                 `json:"isAdmin"`
-	AdminPasswordEnabled bool                 `json:"adminPasswordEnabled"`
-	WorldAdminUnlocked   bool                 `json:"worldAdminUnlocked"`
-	CanManageWorlds      bool                 `json:"canManageWorlds"`
-	State                string               `json:"state"`
-	InRoom      bool                `json:"inRoom"`
-	RoomID      uint32              `json:"roomId,omitempty"`
-	RoomName    string              `json:"roomName,omitempty"`
-	RTTMs       int64                `json:"rttMs"`
-	LastError   string               `json:"lastError,omitempty"`
-	Rooms       []protocol.RoomInfo  `json:"rooms"`
-	Worlds      []protocol.WorldInfo `json:"worlds"`
+	ID                   string                 `json:"id"`
+	Name                 string                 `json:"name"`
+	Addr                 string                 `json:"addr"`
+	AutoConnect          bool                   `json:"autoConnect"`
+	HasPassword          bool                   `json:"hasPassword"`
+	IsEmbedded           bool                   `json:"isEmbedded"`
+	IsAdmin              bool                   `json:"isAdmin"`
+	Announcement         *protocol.Announcement `json:"announcement,omitempty"`
+	AdminPasswordEnabled bool                   `json:"adminPasswordEnabled"`
+	WorldAdminUnlocked   bool                   `json:"worldAdminUnlocked"`
+	CanManageWorlds      bool                   `json:"canManageWorlds"`
+	State                string                 `json:"state"`
+	InRoom               bool                   `json:"inRoom"`
+	RoomID               uint32                 `json:"roomId,omitempty"`
+	RoomName             string                 `json:"roomName,omitempty"`
+	RTTMs                int64                  `json:"rttMs"`
+	LastError            string                 `json:"lastError,omitempty"`
+	Rooms                []protocol.RoomInfo    `json:"rooms"`
+	Worlds               []protocol.WorldInfo   `json:"worlds"`
 }
 
 type hubConnectionsSnapshot struct {
@@ -127,6 +129,7 @@ type managedHubConn struct {
 // MobileHub manages multiple simultaneous persistent social connections plus at most one active
 // XR 3D room session for Android / PICO clients.
 type MobileHub struct {
+	publicServers    []clientcore.SavedServer
 	mu               sync.RWMutex
 	listener         HubListener
 	rootCtx          context.Context
@@ -330,6 +333,31 @@ func (h *MobileHub) SetFriendUUIDsJSON(uuidsJSON string) error {
 	return nil
 }
 
+// SetPublicServersJSON installs packaged defaults before the first SyncServersJSON.
+func (h *MobileHub) SetPublicServersJSON(raw string) error {
+	servers, err := clientcore.ParsePublicServers(raw)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.publicServers = servers
+	h.mu.Unlock()
+	return nil
+}
+
+// PublicWorldPassword lets the native PICO world loader decrypt assets without
+// copying a packaged password into profile preferences or UI state.
+func (h *MobileHub) PublicWorldPassword(serverID string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, srv := range h.publicServers {
+		if srv.ID == serverID {
+			return srv.Password
+		}
+	}
+	return ""
+}
+
 func (h *MobileHub) SyncServersJSON(
 	serversJSON string,
 	embeddedRunning bool,
@@ -337,6 +365,18 @@ func (h *MobileHub) SyncServersJSON(
 	embeddedName string,
 	embeddedPassword string,
 ) error {
+	return h.SyncServersWithPreferencesJSON(serversJSON, "[]", embeddedRunning, embeddedAddr, embeddedName, embeddedPassword)
+}
+
+func (h *MobileHub) SyncServersWithPreferencesJSON(
+	serversJSON, disabledPublicServersJSON string,
+	embeddedRunning bool,
+	embeddedAddr, embeddedName, embeddedPassword string,
+) error {
+	var disabled []string
+	if err := json.Unmarshal([]byte(disabledPublicServersJSON), &disabled); err != nil {
+		return err
+	}
 	var inputs []hubServerInput
 	if strings.TrimSpace(serversJSON) != "" {
 		if err := json.Unmarshal([]byte(serversJSON), &inputs); err != nil {
@@ -348,6 +388,26 @@ func (h *MobileHub) SyncServersJSON(
 	if h.stopped {
 		h.mu.Unlock()
 		return errors.New("hub closed")
+	}
+
+	if len(h.publicServers) > 0 {
+		occupied := make(map[string]bool)
+		if embeddedRunning {
+			occupied[normalizeMobileHTTPKey(embeddedAddr)] = true
+		}
+		for _, srv := range inputs {
+			occupied[normalizeMobileHTTPKey(srv.Address)] = true
+			occupied[srv.ID] = true
+		}
+		for _, srv := range h.publicServers {
+			addr := net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))
+			if !occupied[normalizeMobileHTTPKey(addr)] && !occupied[srv.ID] {
+				inputs = append(inputs, hubServerInput{
+					ID: srv.ID, Name: srv.Name, Address: addr, Password: srv.Password,
+					AutoConnect: !slices.Contains(disabled, srv.ID),
+				})
+			}
+		}
 	}
 
 	keepIDs := make(map[string]struct{})
@@ -411,6 +471,9 @@ func (h *MobileHub) SyncServersJSON(
 		mc.addr = addr
 		mc.httpBase = hb
 		mc.password = srv.Password
+		if srv.AutoConnect && !mc.autoConnect && strings.HasPrefix(srv.ID, "public-") {
+			mc.manualClosed = false
+		}
 		mc.autoConnect = srv.AutoConnect
 		mc.isEmbedded = false
 		if addrChanged && mc.client != nil && mc.client.IsConnected() {
@@ -453,6 +516,15 @@ func (h *MobileHub) SyncServersJSON(
 		} else if mc.connCancel != nil {
 			mc.connCancel()
 			mc.connCancel = nil
+			if strings.HasPrefix(mc.id, "public-") {
+				// Keep an established login, but cancel an unfinished auto-dial.
+				if !mc.client.IsConnected() {
+					mc.manualClosed = true
+					mc.state = "disconnected"
+					mc.lastError = ""
+				}
+				continue
+			}
 			if !mc.autoConnect && !mc.isEmbedded && mc.client != nil && mc.client.IsConnected() && !mc.client.InRoom() {
 				stopAutoIDs = append(stopAutoIDs, mc)
 			}
@@ -478,6 +550,10 @@ func (h *MobileHub) SyncServersJSON(
 }
 
 func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, timeoutMs int) error {
+	return h.connectServer(h.rootCtx, serverID, passwordOverride, timeoutMs)
+}
+
+func (h *MobileHub) connectServer(parent context.Context, serverID string, passwordOverride string, timeoutMs int) error {
 	if timeoutMs <= 0 {
 		timeoutMs = 8000
 	}
@@ -500,8 +576,11 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 		h.mu.Unlock()
 		return errors.New("hub closed")
 	}
-	mc = h.conns[serverID]
-	if mc == nil {
+	if parent.Err() != nil {
+		h.mu.Unlock()
+		return parent.Err()
+	}
+	if h.conns[serverID] != mc {
 		h.mu.Unlock()
 		return errors.New("server not found")
 	}
@@ -533,7 +612,7 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 
 	h.emitConnectionsChanged()
 
-	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	_, err := cl.Connect(ctx, clientcore.ConnectOptions{
 		ServerAddr:  addr,
@@ -547,7 +626,7 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 	})
 	if err != nil {
 		h.mu.Lock()
-		if mc2 := h.conns[serverID]; mc2 != nil {
+		if mc2 := h.conns[serverID]; mc2 == mc && !mc.manualClosed {
 			mc2.state = "error"
 			mc2.lastError = err.Error()
 		}
@@ -557,11 +636,14 @@ func (h *MobileHub) ConnectServer(serverID string, passwordOverride string, time
 	}
 
 	h.mu.Lock()
-	if mc2 := h.conns[serverID]; mc2 != nil {
-		mc2.state = "connected"
-		mc2.lastError = ""
-		mc2.rttMs = cl.RTTMs()
+	if h.conns[serverID] != mc || mc.manualClosed {
+		h.mu.Unlock()
+		cl.Disconnect()
+		return context.Canceled
 	}
+	mc.state = "connected"
+	mc.lastError = ""
+	mc.rttMs = cl.RTTMs()
 	friends := append([]string(nil), h.friendUUIDs...)
 	h.mu.Unlock()
 
@@ -1689,6 +1771,7 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 			h.emitRoomsUpdated(serverID, rooms)
 			h.emitConnectionsChanged()
 		},
+		OnAnnouncementChanged: h.emitConnectionsChanged,
 		OnRoomsUpdated: func(ev protocol.RoomsUpdatedData) {
 			rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
 			if rooms == nil {
@@ -1937,7 +2020,7 @@ func (h *MobileHub) startAutoLoop(serverID string) {
 				return
 			}
 
-			err := h.ConnectServer(serverID, "", 6000)
+			err := h.connectServer(loopCtx, serverID, "", 6000)
 			if err == nil {
 				h.mu.Lock()
 				if mc2 := h.conns[serverID]; mc2 != nil && mc2.loopGen == gen {
@@ -1960,7 +2043,7 @@ func (h *MobileHub) startAutoLoop(serverID string) {
 				attempt++
 			}
 			h.mu.Lock()
-			if mc2 := h.conns[serverID]; mc2 != nil && mc2.state != "connected" {
+			if mc2 := h.conns[serverID]; mc2 != nil && mc2.loopGen == gen && !mc2.manualClosed && mc2.state != "connected" {
 				mc2.state = "reconnecting"
 			}
 			h.mu.Unlock()
@@ -2086,6 +2169,7 @@ func (h *MobileHub) snapshotConnections() hubConnectionsSnapshot {
 			HasPassword:          mc.password != "",
 			IsEmbedded:           mc.isEmbedded,
 			IsAdmin:              isAdmin,
+			Announcement:         mc.client.Announcement(),
 			AdminPasswordEnabled: adminPwdEnabled,
 			WorldAdminUnlocked:   worldAdminUnlocked,
 			CanManageWorlds:      canManageWorlds,

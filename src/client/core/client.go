@@ -61,33 +61,34 @@ type ConnectOptions struct {
 
 // Callbacks receives asynchronous events from Client. All handlers are optional.
 type Callbacks struct {
-	OnConnected         func(welcome protocol.WelcomeData)
-	OnDisconnected      func(err error)
-	OnPlayerJoin        func(p protocol.PlayerState)
-	OnPlayerLeave       func(ev protocol.PlayerLeaveData)
-	OnAvatarUpdate      func(ev protocol.AvatarUpdatedData)
-	OnRoomSwitched      func(ev protocol.RoomSwitchedData)
-	OnRoomLeft          func(ev protocol.RoomLeftData)
-	OnRoomList          func(ev protocol.RoomsResponse)
-	OnRoomsUpdated      func(ev protocol.RoomsUpdatedData)
-	OnWorldList         func(ev protocol.WorldsResponse)
-	OnWorldsUpdated     func(ev protocol.WorldsUpdatedData)
-	OnSeatUpdated       func(ev protocol.SeatUpdatedData)
-	OnRoomLayoutUpdated func(ev protocol.RoomLayoutUpdatedData)
-	OnRoomWorldUpdated  func(ev protocol.RoomWorldUpdatedData)
-	OnXRWorldSync       func(ev protocol.XRWorldSyncData)
-	OnPlayerRoleUpdated func(ev protocol.PlayerRoleUpdatedData)
-	OnChat              func(msg protocol.ChatBroadcastData)
-	OnDirectMessage     func(msg protocol.DMMessageData)
-	OnDirectMessageAck  func(ack protocol.DMAckData)
-	OnPresenceResult    func(ev protocol.PresenceResultData)
-	OnPresenceUpdate    func(ev protocol.PresenceUpdateData)
-	OnPlayerPhoto       func(photo protocol.PlayerPhotoBroadcastData)
-	OnPlayerStatus      func(ev protocol.PlayerStatusBroadcastData)
-	OnBrowserState      func(ev protocol.BrowserStateData)
-	OnBinaryFrame       func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
-	OnPong              func(rttMs int64)
-	OnServerError       func(ev protocol.ErrorData)
+	OnConnected           func(welcome protocol.WelcomeData)
+	OnDisconnected        func(err error)
+	OnPlayerJoin          func(p protocol.PlayerState)
+	OnPlayerLeave         func(ev protocol.PlayerLeaveData)
+	OnAvatarUpdate        func(ev protocol.AvatarUpdatedData)
+	OnRoomSwitched        func(ev protocol.RoomSwitchedData)
+	OnRoomLeft            func(ev protocol.RoomLeftData)
+	OnRoomList            func(ev protocol.RoomsResponse)
+	OnAnnouncementChanged func()
+	OnRoomsUpdated        func(ev protocol.RoomsUpdatedData)
+	OnWorldList           func(ev protocol.WorldsResponse)
+	OnWorldsUpdated       func(ev protocol.WorldsUpdatedData)
+	OnSeatUpdated         func(ev protocol.SeatUpdatedData)
+	OnRoomLayoutUpdated   func(ev protocol.RoomLayoutUpdatedData)
+	OnRoomWorldUpdated    func(ev protocol.RoomWorldUpdatedData)
+	OnXRWorldSync         func(ev protocol.XRWorldSyncData)
+	OnPlayerRoleUpdated   func(ev protocol.PlayerRoleUpdatedData)
+	OnChat                func(msg protocol.ChatBroadcastData)
+	OnDirectMessage       func(msg protocol.DMMessageData)
+	OnDirectMessageAck    func(ack protocol.DMAckData)
+	OnPresenceResult      func(ev protocol.PresenceResultData)
+	OnPresenceUpdate      func(ev protocol.PresenceUpdateData)
+	OnPlayerPhoto         func(photo protocol.PlayerPhotoBroadcastData)
+	OnPlayerStatus        func(ev protocol.PlayerStatusBroadcastData)
+	OnBrowserState        func(ev protocol.BrowserStateData)
+	OnBinaryFrame         func(hdr protocol.BinaryHeader, rawFrame []byte, payload []byte)
+	OnPong                func(rttMs int64)
+	OnServerError         func(ev protocol.ErrorData)
 }
 
 type remotePlayerState struct {
@@ -210,36 +211,37 @@ func (s *clientSession) enqueueLatestVMC(frame []byte) error {
 // Client is the shared pure-Go networking client used by Desktop (MyGo), Headless, and Android/PICO apps.
 // It transparently handles X25519 key exchange and AES-256-GCM encryption for VRM, voice, and chat.
 type Client struct {
-	mu             sync.RWMutex
-	conn           *websocket.Conn
-	sess           *clientSession
-	cancel         context.CancelFunc
-	connected      bool
-	serverBase     string // normalized "http(s)://host:port"
+	mu                   sync.RWMutex
+	conn                 *websocket.Conn
+	sess                 *clientSession
+	cancel               context.CancelFunc
+	connected            bool
+	serverBase           string // normalized "http(s)://host:port"
 	playerID             uint32
 	playerUUID           string
 	isAdmin              bool
+	announcement         *protocol.Announcement
 	adminPasswordEnabled bool
 	worldAdminUnlocked   bool
 	room                 protocol.RoomInfo
-	seatIndex      int
-	spawnTransform protocol.Transform
-	players        map[uint32]protocol.PlayerState
-	browserState   *protocol.BrowserStateData
-	sessionKey     []byte
-	sessionToken   string
-	roomKey        []byte
-	callbacks      Callbacks
-	avatarCache    *AvatarCache
-	httpClient     *http.Client
-	rttMs          atomic.Int64
-	lastRxUnixMs   atomic.Int64
-	rtIntervalNs   atomic.Int64
-	hbTimeoutNs    atomic.Int64
-	seqText        atomic.Uint32
-	seqTrans       atomic.Uint32
-	seqVMC         atomic.Uint32
-	seqVoice       atomic.Uint32
+	seatIndex            int
+	spawnTransform       protocol.Transform
+	players              map[uint32]protocol.PlayerState
+	browserState         *protocol.BrowserStateData
+	sessionKey           []byte
+	sessionToken         string
+	roomKey              []byte
+	callbacks            Callbacks
+	avatarCache          *AvatarCache
+	httpClient           *http.Client
+	rttMs                atomic.Int64
+	lastRxUnixMs         atomic.Int64
+	rtIntervalNs         atomic.Int64
+	hbTimeoutNs          atomic.Int64
+	seqText              atomic.Uint32
+	seqTrans             atomic.Uint32
+	seqVMC               atomic.Uint32
+	seqVoice             atomic.Uint32
 
 	remoteMu      sync.RWMutex
 	remoteStates  map[uint32]*remotePlayerState
@@ -501,6 +503,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 		c.playerUUID = clientUUID
 	}
 	c.isAdmin = welcome.IsAdmin
+	c.announcement = welcome.Announcement
 	c.adminPasswordEnabled = welcome.AdminPasswordEnabled
 	c.worldAdminUnlocked = false
 	c.room = welcome.Room
@@ -548,6 +551,7 @@ func (c *Client) Disconnect() {
 	c.cancel = nil
 	c.connected = false
 	c.isAdmin = false
+	c.announcement = nil
 	c.adminPasswordEnabled = false
 	c.worldAdminUnlocked = false
 	c.sessionKey = nil
@@ -609,6 +613,19 @@ func (c *Client) IsAdmin() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.isAdmin
+}
+
+func (c *Client) Announcement() *protocol.Announcement {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.connected || c.announcement == nil || !c.announcement.Enabled {
+		return nil
+	}
+	notice := *c.announcement
+	return &notice
 }
 
 func (c *Client) AdminPasswordEnabled() bool {
@@ -1094,6 +1111,9 @@ func (c *Client) SetWorldSubscribed(subscribed bool) error {
 
 // SendBrowserControl sends a room shared-browser control action to the server.
 func (c *Client) SendBrowserControl(req protocol.BrowserControlRequest) error {
+	if req.RoomID != nil && (!c.InRoom() || *req.RoomID != c.Room().RoomID) {
+		return errors.New("browser room changed")
+	}
 	raw, err := protocol.MarshalEnvelope(protocol.TypeBrowserControl, c.seqText.Add(1), req)
 	if err != nil {
 		return err
@@ -1922,6 +1942,16 @@ func (c *Client) handleText(raw []byte) {
 				cb.OnWorldsUpdated(ev)
 			}
 		}
+	case protocol.TypeAnnouncement:
+		var notice protocol.Announcement
+		if json.Unmarshal(env.Data, &notice) == nil {
+			c.mu.Lock()
+			c.announcement = &notice
+			c.mu.Unlock()
+			if cb.OnAnnouncementChanged != nil {
+				cb.OnAnnouncementChanged()
+			}
+		}
 	case protocol.TypeRoomsUpdated:
 		var ev protocol.RoomsUpdatedData
 		if json.Unmarshal(env.Data, &ev) == nil {
@@ -2114,6 +2144,10 @@ func (c *Client) handleText(raw []byte) {
 		var ev protocol.BrowserStateData
 		if json.Unmarshal(env.Data, &ev) == nil {
 			c.mu.Lock()
+			if !c.inRoom.Load() || ev.RoomID != c.room.RoomID {
+				c.mu.Unlock()
+				return
+			}
 			if ev.Active {
 				cp := ev
 				c.browserState = &cp

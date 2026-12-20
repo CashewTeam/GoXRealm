@@ -471,3 +471,66 @@ func TestBrowserLateJoinerSnapshotControllerLeaveAndEmptyReset(t *testing.T) {
 		t.Fatalf("expected browserState reset after room became empty, got %+v", wD.Browser)
 	}
 }
+
+func TestPermanentRoomBrowserExpiresOnlyAfterContinuousVacancy(t *testing.T) {
+	for _, kind := range []string{"lobby", "built-in", "custom-world"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.AvatarCacheDir = t.TempDir()
+			srv := NewServer(cfg)
+			room := srv.rooms[protocol.LobbyRoomID]
+			if kind != "lobby" {
+				room = newRoom(1, kind, 6, protocol.RoomLayoutRound, protocol.WorldTypeUSD)
+				room.SetPersistent(true)
+				room.SetBuiltInDemo(kind == "built-in")
+				srv.rooms[room.ID] = room
+			}
+			hello := protocol.HelloData{
+				ProtocolVersion: protocol.ProtocolVersion,
+				UUID:            "00000000-0000-4000-8000-000000000501",
+				Name:            "Alice", ClientType: protocol.ClientTypeXR, RoomID: room.ID,
+			}
+			player, _, err := srv.RegisterPlayer(hello, &mockSender{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const url = "https://example.org/watch"
+			sendBrowserControl(t, srv, player.ID, 1, protocol.BrowserControlRequest{
+				Action: protocol.BrowserActionNavigate, URL: url, HasVideo: true, PositionSec: 15,
+			})
+			srv.UnregisterPlayer(player.ID, "disconnect")
+			first := srv.emptyTimers[room.ID]
+			if first.timer == nil {
+				t.Fatal("no browser cleanup scheduled")
+			}
+			player, welcome, err := srv.RegisterPlayer(hello, &mockSender{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := welcome.Browser; b == nil || b.URL != url || b.ControllerPlayerID != 0 || b.PositionSec != 15 {
+				t.Fatalf("lost playback or kept departed controller: %+v", b)
+			}
+			if _, armed := srv.emptyTimers[room.ID]; armed {
+				t.Fatal("returning player did not cancel cleanup")
+			}
+			other := room.ID + 1
+			sendBrowserControl(t, srv, player.ID, 2, protocol.BrowserControlRequest{
+				Action: protocol.BrowserActionClose, RoomID: &other,
+			})
+			if _, err := srv.LeaveRoom(player.ID, "leave"); err != nil {
+				t.Fatal(err)
+			}
+			// Fire the callbacks directly so the test does not need to sleep for a minute.
+			srv.onEmptyRoomTimerExpired(room.ID, first.gen)
+			second := srv.emptyTimers[room.ID]
+			if second.timer == nil || room.BrowserStateSnapshot() == nil {
+				t.Fatal("stale control or timer cleared the new session")
+			}
+			second.timer.Stop()
+			srv.onEmptyRoomTimerExpired(room.ID, second.gen)
+			if srv.rooms[room.ID] != room || room.BrowserStateSnapshot() != nil {
+				t.Fatal("expiry must clear only the browser")
+			}
+		})
+	}
+}

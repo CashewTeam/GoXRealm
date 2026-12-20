@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type botAutoConnect struct {
 }
 
 type bridgeOptions struct {
+	PublicServers   []clientcore.SavedServer
 	ConfigPath      string
 	BotConfigPath   string
 	Edition         string // "", "desktop", "bot", "sidecar", or "quest"
@@ -74,6 +76,7 @@ type botRuntimeStatus struct {
 // localBridge runs on 127.0.0.1:<ephemeralPort> so the Three.js WebView talks
 // directly to the shared Go client/core for profiles, models, signaling, VRM cache, and realtime binary frames.
 type localBridge struct {
+	publicServers    []clientcore.SavedServer
 	client           *clientcore.Client
 	activeClientMu   sync.RWMutex
 	activeRoomClient *clientcore.Client
@@ -239,6 +242,7 @@ func newLocalBridge(opts bridgeOptions) *localBridge {
 
 	b := &localBridge{
 		configPath:         configPath,
+		publicServers:      opts.PublicServers,
 		edition:            edition,
 		botConfigPath:      botConfigPath,
 		botConfig:          botCfg,
@@ -398,6 +402,15 @@ func (b *localBridge) setActiveRoomClient(cl *clientcore.Client, serverID string
 	b.activeRoomClient = cl
 	b.activeRoomSrvID = serverID
 	b.activeClientMu.Unlock()
+}
+
+// Room IDs are local to one server. Tag websocket events so a late frame from
+// another server's room with the same number cannot replace the current page.
+func (b *localBridge) emitBrowserState(serverID string, state protocol.BrowserStateData) {
+	b.emitEvent("browser_state", struct {
+		protocol.BrowserStateData
+		ServerID string `json:"serverId,omitempty"`
+	}{state, serverID})
 }
 
 func (b *localBridge) makeClientCallbacks(serverID string, ownerFn func() *clientcore.Client) clientcore.Callbacks {
@@ -565,7 +578,7 @@ func (b *localBridge) makeClientCallbacks(serverID string, ownerFn func() *clien
 			if !isActive() {
 				return
 			}
-			b.emitEvent("browser_state", ev)
+			b.emitBrowserState(serverID, ev)
 		},
 		OnPong: func(rttMs int64) {
 			if !isActive() {
@@ -1576,6 +1589,39 @@ func (b *localBridge) handleServerUpdate(w http.ResponseWriter, r *http.Request)
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
+	// Packaged servers only allow a local auto-connect preference. The
+	// address and password must never be copied into the editable list.
+	if strings.HasPrefix(id, "public-") && req.Host == "" && req.AutoConnect != nil {
+		for _, srv := range b.publicServers {
+			if srv.ID != id {
+				continue
+			}
+			b.cfgMu.Lock()
+			store := b.loadStoreLocked()
+			disabled := store.DisabledPublicServers
+			if i := slices.Index(disabled, id); i >= 0 {
+				if *req.AutoConnect {
+					store.DisabledPublicServers = slices.Delete(disabled, i, i+1)
+				}
+			} else if !*req.AutoConnect {
+				store.DisabledPublicServers = append(disabled, id)
+			}
+			if err := clientcore.SaveProfileStore(b.configPath, store); err != nil {
+				b.cfgMu.Unlock()
+				writeBridgeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法保存自动连接设置"})
+				return
+			}
+			resp := b.buildStoreResponseLocked(store)
+			b.cfgMu.Unlock()
+			if b.multiMgr != nil {
+				b.multiMgr.SyncFromStore()
+			}
+			writeBridgeJSON(w, http.StatusOK, resp)
+			return
+		}
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "public server not found"})
+		return
+	}
 	if strings.TrimSpace(req.Host) == "" {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器地址不能为空"})
 		return
@@ -2559,12 +2605,25 @@ func (b *localBridge) handleWorldSubscribe(w http.ResponseWriter, r *http.Reques
 }
 
 func (b *localBridge) handleBrowserControl(w http.ResponseWriter, r *http.Request) {
-	var req protocol.BrowserControlRequest
+	var req struct {
+		protocol.BrowserControlRequest
+		ServerID string `json:"serverId"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid browser_control body"})
 		return
 	}
-	if err := b.activeClient().SendBrowserControl(req); err != nil {
+	b.activeClientMu.RLock()
+	client, serverID := b.activeRoomClient, b.activeRoomSrvID
+	b.activeClientMu.RUnlock()
+	if client == nil {
+		client = b.client
+	}
+	if req.ServerID != "" && req.ServerID != serverID {
+		writeBridgeJSON(w, http.StatusConflict, map[string]string{"error": "room server changed"})
+		return
+	}
+	if err := client.SendBrowserControl(req.BrowserControlRequest); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

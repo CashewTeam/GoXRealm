@@ -101,6 +101,7 @@ type ServerApp struct {
 	worldFeedbackErr bool
 
 	// Editable config form fields (string-bound for crisp native TextInput editing)
+	cfgAnnouncement    protocol.Announcement
 	cfgServerName      string
 	cfgListenHost      string
 	cfgListenPort      string
@@ -126,27 +127,27 @@ type ServerApp struct {
 	disableDialogs     bool
 
 	// Room creation / editing state (standalone persistent rooms + world binding + visibility)
-	roomEditorOpen   bool
-	roomEditing      bool   // true = editing existing roomID, false = creating new room
-	roomEditID       uint32 // target RoomID when roomEditing == true
-	roomWorldID      string // target WorldID ("xr_default" or custom worldId)
-	roomVisibility   int    // 0 = public, 1 = private
-	roomPersistent   bool
-	roomName         string
-	roomMaxPlayers   string
-	roomLayout       int // 0 = Round, 1 = Side by side
-	roomRoundRadius  string
-	roomWorldType    int // 0 = Default, 1 = XR, 2 = USD
-	roomUSDZPath     string
-	roomGLBPath      string
-	roomWorldHash    string
-	roomGlbHash      string
-	roomRotX         string
-	roomRotY         string
-	roomRotZ         string
-	roomCoverPath    string
-	roomCoverHash    string
-	presetUSDZPaths  []string
+	roomEditorOpen  bool
+	roomEditing     bool   // true = editing existing roomID, false = creating new room
+	roomEditID      uint32 // target RoomID when roomEditing == true
+	roomWorldID     string // target WorldID ("xr_default" or custom worldId)
+	roomVisibility  int    // 0 = public, 1 = private
+	roomPersistent  bool
+	roomName        string
+	roomMaxPlayers  string
+	roomLayout      int // 0 = Round, 1 = Side by side
+	roomRoundRadius string
+	roomWorldType   int // 0 = Default, 1 = XR, 2 = USD
+	roomUSDZPath    string
+	roomGLBPath     string
+	roomWorldHash   string
+	roomGlbHash     string
+	roomRotX        string
+	roomRotY        string
+	roomRotZ        string
+	roomCoverPath   string
+	roomCoverHash   string
+	presetUSDZPaths []string
 
 	roomMu                  sync.Mutex
 	roomSaving              bool
@@ -702,6 +703,7 @@ func (a *ServerApp) loadCachedCoverBitmap(coverHash, coverPath string) *ui.Bitma
 }
 
 func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
+	a.cfgAnnouncement = cfg.Announcement
 	a.cfgServerName = cfg.ServerName
 	host, port, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr))
 	if err == nil && port != "" {
@@ -778,8 +780,12 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 		return core.Config{}, fmt.Errorf("默认环形座位半径必须为 %.1f~%.1f 米", protocol.MinRoundRadius, protocol.MaxRoundRadius)
 	}
 	listen := net.JoinHostPort(listenHost, strconv.Itoa(portNum))
+	if a.cfgAnnouncement.Enabled && strings.TrimSpace(a.cfgAnnouncement.Title) == "" {
+		return core.Config{}, fmt.Errorf("启用公告时请填写标题")
+	}
 	prev := a.ctrl.Snapshot().Config
 	cfg := core.Config{
+		Announcement:        a.cfgAnnouncement,
 		ServerName:          strings.TrimSpace(a.cfgServerName),
 		ListenAddr:          listen,
 		MaxPlayers:          maxPlayers,
@@ -1814,6 +1820,9 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 					ui.Field(c, "可选 TLS 私钥路径 (key.pem)", func() {
 						ui.TextInput(c, &a.cfgTLSKeyFile).FillWidth().Placeholder("留空即可")
 					})
+					ui.Checkbox(c, &a.cfgAnnouncement.Enabled, "启用服务器公告（保存后即时生效）")
+					ui.TextInput(c, &a.cfgAnnouncement.Title).FillWidth().Placeholder("公告标题")
+					ui.TextArea(c, &a.cfgAnnouncement.Content).FillWidth().Height(96).Placeholder("公告正文")
 					ui.Checkbox(c, &a.cfgEnableDiscovery, "开启同端口局域网 UDP 自动发现")
 				})
 
@@ -1851,7 +1860,7 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 						a.configFeedback = "保存失败：" + err.Error()
 						a.configFeedbackErr = true
 					} else {
-						a.configFeedback = "配置已保存（重启服务后生效）"
+						a.configFeedback = "配置已保存（公告立即生效，其他设置重启生效）"
 						a.configFeedbackErr = false
 					}
 				}

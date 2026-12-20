@@ -22,6 +22,7 @@ const (
 
 // Config holds persistent server configuration (saved as config.json).
 type Config struct {
+	Announcement         protocol.Announcement   `json:"announcement"`
 	ServerName           string                  `json:"serverName"`
 	ListenAddr           string                  `json:"listenAddr"`
 	MaxPlayers           int                     `json:"maxPlayers"`
@@ -30,23 +31,23 @@ type Config struct {
 	DefaultRoomWorldType protocol.RoomWorldType  `json:"defaultRoomWorldType,omitempty"`
 	RoomPassword         string                  `json:"roomPassword"`
 	AdminPassword        string                  `json:"adminPassword,omitempty"`
-	AvatarCacheDir      string        `json:"avatarCacheDir"`
-	MaxAvatarBytes      int64         `json:"maxAvatarBytes"`
-	MaxCacheBytes       int64         `json:"maxCacheBytes"`
-	AvatarCacheTTLDays  int           `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
-	HeartbeatTimeoutSec int           `json:"heartbeatTimeoutSec"`
-	EmptyRoomTTL        time.Duration `json:"emptyRoomTtl,omitempty"`
-	VoiceMaxDistance    float32       `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
-	EnableLANDiscovery  bool          `json:"enableLanDiscovery"`
-	AdminUUIDs          []string      `json:"adminUuids,omitempty"`
-	TLSCertFile         string        `json:"tlsCertFile,omitempty"`
-	TLSKeyFile          string        `json:"tlsKeyFile,omitempty"`
-	EnableUSDWorlds     bool          `json:"enableUsdWorlds,omitempty"`
-	WorldCacheDir       string        `json:"worldCacheDir,omitempty"`
-	CoverCacheDir       string        `json:"coverCacheDir,omitempty"`
-	MaxWorldBytes       int64         `json:"maxWorldBytes,omitempty"`
-	RoomsConfigPath     string        `json:"roomsConfigPath,omitempty"`
-	WorldsConfigPath    string        `json:"worldsConfigPath,omitempty"`
+	AvatarCacheDir       string                  `json:"avatarCacheDir"`
+	MaxAvatarBytes       int64                   `json:"maxAvatarBytes"`
+	MaxCacheBytes        int64                   `json:"maxCacheBytes"`
+	AvatarCacheTTLDays   int                     `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
+	HeartbeatTimeoutSec  int                     `json:"heartbeatTimeoutSec"`
+	EmptyRoomTTL         time.Duration           `json:"emptyRoomTtl,omitempty"`
+	VoiceMaxDistance     float32                 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
+	EnableLANDiscovery   bool                    `json:"enableLanDiscovery"`
+	AdminUUIDs           []string                `json:"adminUuids,omitempty"`
+	TLSCertFile          string                  `json:"tlsCertFile,omitempty"`
+	TLSKeyFile           string                  `json:"tlsKeyFile,omitempty"`
+	EnableUSDWorlds      bool                    `json:"enableUsdWorlds,omitempty"`
+	WorldCacheDir        string                  `json:"worldCacheDir,omitempty"`
+	CoverCacheDir        string                  `json:"coverCacheDir,omitempty"`
+	MaxWorldBytes        int64                   `json:"maxWorldBytes,omitempty"`
+	RoomsConfigPath      string                  `json:"roomsConfigPath,omitempty"`
+	WorldsConfigPath     string                  `json:"worldsConfigPath,omitempty"`
 }
 
 func DefaultConfig() Config {

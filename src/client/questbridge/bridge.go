@@ -1,5 +1,5 @@
 // Package questbridge hosts the existing authenticated Godot HTTP/WS bridge
-// inside the app process. gomobile exposes only Start and Stop to Kotlin.
+// inside the app process. gomobile exposes the startup and shutdown methods to Kotlin.
 package questbridge
 
 import (
@@ -30,6 +30,10 @@ func (w handshakeWriter) Write(p []byte) (int, error) {
 }
 
 func Start(dataDir string) (string, error) {
+	return StartWithPublicServers(dataDir, "")
+}
+
+func StartWithPublicServers(dataDir, serversJSON string) (string, error) {
 	host.Lock()
 	defer host.Unlock()
 	if host.cancel != nil {
@@ -57,11 +61,12 @@ func Start(dataDir string) (string, error) {
 	done := make(chan error, 1)
 	go func() {
 		done <- desktop.RunSidecar(ctx, desktop.SidecarOptions{
-			Edition:       "quest",
-			ListenAddr:    "127.0.0.1:0",
-			ConfigPath:    configPath,
-			BotConfigPath: filepath.Join(dataDir, "bot_config.json"),
-			Stdout:        ready,
+			PublicServersJSON: serversJSON,
+			Edition:           "quest",
+			ListenAddr:        "127.0.0.1:0",
+			ConfigPath:        configPath,
+			BotConfigPath:     filepath.Join(dataDir, "bot_config.json"),
+			Stdout:            ready,
 		})
 	}()
 	select {

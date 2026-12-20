@@ -965,11 +965,15 @@ func (c *ServerController) SaveConfig(cfg core.Config) error {
 	lanAddrs := detectLANAddresses("", cfg.ListenAddr)
 	c.mu.Lock()
 	c.cfg = cfg
+	server := c.coreSrv
 	if !c.running {
 		c.lanAddresses = lanAddrs
 	}
 	c.lastError = ""
 	c.mu.Unlock()
+	if server != nil {
+		server.SetAnnouncement(cfg.Announcement)
+	}
 	c.appendLog(core.DebugEvent{
 		Timestamp: time.Now(),
 		Level:     core.LevelInfo,

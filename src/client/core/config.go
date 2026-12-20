@@ -189,14 +189,15 @@ func NormalizeCameraMode(mode string) string {
 // ClientProfileStore holds multiple saved player profiles, tracks the last selected active UUID,
 // manages the registered VRM model library and saved servers, and persists optional embedded server configuration.
 type ClientProfileStore struct {
-	ConfigVersion  int                   `json:"configVersion,omitempty"`
-	ActiveUUID     string                `json:"activeUuid"`
-	Profiles       []ClientProfile       `json:"profiles"`
-	Models         []SavedModel          `json:"models,omitempty"`
-	Servers        []SavedServer         `json:"servers,omitempty"`
-	Friends        []FriendEntry         `json:"friends,omitempty"`
-	EmbeddedServer *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
-	CameraMode     string                `json:"cameraMode,omitempty"`
+	ConfigVersion         int                   `json:"configVersion,omitempty"`
+	ActiveUUID            string                `json:"activeUuid"`
+	Profiles              []ClientProfile       `json:"profiles"`
+	Models                []SavedModel          `json:"models,omitempty"`
+	DisabledPublicServers []string              `json:"disabledPublicServers,omitempty"`
+	Servers               []SavedServer         `json:"servers,omitempty"`
+	Friends               []FriendEntry         `json:"friends,omitempty"`
+	EmbeddedServer        *EmbeddedServerConfig `json:"embeddedServer,omitempty"`
+	CameraMode            string                `json:"cameraMode,omitempty"`
 }
 
 func DefaultClientProfile() ClientProfile {

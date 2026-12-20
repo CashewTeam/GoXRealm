@@ -93,16 +93,16 @@ func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLay
 func newRoomWithRadius(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType protocol.RoomWorldType, roundRadius float32) *Room {
 	key, _ := vrmcrypto.GenerateRandomKey()
 	return &Room{
-		ID:          id,
-		Name:        name,
-		MaxPlayers:  maxPlayers,
-		Key:         key,
-		worldID:     protocol.BuiltInXRWorldID,
-		worldName:   protocol.BuiltInXRWorldName,
-		visibility:  protocol.RoomVisibilityPublic,
-		layoutType:  protocol.NormalizeRoomLayout(layoutType),
-		roundRadius: protocol.NormalizeRoundRadius(roundRadius),
-		worldType:   protocol.NormalizeRoomWorldType(worldType),
+		ID:           id,
+		Name:         name,
+		MaxPlayers:   maxPlayers,
+		Key:          key,
+		worldID:      protocol.BuiltInXRWorldID,
+		worldName:    protocol.BuiltInXRWorldName,
+		visibility:   protocol.RoomVisibilityPublic,
+		layoutType:   protocol.NormalizeRoomLayout(layoutType),
+		roundRadius:  protocol.NormalizeRoundRadius(roundRadius),
+		worldType:    protocol.NormalizeRoomWorldType(worldType),
 		xrMeshes:     make(map[string]protocol.XRMeshChunkData),
 		browserState: protocol.BrowserStateData{RoomID: id},
 		players:      make(map[uint32]*Player),
@@ -170,7 +170,7 @@ func (r *Room) RemoveAndCheckWorldOwner(playerID uint32) (*Player, bool, *protoc
 }
 
 // RemovePlayerWithEvents removes playerID, updates XR world owner and shared browser controller state,
-// resets the room browser when the room becomes empty, and returns any state updates to broadcast to remaining peers.
+// and returns updates to broadcast. Permanent rooms keep playback until the empty timer expires.
 func (r *Room) RemovePlayerWithEvents(playerID uint32) (*Player, bool, *protocol.RoomWorldUpdatedData, *protocol.BrowserStateData) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -190,7 +190,7 @@ func (r *Room) RemovePlayerWithEvents(playerID uint32) (*Player, bool, *protocol
 		worldEv = &ev
 	}
 	var browserEv *protocol.BrowserStateData
-	if len(r.players) == 0 {
+	if len(r.players) == 0 && r.autoDestroyLocked() {
 		nextRev := r.browserState.Revision
 		if r.browserState.Active || r.browserState.ControllerPlayerID != 0 {
 			nextRev++
@@ -208,7 +208,7 @@ func (r *Room) RemovePlayerWithEvents(playerID uint32) (*Player, bool, *protocol
 		r.browserState.ControllerName = ""
 		r.browserState.Revision++
 		r.browserState.ServerTimeMs = nowMs
-		if r.browserState.Active {
+		if r.browserState.Active && len(r.players) > 0 {
 			ev := r.browserState
 			browserEv = &ev
 		}
@@ -226,6 +226,11 @@ func (r *Room) BrowserStateSnapshot() *protocol.BrowserStateData {
 	cp := r.browserState
 	cp.RoomID = r.ID
 	return &cp
+}
+
+func (r *Room) autoDestroyLocked() bool {
+	return r.ID != protocol.LobbyRoomID && !r.isBuiltInDemo &&
+		!(r.worldType == protocol.WorldTypeUSD && r.persistent)
 }
 
 // ResetBrowserState clears the room's shared browser state.
@@ -330,6 +335,10 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Ignore controls queued by a previous room while the client was switching.
+	if req.RoomID != nil && *req.RoomID != r.ID {
+		return r.browserState, false, nil
+	}
 	r.browserState.RoomID = r.ID
 
 	switch action {

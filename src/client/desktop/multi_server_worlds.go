@@ -377,7 +377,7 @@ func (m *multiServerManager) JoinRoomByInviteCode(ctx context.Context, serverID 
 		}
 		if switched.Browser != nil {
 			res["browser"] = switched.Browser
-			m.bridge.emitEvent("browser_state", *switched.Browser)
+			m.bridge.emitBrowserState(t.id, *switched.Browser)
 		}
 		return res, nil
 	}

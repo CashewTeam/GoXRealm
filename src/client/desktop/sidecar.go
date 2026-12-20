@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	clientcore "vrmlanserver/src/client/core"
 )
 
 // SidecarAutoConnect defines an optional target VRMLanServer to join automatically after Sidecar boot.
@@ -20,18 +22,19 @@ type SidecarAutoConnect struct {
 
 // SidecarOptions configures the headless vrm-bridge Sidecar runner for external engines (e.g. Godot 4).
 type SidecarOptions struct {
-	ListenAddr      string
-	ConfigPath      string
-	BotConfigPath   string
-	Edition         string
-	StartInBotMode  bool
-	APIAddrOverride string
-	AutoConnect     *SidecarAutoConnect
-	Token           string
-	DisableAuth     bool
-	ExitOnStdinEOF  bool
-	Stdout          io.Writer
-	Stdin           io.Reader
+	PublicServersJSON string
+	ListenAddr        string
+	ConfigPath        string
+	BotConfigPath     string
+	Edition           string
+	StartInBotMode    bool
+	APIAddrOverride   string
+	AutoConnect       *SidecarAutoConnect
+	Token             string
+	DisableAuth       bool
+	ExitOnStdinEOF    bool
+	Stdout            io.Writer
+	Stdin             io.Reader
 }
 
 // SidecarHandshake is written as a single JSON line to stdout once the loopback HTTP/WS bridge is listening.
@@ -90,7 +93,21 @@ func RunSidecar(ctx context.Context, opts SidecarOptions) error {
 		}
 	}
 
+	defaults, err := clientcore.ParsePublicServers(opts.PublicServersJSON)
+	if err != nil {
+		return err
+	}
+	// On a fresh install a packaged LAN server may also be listening on
+	// localhost. Avoid signing into the same server twice with one identity.
+	if len(defaults) > 0 {
+		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+			if err := clientcore.SaveProfileStore(cfgPath, clientcore.ClientProfileStore{ConfigVersion: 2}); err != nil {
+				return err
+			}
+		}
+	}
 	bridge := newLocalBridge(bridgeOptions{
+		PublicServers:   defaults,
 		ConfigPath:      cfgPath,
 		BotConfigPath:   botCfgPath,
 		Edition:         edition,

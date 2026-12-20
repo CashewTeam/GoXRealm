@@ -3,12 +3,13 @@ package desktop
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,26 +25,27 @@ import (
 const embeddedServerConnID = "__embedded__"
 
 type serverConnView struct {
-	ID          string              `json:"id"`
-	Name        string              `json:"name"`
-	Host        string              `json:"host"`
-	Port        int                 `json:"port"`
-	Addr        string              `json:"addr"`
-	AutoConnect bool                `json:"autoConnect"`
-	HasPassword          bool                 `json:"hasPassword"`
-	IsEmbedded           bool                 `json:"isEmbedded"`
-	IsAdmin              bool                 `json:"isAdmin"`
-	AdminPasswordEnabled bool                 `json:"adminPasswordEnabled"`
-	WorldAdminUnlocked   bool                 `json:"worldAdminUnlocked"`
-	CanManageWorlds      bool                 `json:"canManageWorlds"`
-	State                string               `json:"state"` // "disconnected" | "connecting" | "connected" | "reconnecting" | "error"
-	InRoom      bool                `json:"inRoom"`
-	RoomID      uint32              `json:"roomId,omitempty"`
-	RoomName    string              `json:"roomName,omitempty"`
-	RTTMs       int64                `json:"rttMs"`
-	LastError   string               `json:"lastError,omitempty"`
-	Rooms       []protocol.RoomInfo  `json:"rooms"`
-	Worlds      []protocol.WorldInfo `json:"worlds"`
+	ID                   string                 `json:"id"`
+	Name                 string                 `json:"name"`
+	Host                 string                 `json:"host"`
+	Port                 int                    `json:"port"`
+	Addr                 string                 `json:"addr"`
+	AutoConnect          bool                   `json:"autoConnect"`
+	HasPassword          bool                   `json:"hasPassword"`
+	IsEmbedded           bool                   `json:"isEmbedded"`
+	IsAdmin              bool                   `json:"isAdmin"`
+	Announcement         *protocol.Announcement `json:"announcement,omitempty"`
+	AdminPasswordEnabled bool                   `json:"adminPasswordEnabled"`
+	WorldAdminUnlocked   bool                   `json:"worldAdminUnlocked"`
+	CanManageWorlds      bool                   `json:"canManageWorlds"`
+	State                string                 `json:"state"` // "disconnected" | "connecting" | "connected" | "reconnecting" | "error"
+	InRoom               bool                   `json:"inRoom"`
+	RoomID               uint32                 `json:"roomId,omitempty"`
+	RoomName             string                 `json:"roomName,omitempty"`
+	RTTMs                int64                  `json:"rttMs"`
+	LastError            string                 `json:"lastError,omitempty"`
+	Rooms                []protocol.RoomInfo    `json:"rooms"`
+	Worlds               []protocol.WorldInfo   `json:"worlds"`
 }
 
 type aggregatedFriendPresence struct {
@@ -244,6 +246,19 @@ func (m *multiServerManager) SyncFromStore() {
 		mc.manualClosed = false
 	}
 
+	if len(m.bridge.publicServers) > 0 {
+		occupied := map[string]bool{embeddedHTTP: true}
+		for _, srv := range store.Servers {
+			occupied[normalizeHTTPKey(formatHostPort(srv.Host, srv.Port))] = true
+			occupied[srv.ID] = true
+		}
+		for _, srv := range m.bridge.publicServers {
+			if !occupied[normalizeHTTPKey(formatHostPort(srv.Host, srv.Port))] && !occupied[srv.ID] {
+				srv.AutoConnect = !slices.Contains(store.DisabledPublicServers, srv.ID)
+				store.Servers = append(store.Servers, srv)
+			}
+		}
+	}
 	for _, srv := range store.Servers {
 		keepIDs[srv.ID] = struct{}{}
 		newOrder = append(newOrder, srv.ID)
@@ -267,6 +282,9 @@ func (m *multiServerManager) SyncFromStore() {
 		mc.addr = addr
 		mc.httpBase = hb
 		mc.password = srv.Password
+		if srv.AutoConnect && !mc.autoConnect && strings.HasPrefix(srv.ID, "public-") {
+			mc.manualClosed = false
+		}
 		mc.autoConnect = srv.AutoConnect
 		mc.isEmbedded = false
 		mc.transient = false
@@ -331,6 +349,15 @@ func (m *multiServerManager) SyncFromStore() {
 			// Stop background reconnect retries when autoConnect was turned off
 			mc.connCancel()
 			mc.connCancel = nil
+			if strings.HasPrefix(mc.id, "public-") {
+				// Keep an established login, but cancel an unfinished auto-dial.
+				if !mc.client.IsConnected() {
+					mc.manualClosed = true
+					mc.state = "disconnected"
+					mc.lastError = ""
+				}
+				continue
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -568,6 +595,7 @@ func (m *multiServerManager) newManagedClient(serverID string) *clientcore.Clien
 		})
 		m.emitConnectionsUpdated()
 	}
+	cb.OnAnnouncementChanged = m.emitConnectionsUpdated
 	cb.OnRoomsUpdated = func(ev protocol.RoomsUpdatedData) {
 		rooms := append([]protocol.RoomInfo(nil), ev.Rooms...)
 		if rooms == nil {
@@ -639,6 +667,10 @@ func (m *multiServerManager) newManagedClient(serverID string) *clientcore.Clien
 
 func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string, passwordOverride string) error {
 	m.mu.Lock()
+	if ctx.Err() != nil {
+		m.mu.Unlock()
+		return ctx.Err()
+	}
 	if m.stopped {
 		m.mu.Unlock()
 		return errors.New("bridge stopped")
@@ -687,7 +719,7 @@ func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string,
 	})
 	if err != nil {
 		m.mu.Lock()
-		if mc2 := m.conns[serverID]; mc2 != nil {
+		if mc2 := m.conns[serverID]; mc2 == mc && !mc.manualClosed {
 			mc2.state = "error"
 			mc2.lastError = err.Error()
 		}
@@ -697,11 +729,14 @@ func (m *multiServerManager) ConnectServer(ctx context.Context, serverID string,
 	}
 
 	m.mu.Lock()
-	if mc2 := m.conns[serverID]; mc2 != nil {
-		mc2.state = "connected"
-		mc2.lastError = ""
-		mc2.rttMs = cl.RTTMs()
+	if m.conns[serverID] != mc || mc.manualClosed {
+		m.mu.Unlock()
+		cl.Disconnect()
+		return context.Canceled
 	}
+	mc.state = "connected"
+	mc.lastError = ""
+	mc.rttMs = cl.RTTMs()
 	m.mu.Unlock()
 
 	// Fetch initial room list + world list + subscribe friend presence
@@ -845,7 +880,7 @@ func (m *multiServerManager) startAutoLoop(serverID string) {
 				attempt++
 			}
 			m.mu.Lock()
-			if mc2 := m.conns[serverID]; mc2 != nil && mc2.state != "connected" {
+			if mc2 := m.conns[serverID]; mc2 != nil && mc2.loopGen == gen && !mc2.manualClosed && mc2.state != "connected" {
 				mc2.state = "reconnecting"
 			}
 			m.mu.Unlock()
@@ -1076,7 +1111,7 @@ func (m *multiServerManager) JoinRoom(
 	}
 	if switched.Browser != nil {
 		res["browser"] = switched.Browser
-		m.bridge.emitEvent("browser_state", *switched.Browser)
+		m.bridge.emitBrowserState(serverID, *switched.Browser)
 	}
 	return res, nil
 }
@@ -1452,6 +1487,7 @@ func (m *multiServerManager) SnapshotConnections() []serverConnView {
 			HasPassword:          mc.password != "",
 			IsEmbedded:           mc.isEmbedded,
 			IsAdmin:              isAdmin,
+			Announcement:         mc.client.Announcement(),
 			AdminPasswordEnabled: adminPwdEnabled,
 			WorldAdminUnlocked:   worldAdminUnlocked,
 			CanManageWorlds:      canManageWorlds,

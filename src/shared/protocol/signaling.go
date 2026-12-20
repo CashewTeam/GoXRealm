@@ -203,17 +203,24 @@ type PlayerState struct {
 	Transform       Transform  `json:"transform"`
 }
 
+type Announcement struct {
+	Enabled bool   `json:"enabled"`
+	Title   string `json:"title"`
+	Content string `json:"content"`
+}
+
 type WelcomeData struct {
-	PlayerID             uint32        `json:"playerId"`
-	UUID                 string        `json:"uuid"`
-	IsAdmin              bool          `json:"isAdmin,omitempty"`
-	AdminPasswordEnabled bool          `json:"adminPasswordEnabled,omitempty"`
-	InRoom               bool          `json:"inRoom,omitempty"`
-	SessionToken         string        `json:"sessionToken,omitempty"`
-	ServerPubKey         string        `json:"serverPubKey,omitempty"`
-	RoomKeyEnc           string        `json:"roomKeyEnc,omitempty"`
-	Room                 RoomInfo      `json:"room"`
-	SeatIndex            int           `json:"seatIndex,omitempty"`
+	Announcement         *Announcement     `json:"announcement,omitempty"`
+	PlayerID             uint32            `json:"playerId"`
+	UUID                 string            `json:"uuid"`
+	IsAdmin              bool              `json:"isAdmin,omitempty"`
+	AdminPasswordEnabled bool              `json:"adminPasswordEnabled,omitempty"`
+	InRoom               bool              `json:"inRoom,omitempty"`
+	SessionToken         string            `json:"sessionToken,omitempty"`
+	ServerPubKey         string            `json:"serverPubKey,omitempty"`
+	RoomKeyEnc           string            `json:"roomKeyEnc,omitempty"`
+	Room                 RoomInfo          `json:"room"`
+	SeatIndex            int               `json:"seatIndex,omitempty"`
 	SpawnTransform       Transform         `json:"spawnTransform"`
 	Players              []PlayerState     `json:"players"`
 	Browser              *BrowserStateData `json:"browser,omitempty"`
@@ -368,10 +375,10 @@ type RoomSwitchRequest struct {
 }
 
 type RoomSwitchedData struct {
-	Room           RoomInfo      `json:"room"`
-	IsAdmin        *bool         `json:"isAdmin,omitempty"`
-	SeatIndex      int           `json:"seatIndex,omitempty"`
-	SpawnTransform Transform     `json:"spawnTransform"`
+	Room           RoomInfo          `json:"room"`
+	IsAdmin        *bool             `json:"isAdmin,omitempty"`
+	SeatIndex      int               `json:"seatIndex,omitempty"`
+	SpawnTransform Transform         `json:"spawnTransform"`
 	Players        []PlayerState     `json:"players"`
 	RoomKeyEnc     string            `json:"roomKeyEnc,omitempty"`
 	Browser        *BrowserStateData `json:"browser,omitempty"`
@@ -551,7 +558,8 @@ type PresenceUpdateData struct {
 }
 
 type BrowserControlRequest struct {
-	Action       string  `json:"action"` // "take_control" | "release_control" | "navigate" | "play" | "pause" | "seek" | "heartbeat" | "close"
+	RoomID       *uint32 `json:"roomId,omitempty"` // Optional for older clients. Room 0 is the lobby.
+	Action       string  `json:"action"`           // "take_control" | "release_control" | "navigate" | "play" | "pause" | "seek" | "heartbeat" | "close"
 	URL          string  `json:"url,omitempty"`
 	Title        string  `json:"title,omitempty"`
 	HasVideo     bool    `json:"hasVideo,omitempty"`

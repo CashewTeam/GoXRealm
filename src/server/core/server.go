@@ -38,11 +38,11 @@ type Server struct {
 	worlds         map[string]*WorldEntry
 	nextWorldOrder int
 	rooms          map[uint32]*Room
-	players       map[uint32]*Player
-	playersByUUID map[string]*Player
-	adminUUIDs    map[string]struct{}
-	emptyTimers   map[uint32]emptyRoomTimerEntry
-	emptyTimerSeq uint64
+	players        map[uint32]*Player
+	playersByUUID  map[string]*Player
+	adminUUIDs     map[string]struct{}
+	emptyTimers    map[uint32]emptyRoomTimerEntry
+	emptyTimerSeq  uint64
 
 	nextPlayerID  atomic.Uint32
 	nextRoomID    atomic.Uint32
@@ -717,13 +717,7 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 		s.events.Publish(LevelWarn, "room", fmt.Sprintf("save persistent rooms failed: %v", err))
 	}
 	s.pruneUnreferencedAssets()
-	if room.ID != protocol.LobbyRoomID {
-		if !isAutoDestroyRoom(room) {
-			s.disarmEmptyRoomTimer(room.ID)
-		} else {
-			s.armEmptyRoomTimerIfEmpty(room.ID, false)
-		}
-	}
+	s.armEmptyRoomTimerIfEmpty(room.ID, false)
 	s.events.Publish(LevelInfo, "room", fmt.Sprintf("updated room #%d %q (world=%s/%s, cover=%v)",
 		room.ID, name, room.WorldID(), wt.String(), coverHash != ""))
 	s.broadcastRoomsUpdated(0)
@@ -1593,7 +1587,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 				}
 			}
 		}
-		if room != nil {
+		if isAutoDestroyRoom(room) {
 			s.disarmEmptyRoomTimerLocked(room.ID)
 		}
 		s.mu.Unlock()
@@ -1603,7 +1597,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	}
 
 	rearmOnRegisterFail := func() {
-		if !socialMode && room != nil && room.ID != protocol.LobbyRoomID {
+		if !socialMode && room != nil {
 			s.armEmptyRoomTimerIfEmpty(room.ID, false)
 		}
 	}
@@ -1665,6 +1659,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 			UUID:                 playerUUID,
 			IsAdmin:              isAdmin,
 			AdminPasswordEnabled: s.AdminPasswordEnabled(),
+			Announcement:         s.currentAnnouncement(),
 			InRoom:               false,
 			SessionToken:         player.SessionToken(),
 			ServerPubKey:         serverPub,
@@ -1676,6 +1671,8 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	}
 
 	player.SetInRoom(true)
+	// Disarm after authentication, including timers started by a duplicate login.
+	s.disarmEmptyRoomTimer(room.ID)
 	existing, seatIdx, spawnTf, err := room.Add(player)
 	if err != nil {
 		rearmOnRegisterFail()
@@ -1692,6 +1689,7 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		UUID:                 playerUUID,
 		IsAdmin:              isAdmin,
 		AdminPasswordEnabled: s.AdminPasswordEnabled(),
+		Announcement:         s.currentAnnouncement(),
 		InRoom:               true,
 		SessionToken:         player.SessionToken(),
 		ServerPubKey:         serverPub,
@@ -1788,13 +1786,12 @@ func (s *Server) SwitchRoom(playerID uint32, targetRoomID uint32) (protocol.Room
 }
 
 func isAutoDestroyRoom(r *Room) bool {
-	if r == nil || r.ID == protocol.LobbyRoomID || r.IsBuiltInDemo() {
+	if r == nil {
 		return false
 	}
-	if r.WorldType() == protocol.WorldTypeUSD && r.IsPersistent() {
-		return false
-	}
-	return true
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.autoDestroyLocked()
 }
 
 func (s *Server) effectiveEmptyRoomTTL() time.Duration {
@@ -1805,9 +1802,6 @@ func (s *Server) effectiveEmptyRoomTTL() time.Duration {
 }
 
 func (s *Server) disarmEmptyRoomTimer(roomID uint32) {
-	if roomID == protocol.LobbyRoomID {
-		return
-	}
 	s.mu.Lock()
 	s.disarmEmptyRoomTimerLocked(roomID)
 	s.mu.Unlock()
@@ -1836,15 +1830,11 @@ func (s *Server) clearAllEmptyRoomTimersLocked() {
 	s.emptyTimerSeq++
 }
 
-// armEmptyRoomTimerIfEmpty schedules (or resets when resetIfArmed==true) the EmptyRoomTTL auto-destroy timer
-// if roomID is a non-USD custom room with 0 players.
+// Empty temporary rooms expire as a whole. In permanent rooms only the shared browser expires.
 func (s *Server) armEmptyRoomTimerIfEmpty(roomID uint32, resetIfArmed bool) {
-	if roomID == protocol.LobbyRoomID {
-		return
-	}
 	s.mu.Lock()
 	r, ok := s.rooms[roomID]
-	if !ok || !isAutoDestroyRoom(r) || r.Count() > 0 {
+	if !ok || r.Count() > 0 || (!isAutoDestroyRoom(r) && r.BrowserStateSnapshot() == nil) {
 		s.disarmEmptyRoomTimerLocked(roomID)
 		s.mu.Unlock()
 		return
@@ -1861,7 +1851,10 @@ func (s *Server) armEmptyRoomTimerIfEmpty(roomID uint32, resetIfArmed bool) {
 	}
 	s.emptyTimerSeq++
 	gen := s.emptyTimerSeq
-	ttl := s.effectiveEmptyRoomTTL()
+	ttl := DefaultEmptyRoomTTL
+	if isAutoDestroyRoom(r) {
+		ttl = s.effectiveEmptyRoomTTL()
+	}
 	timer := time.AfterFunc(ttl, func() {
 		s.onEmptyRoomTimerExpired(roomID, gen)
 	})
@@ -1881,7 +1874,12 @@ func (s *Server) onEmptyRoomTimerExpired(roomID uint32, gen uint64) {
 	}
 	delete(s.emptyTimers, roomID)
 	r, exists := s.rooms[roomID]
-	if !exists || !isAutoDestroyRoom(r) || r.Count() > 0 {
+	if !exists || r.Count() > 0 {
+		s.mu.Unlock()
+		return
+	}
+	if !isAutoDestroyRoom(r) {
+		r.ResetBrowserState()
 		s.mu.Unlock()
 		return
 	}
@@ -2783,6 +2781,43 @@ func (s *Server) sendErrorSeq(p *Player, seq uint32, code, msg string) {
 func (s *Server) broadcastText(room *Room, data []byte, excludeID uint32) {
 	for _, target := range room.Targets(excludeID) {
 		s.sendText(target, data)
+	}
+}
+
+func (s *Server) currentAnnouncement() *protocol.Announcement {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	notice := s.cfg.Announcement
+	if !notice.Enabled || strings.TrimSpace(notice.Title) == "" {
+		return nil
+	}
+	return &notice
+}
+
+// SetAnnouncement applies this part of the configuration without restarting rooms.
+func (s *Server) SetAnnouncement(notice protocol.Announcement) {
+	s.mu.Lock()
+	if s.cfg.Announcement == notice {
+		s.mu.Unlock()
+		return
+	}
+	s.cfg.Announcement = notice
+	targets := make([]*Player, 0, len(s.players))
+	for _, player := range s.players {
+		if player != nil {
+			targets = append(targets, player)
+		}
+	}
+	s.mu.Unlock()
+	// Never transmit disabled drafts. An empty event clears the previous notice.
+	if !notice.Enabled || strings.TrimSpace(notice.Title) == "" {
+		notice = protocol.Announcement{}
+	}
+	data, err := protocol.MarshalEnvelope(protocol.TypeAnnouncement, 0, notice)
+	if err == nil {
+		for _, player := range targets {
+			s.sendText(player, data)
+		}
 	}
 }
 
