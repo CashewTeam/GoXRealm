@@ -123,9 +123,9 @@ func TestVoiceDistanceCulling(t *testing.T) {
 	srv := NewServer(cfg)
 
 	s1, s2, s3 := &mockSender{}, &mockSender{}, &mockSender{}
-	p1, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: 1, Name: "Speaker", ClientType: protocol.ClientTypeDesktop}, s1)
-	p2, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: 1, Name: "Near", ClientType: protocol.ClientTypeDesktop}, s2)
-	p3, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: 1, Name: "Far", ClientType: protocol.ClientTypeDesktop}, s3)
+	p1, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: protocol.ProtocolVersion, Name: "Speaker", ClientType: protocol.ClientTypeDesktop}, s1)
+	p2, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: protocol.ProtocolVersion, Name: "Near", ClientType: protocol.ClientTypeDesktop}, s2)
+	p3, _, _ := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: protocol.ProtocolVersion, Name: "Far", ClientType: protocol.ClientTypeDesktop}, s3)
 
 	p1.SetTransform(protocol.Transform{Pos: [3]float32{0, 0, 0}, Rot: [4]float32{0, 0, 0, 1}})
 	p2.SetTransform(protocol.Transform{Pos: [3]float32{5, 0, 0}, Rot: [4]float32{0, 0, 0, 1}})
@@ -157,7 +157,7 @@ func TestDuplicateUUIDKicksPreviousSession(t *testing.T) {
 	const playerUUID = "550e8400-e29b-41d4-a716-446655440000"
 	s1 := &mockSender{}
 	p1, w1, err := srv.RegisterPlayer(protocol.HelloData{
-		ProtocolVersion: 1,
+		ProtocolVersion: protocol.ProtocolVersion,
 		UUID:            playerUUID,
 		Name:            "Alice-Old",
 		ClientType:      protocol.ClientTypeDesktop,
@@ -168,7 +168,7 @@ func TestDuplicateUUIDKicksPreviousSession(t *testing.T) {
 
 	s2 := &mockSender{}
 	p2, w2, err := srv.RegisterPlayer(protocol.HelloData{
-		ProtocolVersion: 1,
+		ProtocolVersion: protocol.ProtocolVersion,
 		UUID:            playerUUID,
 		Name:            "Alice-New",
 		ClientType:      protocol.ClientTypeDesktop,

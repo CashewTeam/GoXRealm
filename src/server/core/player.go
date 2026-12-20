@@ -18,12 +18,11 @@ type Sender interface {
 // Player represents an active connected player in a room.
 // UUID is the persistent player identity; ID is the compact runtime session alias for binary headers.
 type Player struct {
-	compactMedia bool
-	ID           uint32
-	UUID         string
-	Name         string
-	ClientType   protocol.ClientType
-	JoinedAt     time.Time
+	ID         uint32
+	UUID       string
+	Name       string
+	ClientType protocol.ClientType
+	JoinedAt   time.Time
 
 	mu              sync.RWMutex
 	roomID          uint32
@@ -55,7 +54,6 @@ func newPlayer(id uint32, uuid string, hello protocol.HelloData, roomID uint32, 
 	}
 	tok, _ := GenerateSessionToken()
 	p := &Player{
-		compactMedia:    hello.CompactMedia,
 		ID:              id,
 		UUID:            uuid,
 		Name:            name,
@@ -342,7 +340,6 @@ func (p *Player) State() protocol.PlayerState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return protocol.PlayerState{
-		CompactMedia:    p.compactMedia,
 		PlayerID:        p.ID,
 		UUID:            p.UUID,
 		Name:            p.Name,

@@ -1,7 +1,7 @@
 package protocol
 
 const (
-	ProtocolVersion uint8  = 1
+	ProtocolVersion uint8  = 2
 	LobbyRoomID     uint32 = 0
 	LobbyRoomName          = "Public Lobby"
 
@@ -55,6 +55,7 @@ const (
 	FlagVoiceOpus  uint16 = 0x0001
 	FlagVoicePCM16 uint16 = 0x0002
 	FlagPackedVMC  uint16 = 0x0200
+	FlagPoseDelta  uint16 = 0x0400
 	FlagEncrypted  uint16 = 0x0100
 )
 

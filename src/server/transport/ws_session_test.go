@@ -63,7 +63,7 @@ func TestWSSessionConflatesTransformAndVMCPreservingVoiceFIFO(t *testing.T) {
 
 	seen := make(map[rtFrameKey]uint32, len(batch))
 	for _, key := range batch {
-		frame := sess.takeMotion(key)
+		_, frame := sess.takeMotion(key)
 		hdr, _, err := protocol.DecodeBinaryFrame(frame)
 		if err != nil {
 			t.Fatalf("decode batch frame: %v", err)
@@ -165,5 +165,33 @@ func TestHTTPPresenceEndpoint(t *testing.T) {
 	}
 	if res.Users[2].Online {
 		t.Fatalf("unexpected offline presence: %+v", res.Users[2])
+	}
+}
+
+func TestPendingKeyframeSurvivesPoseConflation(t *testing.T) {
+	s := newWSSession(nil)
+	key := rtFrameKey{playerID: 3, msgType: protocol.MsgVMCOSC}
+	enqueue := func(seq uint32, flags uint16) {
+		frame := protocol.EncodeBinaryFrame(protocol.BinaryHeader{MsgType: key.msgType, PlayerID: key.playerID, SeqNum: seq, Flags: flags}, nil)
+		if !s.SendBinary(frame) {
+			t.Fatal("enqueue failed")
+		}
+	}
+	enqueue(1, protocol.FlagPackedVMC)
+	enqueue(2, protocol.FlagPackedVMC|protocol.FlagPoseDelta)
+	enqueue(3, protocol.FlagPackedVMC|protocol.FlagPoseDelta)
+	base, last := s.takeMotion(key)
+	first, _, _ := protocol.DecodeBinaryFrame(base)
+	newest, _, _ := protocol.DecodeBinaryFrame(last)
+	if first.SeqNum != 1 || newest.SeqNum != 3 {
+		t.Fatalf("got %d and %d", first.SeqNum, newest.SeqNum)
+	}
+	enqueue(4, protocol.FlagPackedVMC)
+	enqueue(5, protocol.FlagPackedVMC|protocol.FlagPoseDelta)
+	enqueue(6, protocol.FlagPackedVMC)
+	base, last = s.takeMotion(key)
+	newest, _, _ = protocol.DecodeBinaryFrame(last)
+	if base != nil || newest.SeqNum != 6 {
+		t.Fatal("superseded baseline leaked")
 	}
 }

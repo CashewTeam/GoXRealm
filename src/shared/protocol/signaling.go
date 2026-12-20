@@ -27,7 +27,6 @@ func MarshalEnvelope(msgType string, seq uint32, data any) ([]byte, error) {
 }
 
 type HelloData struct {
-	CompactMedia    bool       `json:"compactMedia,omitempty"`
 	ProtocolVersion uint8      `json:"protocolVersion"`
 	UUID            string     `json:"uuid"`
 	Name            string     `json:"name"`
@@ -192,7 +191,6 @@ type WorldAssetInfoResponse struct {
 }
 
 type PlayerState struct {
-	CompactMedia    bool       `json:"compactMedia,omitempty"`
 	PlayerID        uint32     `json:"playerId"`
 	UUID            string     `json:"uuid"`
 	Name            string     `json:"name"`
@@ -212,7 +210,6 @@ type Announcement struct {
 }
 
 type WelcomeData struct {
-	CompactMedia         bool              `json:"compactMedia,omitempty"`
 	Announcement         *Announcement     `json:"announcement,omitempty"`
 	PlayerID             uint32            `json:"playerId"`
 	UUID                 string            `json:"uuid"`

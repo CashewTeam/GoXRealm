@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"testing"
+	"time"
 )
 
 func assertCloseF32(t *testing.T, got, want, tol float32, label string) {
@@ -282,13 +283,86 @@ func TestPackedVMCReconstructsBonesAndKeepsExtensionData(t *testing.T) {
 			t.Fatalf("bone alias changed: %v", b.Bone)
 		}
 		for axis, q := range b.Rot {
-			assertCloseF32(t, q, frame.Bones[i].Rot[axis], 1.0/32768, "Q15 rotation")
+			assertCloseF32(t, q, frame.Bones[i].Rot[axis], 1.0/32768, "smallest three rotation")
 		}
 	}
-	if _, ok := UnpackVMC(packed[:len(packed)-1]); ok {
+	// Remove the single-byte Apply marker and part of the custom value.
+	if _, ok := UnpackVMC(packed[:len(packed)-2]); ok {
 		t.Fatal("truncated extension accepted")
 	}
 	if _, ok := PackVMC([]byte("not a VMC bundle")); ok {
 		t.Fatal("unknown OSC must pass through unchanged")
+	}
+}
+
+func TestPoseDeltasSurviveDroppedUpdates(t *testing.T) {
+	var encoder PoseEncoder
+	var decoder PoseDecoder
+	now := time.Now()
+	encode := func(seq uint32, weight float32, elapsed time.Duration) (BinaryHeader, []byte, []byte) {
+		t.Helper()
+		frame := HumanoidPoseFrame{
+			Bones: []HumanoidBonePose{
+				{Bone: BoneHips, HasPos: true, Pos: [3]float32{weight, 1, 0}, Rot: [4]float32{0, 0, 0, 1}},
+				{Bone: BoneHead, Rot: [4]float32{0, 0, -0.5, 0.8660254}},
+				{Bone: BoneLeftHand, Rot: [4]float32{-0.8, 0.6, 0, 0}},
+			},
+			Blends:     []HumanoidBlendValue{{Preset: BlendBlink, Value: weight}},
+			ApplyBlend: true,
+		}
+		packed, ok := PackVMC(EncodePoseToVMCBundle(frame))
+		if !ok || len(packed) != 8+13+7+7+6+1 {
+			t.Fatalf("unexpected packing: %x", packed)
+		}
+		h := BinaryHeader{MsgType: MsgVMCOSC, Flags: FlagPackedVMC, SeqNum: seq}
+		wire := encoder.Encode(EncodeBinaryFrame(h, packed), now.Add(elapsed))
+		header, payload, err := DecodeBinaryFrame(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, ok := UnpackVMC(packed)
+		if !ok {
+			t.Fatal("invalid full pose")
+		}
+		return header, payload, want
+	}
+	key, base, _ := encode(1, 0, 0)
+	encode(2, 0.25, 40*time.Millisecond)
+	h, delta, want := encode(3, 0.75, 80*time.Millisecond)
+	if h.Flags != FlagPackedVMC|FlagPoseDelta || len(delta) >= len(base) {
+		t.Fatal("expected smaller delta")
+	}
+	if _, ok := decoder.Decode(h, delta); ok {
+		t.Fatal("missing baseline accepted")
+	}
+	if _, ok := decoder.Decode(key, base); !ok {
+		t.Fatal("keyframe rejected")
+	}
+	if _, ok := decoder.Decode(h, delta[:len(delta)-1]); ok {
+		t.Fatal("truncated delta accepted")
+	}
+	got, ok := decoder.Decode(h, delta)
+	if !ok || !bytes.Equal(got, want) {
+		t.Fatal("dropped intermediate delta changed pose")
+	}
+	pose, err := DecodeVMCBundleToPose(got, 0)
+	if err != nil || len(pose.Blends) != 1 || pose.Blends[0].Value != 0.75 || !pose.ApplyBlend {
+		t.Fatalf("blink lost: %+v", pose)
+	}
+	next, full, _ := encode(4, 0.5, time.Second)
+	if next.Flags != FlagPackedVMC {
+		t.Fatal("periodic keyframe missing")
+	}
+	if _, ok := decoder.Decode(next, full); !ok {
+		t.Fatal("new baseline rejected")
+	}
+	if _, ok := decoder.Decode(h, delta); ok {
+		t.Fatal("stale delta accepted")
+	}
+	raw := EncodeBinaryFrame(BinaryHeader{MsgType: MsgVMCOSC, SeqNum: 5}, []byte("external OSC"))
+	encoder.Encode(raw, now.Add(time.Second+40*time.Millisecond))
+	resumed, _, _ := encode(6, 0.5, time.Second+80*time.Millisecond)
+	if resumed.Flags != FlagPackedVMC {
+		t.Fatal("delta incorrectly spans raw OSC frame")
 	}
 }

@@ -108,9 +108,11 @@ type remotePlayerState struct {
 }
 
 type clientSession struct {
-	compactMedia  bool
 	voiceEncoder  opusSender
 	voiceDecoders opusReceivers
+	poseDecoders  map[uint32]protocol.PoseDecoder
+	poseEncoder   protocol.PoseEncoder
+	movement      transformPacer
 	conn          *websocket.Conn
 	textCh        chan []byte
 	binFIFOCh     chan []byte
@@ -126,11 +128,12 @@ type clientSession struct {
 
 func newClientSession(conn *websocket.Conn) *clientSession {
 	return &clientSession{
-		conn:      conn,
-		textCh:    make(chan []byte, clientTextQueueSize),
-		binFIFOCh: make(chan []byte, clientBinaryQueueSize),
-		rtNotify:  make(chan struct{}, 1),
-		done:      make(chan struct{}),
+		conn:         conn,
+		poseDecoders: make(map[uint32]protocol.PoseDecoder),
+		textCh:       make(chan []byte, clientTextQueueSize),
+		binFIFOCh:    make(chan []byte, clientBinaryQueueSize),
+		rtNotify:     make(chan struct{}, 1),
+		done:         make(chan struct{}),
 	}
 }
 
@@ -178,6 +181,19 @@ func (s *clientSession) enqueueBinaryFIFO(data []byte) error {
 	default:
 		// Drop oldest realtime voice/custom frame rather than blocking XR render thread.
 		return nil
+	}
+}
+
+// Reset on membership or avatar changes. The next sample is independent
+// even if a room switch raced a queued pose or a stationary heartbeat.
+func (s *clientSession) resetMotion(discardQueued bool) {
+	s.latestMu.Lock()
+	defer s.latestMu.Unlock()
+	s.poseEncoder = protocol.PoseEncoder{}
+	s.movement = transformPacer{}
+	if discardQueued {
+		s.latestTF = nil
+		s.latestVMC = nil
 	}
 }
 
@@ -425,7 +441,6 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	roomAuth := vrmcrypto.ComputeRoomAuth(opts.Password, clientPubB64)
 	helloBytes, err := protocol.MarshalEnvelope(protocol.TypeHello, c.seqText.Add(1), protocol.HelloData{
 		ProtocolVersion: protocol.ProtocolVersion,
-		CompactMedia:    true,
 		UUID:            clientUUID,
 		Name:            name,
 		ClientType:      opts.ClientType,
@@ -500,7 +515,6 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	sess := newClientSession(conn)
-	sess.compactMedia = welcome.CompactMedia
 	sess.voiceDecoders = make(opusReceivers)
 
 	c.mu.Lock()
@@ -1412,30 +1426,19 @@ func (c *Client) SendRawBinary(frame []byte) error {
 	pid := c.playerID
 	roomKey := c.roomKey
 	hdr, payload, err := protocol.DecodeBinaryFrame(frame)
-	// The server cannot transcode encrypted speech. A single older peer
-	// switches this room's senders back to PCM until that peer leaves.
-	useOpus := err == nil && sess != nil && sess.compactMedia && hdr.MsgType == protocol.MsgVoice && hdr.Flags == protocol.FlagVoicePCM16
-	if useOpus {
-		for _, peer := range c.players {
-			if peer.PlayerID != pid && !peer.CompactMedia {
-				useOpus = false
-				break
-			}
-		}
-	}
 	c.mu.RUnlock()
 	if !connected || sess == nil {
 		return errors.New("not connected")
 	}
 	out := frame
 	if err == nil {
-		if sess.compactMedia && hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags == protocol.FlagNone {
+		if hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags == protocol.FlagNone {
 			if packed, ok := protocol.PackVMC(payload); ok {
 				hdr.Flags = protocol.FlagPackedVMC
 				out = protocol.EncodeBinaryFrame(hdr, packed)
 			}
 		}
-		if useOpus {
+		if hdr.MsgType == protocol.MsgVoice && hdr.Flags == protocol.FlagVoicePCM16 {
 			if packet := sess.voiceEncoder.encode(payload); packet != nil {
 				hdr.Flags = protocol.FlagVoiceOpus
 				payload = packet
@@ -1585,11 +1588,11 @@ func (c *Client) sendText(raw []byte) error {
 
 func (c *Client) writeLoop(ctx context.Context, sess *clientSession) {
 	var (
-		tfTimer     *time.Timer
-		tfTimerCh   <-chan time.Time
-		vmcTimer    *time.Timer
-		vmcTimerCh  <-chan time.Time
-		lastTFSent  time.Time
+		tfTimer    *time.Timer
+		tfTimerCh  <-chan time.Time
+		vmcTimer   *time.Timer
+		vmcTimerCh <-chan time.Time
+
 		lastVMCSent time.Time
 	)
 	stopTimers := func() {
@@ -1624,18 +1627,23 @@ func (c *Client) writeLoop(ctx context.Context, sess *clientSession) {
 		var tfData, vmcData []byte
 		sess.latestMu.Lock()
 		if sess.latestTF != nil {
-			if interval <= 0 || lastTFSent.IsZero() || now.Sub(lastTFSent) >= interval {
+			rem := sess.movement.wait(sess.latestTF, now, interval)
+			if rem <= 0 {
 				tfData = sess.latestTF
 				sess.latestTF = nil
-			} else if tfTimer == nil {
-				rem := interval - now.Sub(lastTFSent)
-				tfTimer = time.NewTimer(rem)
+				sess.movement.sent(tfData, now)
+			} else {
+				if tfTimer == nil {
+					tfTimer = time.NewTimer(rem)
+				} else {
+					tfTimer.Reset(rem)
+				}
 				tfTimerCh = tfTimer.C
 			}
 		}
 		if sess.latestVMC != nil {
 			if interval <= 0 || lastVMCSent.IsZero() || now.Sub(lastVMCSent) >= interval {
-				vmcData = sess.latestVMC
+				vmcData = sess.poseEncoder.Encode(sess.latestVMC, now)
 				sess.latestVMC = nil
 			} else if vmcTimer == nil {
 				rem := interval - now.Sub(lastVMCSent)
@@ -1654,7 +1662,6 @@ func (c *Client) writeLoop(ctx context.Context, sess *clientSession) {
 			if !writeFrame(websocket.MessageBinary, tfData) {
 				return false
 			}
-			lastTFSent = time.Now()
 		}
 		if vmcData != nil {
 			if vmcTimer != nil {
@@ -1820,15 +1827,16 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 			outPayload := payload
 
 			if hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags&protocol.FlagPackedVMC != 0 {
-				if !sess.compactMedia {
-					continue
-				}
+				decoder := sess.poseDecoders[hdr.PlayerID]
 				var ok bool
-				outPayload, ok = protocol.UnpackVMC(payload)
+				outPayload, ok = decoder.Decode(hdr, payload)
 				if !ok {
 					continue
 				}
-				hdr.Flags &^= protocol.FlagPackedVMC
+				if hdr.Flags == protocol.FlagPackedVMC {
+					sess.poseDecoders[hdr.PlayerID] = decoder
+				}
+				hdr.Flags &^= protocol.FlagPackedVMC | protocol.FlagPoseDelta
 				outFrame = protocol.EncodeBinaryFrame(hdr, outPayload)
 			}
 			if hdr.MsgType == protocol.MsgVoice {
@@ -1848,7 +1856,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, sess *clien
 					outFrame = protocol.EncodeBinaryFrame(hdr, plain)
 					outPayload = plain
 				}
-				if sess.compactMedia && hdr.Flags == protocol.FlagVoiceOpus {
+				if hdr.Flags == protocol.FlagVoiceOpus {
 					outPayload = sess.voiceDecoders.decode(hdr.PlayerID, outPayload)
 					if outPayload == nil {
 						continue
@@ -1910,6 +1918,7 @@ func (c *Client) handleText(raw []byte, sess *clientSession) {
 		if json.Unmarshal(env.Data, &p) == nil {
 			c.mu.Lock()
 			c.players[p.PlayerID] = p
+			sess.resetMotion(false)
 			selfID := c.playerID
 			c.mu.Unlock()
 			if p.PlayerID != selfID {
@@ -1925,6 +1934,7 @@ func (c *Client) handleText(raw []byte, sess *clientSession) {
 			c.mu.Lock()
 			delete(c.players, ev.PlayerID)
 			delete(sess.voiceDecoders, ev.PlayerID)
+			delete(sess.poseDecoders, ev.PlayerID)
 			c.mu.Unlock()
 			c.deleteRemoteState(ev.PlayerID)
 			if cb.OnPlayerLeave != nil {
@@ -1942,6 +1952,11 @@ func (c *Client) handleText(raw []byte, sess *clientSession) {
 				c.players[ev.PlayerID] = p
 			}
 			c.mu.Unlock()
+			if ev.PlayerID == c.PlayerID() {
+				sess.resetMotion(true)
+			} else {
+				delete(sess.poseDecoders, ev.PlayerID)
+			}
 			if cb.OnAvatarUpdate != nil {
 				cb.OnAvatarUpdate(ev)
 			}
@@ -1968,6 +1983,8 @@ func (c *Client) handleText(raw []byte, sess *clientSession) {
 				c.roomKey = nextKey
 			}
 			clear(sess.voiceDecoders)
+			clear(sess.poseDecoders)
+			sess.resetMotion(true)
 			c.players = make(map[uint32]protocol.PlayerState, len(ev.Players))
 			for _, p := range ev.Players {
 				c.players[p.PlayerID] = p
@@ -1996,6 +2013,8 @@ func (c *Client) handleText(raw []byte, sess *clientSession) {
 			c.spawnTransform = protocol.DefaultTransform()
 			c.roomKey = nil
 			clear(sess.voiceDecoders)
+			clear(sess.poseDecoders)
+			sess.resetMotion(true)
 			c.players = make(map[uint32]protocol.PlayerState)
 			c.browserState = nil
 			c.mu.Unlock()

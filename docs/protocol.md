@@ -76,7 +76,7 @@
   "type": "hello",
   "seq": 1,
   "data": {
-    "protocolVersion": 1,
+    "protocolVersion": 2,
     "uuid": "c26305b3-d2be-4140-9928-d692f776be6a",
     "name": "Alice",
     "clientType": 2,
@@ -369,29 +369,37 @@
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-* **`Version` (`uint8`)**：固定为 `1`。
+* **`Version` (`uint8`)**：固定为 `2`。
 * **`MsgType` (`uint8`)**：
   * `0x01`：`TRANSFORM` — 角色世界坐标与朝向
   * `0x02`：`VMC_OSC` — 标准 VMC 协议（OSC 1.0 `#bundle`）
   * `0x03`：`VOICE` — 语音帧
 * **`Flags` (`uint16`)**：
-  * `0x0001`：`FLAG_VOICE_OPUS`（预留 Opus 编码标识）
+  * `0x0001`：`FLAG_VOICE_OPUS`（标准语音使用 24 kbps Opus）
+  * `0x0200`：`FLAG_PACKED_VMC`，紧凑动作包
+  * `0x0400`：`FLAG_POSE_DELTA`，仅与 `FLAG_PACKED_VMC` 一起使用
   * `0x0002`：`FLAG_VOICE_PCM16`（16kHz 单声道 20ms PCM16，桌面端当前使用）
   * `0x0100`：`FLAG_ENCRYPTED` — 置 `1` 时表示 `Payload` 经 `roomKey` 做 `AES-256-GCM` 加密（末尾 16 字节 Auth Tag），Nonce 确定性拼装为 `[MsgType(1B) | 0x00(3B) | PlayerID(4B) | SeqNum(4B)]`（12 字节，零额外头部开销）。
 * **`PlayerID` (`uint32`)**：服务端强制覆写为该连接绑定的真实 `playerId`，防伪造。
 * **`SeqNum` (`uint32`)**：发送端按 `MsgType` 独立递增序列号。
 
 ### 4.1 `0x01 TRANSFORM`（28 字节 Payload）
-固定 7 个 `float32`（Big-Endian），加包头共 40 字节：`posX, posY, posZ, rotX, rotY, rotZ, rotW`。桌面端以 **25 Hz** 发送。
+固定 7 个 `float32`（Big-Endian），加包头共 40 字节：`posX, posY, posZ, rotX, rotY, rotZ, rotW`。默认 25 Hz，低于 0.15 m/s 且旋转低于 15°/s 时降至 15 Hz。相对上次发送位置偏移小于 0.5 mm 且旋转小于 0.05° 时每 600 ms 发送一次。重新移动或传送立即发送，动作帧不受影响。
 
 ### 4.2 `0x02 VMC_OSC`（标准 VMC 骨骼与表情）
-Payload 为 **标准 OSC 1.0 `#bundle`** 二进制包（桌面端 25 Hz 打包）：
+桥接层仍使用标准 OSC 1.0 `#bundle`，网络层按以下格式传输。多字节整数均为大端序。
+
+* `0x0200` 完整帧由 8 字节 OSC 时间戳和顺序记录组成。骨骼标记低 6 位为骨骼 ID，位 7 表示附带 3 个 float32 位置分量，位 6 表示单位旋转。非单位旋转写 6 字节，最高位为 0，接下来 2 位选择绝对值最大的分量并统一其符号为正，其余三个分量按原顺序各用有符号 15 位存储，量化系数 23168。
+* `0xfd` 后接 1 字节预设表情 ID 和原始 float32 权重，`0xfe` 表示 Apply，`0xff` 后接 uint16 长度和自定义 OSC 消息。
+* `0x0600` 增量帧先写 uint32 关键帧序号，再写本帧 8 字节时间戳。记录按关键帧顺序逐条替换，`0xfc` 后接 1 字节连续复用记录数（1–255）。每个增量帧独立引用完整帧，接收端按玩家分别缓存，序号不符时丢弃。持续发送时每秒更新关键帧，玩家加入、切房、换模型、记录数变化或增量包没有节省时也会发送完整帧。服务端合并待发动作时保留被引用的关键帧。
+* 无法紧凑表示的 OSC 数据原样透传。解码后的消息包括以下类型。
+
 * `/VMC/Ext/Bone/Pos`：`(string boneName, float px, py, pz, qx, qy, qz, qw)`，统一采用规范 VRM 1.0 归一化骨骼坐标（含全身、手部指节）。
 * `/VMC/Ext/Blend/Val`：`(string blendName, float value)`，支持全部预设表情及自定义表情组。
 * `/VMC/Ext/Blend/Apply`：无参数，提交当前帧表情权重。
 
 ### 4.3 `0x03 VOICE`（语音帧）
-* **桌面端（`VRMLanGodot`）**：通过 `AudioEffectCapture` 将麦克风音频线性重采样为 **16kHz 单声道 20ms PCM16**（`Flags = FLAG_VOICE_PCM16 | FLAG_ENCRYPTED`），经 `AudioStreamPlayer3D` + `AudioStreamGenerator` 渲染 3D 空间语音并驱动口型（原 WebUI `AudioWorklet` / Three.js HRTF 实现已归档）。
+* **桌面端（`VRMLanGodot`）**：通过 `AudioEffectCapture` 将麦克风音频线性重采样为 **16kHz 单声道 20ms PCM16**（网络层编码后为 `FLAG_VOICE_OPUS | FLAG_ENCRYPTED`），经 `AudioStreamPlayer3D` + `AudioStreamGenerator` 渲染 3D 空间语音并驱动口型（原 WebUI `AudioWorklet` / Three.js HRTF 实现已归档）。
 * **PICO XR 端**：通过 Android `AudioRecord` 采集并重采样为同规格 **16kHz 单声道 20ms PCM16**，经 Go 核心加密收发后由 PICO 原生空间音频（`AudioComponent` + `AudioSource.fromStream` + 抖动缓冲）绑定至远端玩家头部 3D 实体播放。
 * 全平台启用 VAD（自由麦）或 PTT（按住发言）时仅在说话期间发送，服务端零解码转发（可选按 `VoiceMaxDistance` 做距离裁剪）。
 

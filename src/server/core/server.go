@@ -1541,7 +1541,7 @@ func (s *Server) CreateRoomWithOptions(
 // RegisterPlayer validates protocol version, password auth, performs X25519 key derivation
 // if clientPubKey is supplied, joins the requested room (or social-only online mode), and notifies peers.
 func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Player, protocol.WelcomeData, error) {
-	if hello.ProtocolVersion != 0 && hello.ProtocolVersion != protocol.ProtocolVersion {
+	if hello.ProtocolVersion != protocol.ProtocolVersion {
 		return nil, protocol.WelcomeData{}, fmt.Errorf("unsupported protocol version: %d", hello.ProtocolVersion)
 	}
 
@@ -1655,7 +1655,6 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		s.mu.Unlock()
 
 		welcome := protocol.WelcomeData{
-			CompactMedia:         hello.CompactMedia,
 			PlayerID:             pid,
 			UUID:                 playerUUID,
 			IsAdmin:              isAdmin,
@@ -1686,7 +1685,6 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 	s.mu.Unlock()
 
 	welcome := protocol.WelcomeData{
-		CompactMedia:         hello.CompactMedia,
 		PlayerID:             pid,
 		UUID:                 playerUUID,
 		IsAdmin:              isAdmin,
@@ -2739,12 +2737,6 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 		senderPos = player.State().Transform.Pos
 	}
 
-	// Build the other representation at most once, and only for a mixed room.
-	packed := hdr.MsgType == protocol.MsgVMCOSC && hdr.Flags == protocol.FlagPackedVMC
-	if packed && !player.compactMedia {
-		return
-	}
-	var alternate []byte
 	targets := room.Targets(playerID)
 	for _, target := range targets {
 		if target.sender == nil {
@@ -2759,34 +2751,9 @@ func (s *Server) HandleBinaryFrame(playerID uint32, raw []byte) {
 				continue
 			}
 		}
-		frame := relay
-		if hdr.MsgType == protocol.MsgVMCOSC && target.compactMedia != packed && (packed || hdr.Flags == protocol.FlagNone) {
-			if alternate == nil {
-				converted := hdr
-				converted.PlayerID = playerID
-				if packed {
-					osc, valid := protocol.UnpackVMC(payload)
-					if !valid {
-						return
-					}
-					converted.Flags = protocol.FlagNone
-					alternate = protocol.EncodeBinaryFrame(converted, osc)
-				} else if compact, ok := protocol.PackVMC(payload); ok {
-					converted.Flags = protocol.FlagPackedVMC
-					alternate = protocol.EncodeBinaryFrame(converted, compact)
-				} else {
-					alternate = relay
-				}
-			}
-			frame = alternate
-		}
-		// A legacy listener may join just before the sender receives player_join.
-		if hdr.MsgType == protocol.MsgVoice && hdr.Flags&protocol.FlagVoiceOpus != 0 && player.compactMedia && !target.compactMedia {
-			continue
-		}
-		if target.sender.SendBinary(frame) {
+		if target.sender.SendBinary(relay) {
 			s.txPackets.Add(1)
-			s.txBytes.Add(uint64(len(frame)))
+			s.txBytes.Add(uint64(len(relay)))
 		} else {
 			s.droppedFrames.Add(1)
 		}

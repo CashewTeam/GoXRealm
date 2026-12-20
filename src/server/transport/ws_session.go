@@ -43,11 +43,12 @@ type wsSession struct {
 	binCh  chan []byte
 	wake   chan struct{}
 
-	mu         sync.Mutex
-	latestRT   map[rtFrameKey][]byte
-	voice      [wsVoiceQueueSize]voiceFrame
-	voiceHead  int
-	voiceCount int
+	mu          sync.Mutex
+	latestRT    map[rtFrameKey][]byte
+	pendingKeys map[rtFrameKey][]byte
+	voice       [wsVoiceQueueSize]voiceFrame
+	voiceHead   int
+	voiceCount  int
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -58,12 +59,13 @@ func newWSSession(conn *websocket.Conn) *wsSession {
 		conn.SetReadLimit(wsReadLimitBytes)
 	}
 	return &wsSession{
-		conn:     conn,
-		textCh:   make(chan []byte, wsTextQueueSize),
-		binCh:    make(chan []byte, wsBinaryQueueSize),
-		latestRT: make(map[rtFrameKey][]byte),
-		wake:     make(chan struct{}, 1),
-		done:     make(chan struct{}),
+		conn:        conn,
+		textCh:      make(chan []byte, wsTextQueueSize),
+		binCh:       make(chan []byte, wsBinaryQueueSize),
+		latestRT:    make(map[rtFrameKey][]byte),
+		pendingKeys: make(map[rtFrameKey][]byte),
+		wake:        make(chan struct{}, 1),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -102,6 +104,18 @@ func (s *wsSession) SendBinary(data []byte) bool {
 			s.downloads.trackMotion(motionStream{receiver: s.done, key: key}, len(data))
 			s.mu.Lock()
 			first := len(s.latestRT) == 0
+			// A keyframe can be replaced by a newer keyframe, but never by
+			// a delta which still needs it. Both are drained under one lock.
+			if hdr.MsgType == protocol.MsgVMCOSC {
+				if hdr.Flags != protocol.FlagPackedVMC|protocol.FlagPoseDelta {
+					delete(s.pendingKeys, key)
+				} else if previous := s.latestRT[key]; previous != nil && s.pendingKeys[key] == nil {
+					prev, _, _ := protocol.DecodeBinaryFrame(previous)
+					if prev.Flags == protocol.FlagPackedVMC {
+						s.pendingKeys[key] = previous
+					}
+				}
+			}
 			s.latestRT[key] = data
 			s.mu.Unlock()
 			if first {
@@ -180,12 +194,14 @@ func (s *wsSession) motionKeys(keys []rtFrameKey) []rtFrameKey {
 	return keys
 }
 
-func (s *wsSession) takeMotion(key rtFrameKey) []byte {
+func (s *wsSession) takeMotion(key rtFrameKey) (baseline, frame []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	frame := s.latestRT[key]
+	frame = s.latestRT[key]
+	baseline = s.pendingKeys[key]
+	delete(s.pendingKeys, key)
 	delete(s.latestRT, key)
-	return frame
+	return baseline, frame
 }
 
 func (s *wsSession) Close(reason string) error {
@@ -260,8 +276,11 @@ func (s *wsSession) writeLoop(ctx context.Context) {
 		}
 		if len(batch) > 0 {
 			last := len(batch) - 1
-			frame := s.takeMotion(batch[last])
+			baseline, frame := s.takeMotion(batch[last])
 			batch = batch[:last]
+			if baseline != nil && s.writeFrame(ctx, websocket.MessageBinary, baseline) != nil {
+				return
+			}
 			if s.writeFrame(ctx, websocket.MessageBinary, frame) != nil {
 				return
 			}
