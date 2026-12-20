@@ -1733,7 +1733,7 @@ func (b *localBridge) handleServersPing(w http.ResponseWriter, r *http.Request) 
 	}
 
 	results := make([]serverPingResult, len(req.Targets))
-	httpClient := &http.Client{Timeout: 1500 * time.Millisecond}
+	httpClient := clientcore.NewServerHTTPClient(1500 * time.Millisecond)
 
 	var wg sync.WaitGroup
 	for i, target := range req.Targets {

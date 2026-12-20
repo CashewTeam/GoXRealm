@@ -51,7 +51,7 @@ func NewAvatarCache(dir string) (*AvatarCache, error) {
 	}
 	return &AvatarCache{
 		dir:            dir,
-		downloadClient: &http.Client{Timeout: AssetDownloadTimeout},
+		downloadClient: NewServerHTTPClient(AssetDownloadTimeout),
 		blobIndex:      make(map[string]blobIndexEntry),
 		plainPaths:     make(map[string]string),
 	}, nil

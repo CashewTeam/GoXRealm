@@ -10,13 +10,13 @@ require (
 	github.com/thesyncim/gopus v0.1.2
 	golang.org/x/image v0.48.0
 	golang.org/x/mobile v0.0.0-20261117202452-47699113848a
+	golang.org/x/sync v0.25.0
 )
 
 require (
 	github.com/go-text/typesetting v0.3.5 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
-	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 )

@@ -1251,7 +1251,7 @@ func (m *multiServerManager) CreateServerRoom(ctx context.Context, serverID stri
 	if cl != nil && cl.SessionToken() != "" {
 		httpReq.Header.Set("X-Session-Token", cl.SessionToken())
 	}
-	hc := &http.Client{Timeout: 8 * time.Second}
+	hc := clientcore.NewServerHTTPClient(8 * time.Second)
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		return protocol.RoomInfo{}, err

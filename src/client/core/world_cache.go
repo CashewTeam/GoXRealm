@@ -34,13 +34,13 @@ var worldTmpSeq atomic.Uint64
 
 var worldStreamHTTPClient = &http.Client{
 	Timeout: AssetDownloadTimeout,
-	Transport: &http.Transport{
+	Transport: withServerRoutes(&http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		ResponseHeaderTimeout: 15 * time.Second,
-	},
+	}),
 }
 
 func worldCacheRootDir(avatarCacheDir string) string {

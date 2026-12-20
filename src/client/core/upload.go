@@ -73,7 +73,7 @@ func (c *Client) CancelUpload(avatar bool) {
 func newUploadClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	return &http.Client{Transport: transport, Timeout: AssetUploadTimeout}
+	return &http.Client{Transport: withServerRoutes(transport), Timeout: AssetUploadTimeout}
 }
 
 var assetUploadClient = newUploadClient()

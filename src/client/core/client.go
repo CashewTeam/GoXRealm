@@ -286,7 +286,7 @@ func newBaseClient(cb Callbacks, cache *AvatarCache) *Client {
 		remoteStates: make(map[uint32]*remotePlayerState),
 		callbacks:    cb,
 		avatarCache:  cache,
-		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		httpClient:   NewServerHTTPClient(10 * time.Second),
 		seqWaiters:   make(map[uint32]chan protocol.Envelope),
 	}
 	c.rtIntervalNs.Store(int64(defaultRealtimeSendInterval))
@@ -409,13 +409,13 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer dialCancel()
 	wsHTTPClient := &http.Client{
-		Transport: &http.Transport{
+		Transport: withServerRoutes(&http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout:   10 * time.Second,
 				KeepAlive: 15 * time.Second,
 				Control:   netutil.LowLatencyControl,
 			}).DialContext,
-		},
+		}),
 	}
 	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPClient:      wsHTTPClient,
@@ -778,7 +778,7 @@ func ProbeServerHealth(ctx context.Context, serverAddr string) (protocol.HealthR
 	if err != nil {
 		return protocol.HealthResponse{}, 0, err
 	}
-	hc := &http.Client{Timeout: 5 * time.Second}
+	hc := NewServerHTTPClient(5 * time.Second)
 	start := time.Now()
 	resp, err := hc.Do(req)
 	if err != nil {

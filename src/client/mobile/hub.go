@@ -830,7 +830,7 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 	if cl != nil && cl.SessionToken() != "" {
 		httpReq.Header.Set("X-Session-Token", cl.SessionToken())
 	}
-	hc := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	hc := clientcore.NewServerHTTPClient(time.Duration(timeoutMs) * time.Millisecond)
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		return "", err
