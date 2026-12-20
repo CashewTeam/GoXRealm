@@ -29,7 +29,7 @@ type HubListener interface {
 	OnConnectionsChanged(snapshotJSON string)
 	OnServerRoomsUpdated(serverID string, roomsJSON string)
 	OnServerWorldsUpdated(serverID string, worldsJSON string)
-	OnWorldUploadProgress(serverID string, stage string, fileName string, sentBytes int64, totalBytes int64)
+	OnUploadProgress(serverID string, stage string, fileName string, sentBytes int64, totalBytes int64, bytesPerSecond int64)
 	OnPresenceUpdated(presenceJSON string)
 	OnDirectMessage(payloadJSON string)
 	OnDirectMessageAck(payloadJSON string)
@@ -1420,13 +1420,26 @@ func (h *MobileHub) SendPoseCompact(compactFrame []byte) error {
 	return cl.SendPoseCompact(compactFrame)
 }
 
+func (h *MobileHub) CancelUpload(serverID string, avatar bool) {
+	h.mu.RLock()
+	mc := h.conns[serverID]
+	var cl *clientcore.Client
+	if mc != nil {
+		cl = mc.client
+	}
+	h.mu.RUnlock()
+	if cl != nil {
+		cl.CancelUpload(avatar)
+	}
+}
+
 func (h *MobileHub) UploadAvatarFile(filePath string, fileName string, timeoutMs int) (string, error) {
 	cl := h.activeRoomClient()
 	if cl == nil {
 		return "", errors.New("not in room")
 	}
 	if timeoutMs <= 0 {
-		timeoutMs = 30000
+		timeoutMs = int(clientcore.AssetUploadTimeout.Milliseconds())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -1446,7 +1459,7 @@ func (h *MobileHub) EnsurePlainAvatarFile(hash string, encrypted bool, iv string
 		return "", errors.New("not in room")
 	}
 	if timeoutMs <= 0 {
-		timeoutMs = 30000
+		timeoutMs = int(clientcore.AssetDownloadTimeout.Milliseconds())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -1864,6 +1877,9 @@ func (h *MobileHub) newManagedClientLocked(serverID string) *clientcore.Client {
 			if l := h.getListener(); l != nil {
 				l.OnPlayerLeave(int64(ev.PlayerID), ev.Reason)
 			}
+		},
+		OnAvatarUpload: func(fileName string, sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "avatar", fileName, sent, total, speed)
 		},
 		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
 			if !isActiveRoom() {

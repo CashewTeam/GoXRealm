@@ -26,6 +26,9 @@ import (
 	"vrmlanserver/src/shared/protocol"
 )
 
+// AssetDownloadTimeout bounds a complete avatar or world transfer on a shared uplink.
+const AssetDownloadTimeout = 600 * time.Second
+
 const (
 	defaultRealtimeSendInterval = 40 * time.Millisecond
 	defaultHeartbeatTimeout     = 15 * time.Second
@@ -65,6 +68,7 @@ type Callbacks struct {
 	OnDisconnected        func(err error)
 	OnPlayerJoin          func(p protocol.PlayerState)
 	OnPlayerLeave         func(ev protocol.PlayerLeaveData)
+	OnAvatarUpload        func(fileName string, sent, total, bytesPerSecond int64)
 	OnAvatarUpdate        func(ev protocol.AvatarUpdatedData)
 	OnRoomSwitched        func(ev protocol.RoomSwitchedData)
 	OnRoomLeft            func(ev protocol.RoomLeftData)
@@ -231,6 +235,8 @@ type Client struct {
 	sessionKey           []byte
 	sessionToken         string
 	roomKey              []byte
+	avatarUpload         uploadSlot
+	worldUpload          uploadSlot
 	callbacks            Callbacks
 	avatarCache          *AvatarCache
 	httpClient           *http.Client
@@ -870,6 +876,9 @@ func (c *Client) sendRequestAndWait(ctx context.Context, msgType string, payload
 		return protocol.Envelope{}, errors.New("not connected")
 	}
 
+	if cause := context.Cause(ctx); cause != nil {
+		return protocol.Envelope{}, cause
+	}
 	seq := c.seqText.Add(1)
 	raw, err := protocol.MarshalEnvelope(msgType, seq, payload)
 	if err != nil {
@@ -1151,6 +1160,17 @@ func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileN
 		return "", false, errors.New("avatar cache not initialized")
 	}
 
+	ctx, finish, err := c.beginUpload(ctx, &c.avatarUpload)
+	if err != nil {
+		return "", false, err
+	}
+	defer finish()
+	progress := func(sent, total, speed int64) {
+		if cb := c.callbacks.OnAvatarUpload; cb != nil {
+			cb(fileName, sent, total, speed)
+		}
+	}
+
 	// Keep one deduplicated plaintext copy locally indexed by plain SHA-256
 	// (skip writing to cache dir if caller already registered an external sourcePath on disk).
 	plainHash := ComputeSHA256(data)
@@ -1165,9 +1185,12 @@ func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileN
 		if eErr != nil {
 			return "", false, eErr
 		}
-		hash, uploaded, err = cache.EnsureUploadedRemoteOnly(ctx, httpBase, ct)
+		hash, uploaded, err = cache.ensureUploadedHash(ctx, httpBase, ComputeSHA256(ct), ct, progress)
 		if err != nil {
 			return "", false, err
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return "", false, cause
 		}
 		if err := c.sendAvatarUpdate(hash, fileName, int64(len(ct)), true, sealedMeta); err != nil {
 			return "", uploaded, err
@@ -1175,9 +1198,12 @@ func (c *Client) UploadAndAnnounceAvatar(ctx context.Context, data []byte, fileN
 		return hash, uploaded, nil
 	}
 
-	hash, uploaded, err = cache.EnsureUploaded(ctx, httpBase, data)
+	hash, uploaded, err = cache.ensureUploadedHash(ctx, httpBase, plainHash, data, progress)
 	if err != nil {
 		return "", false, err
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return "", false, cause
 	}
 	if err := c.sendAvatarUpdate(hash, fileName, int64(len(data)), false, ""); err != nil {
 		return "", uploaded, err

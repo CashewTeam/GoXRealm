@@ -454,6 +454,9 @@ func (b *localBridge) makeClientCallbacks(serverID string, ownerFn func() *clien
 			b.emitEvent("player_leave", ev)
 			b.botGateway.PublishEvent("players", "player_leave", ev)
 		},
+		OnAvatarUpload: func(fileName string, sent, total, speed int64) {
+			b.emitUploadProgress(serverID, "avatar", fileName, sent, total, speed)
+		},
 		OnAvatarUpdate: func(ev protocol.AvatarUpdatedData) {
 			if !isActive() {
 				return
@@ -761,6 +764,7 @@ func (b *localBridge) Start() (string, error) {
 	mux.HandleFunc("POST /bridge/browser/control", b.handleBrowserControl)
 	mux.HandleFunc("POST /bridge/players/role", b.handlePlayerRoleUpdate)
 	mux.HandleFunc("POST /bridge/seat/select", b.handleSeatSelect)
+	mux.HandleFunc("POST /bridge/uploads/cancel", b.handleCancelUpload)
 	mux.HandleFunc("POST /bridge/avatar/upload", b.handleAvatarUpload)
 	mux.HandleFunc("POST /bridge/avatar/restore", b.handleAvatarRestore)
 	mux.HandleFunc("GET /bridge/avatar/local/{hash}/thumbnail", b.handleAvatarLocalThumbnailGet)
@@ -2781,6 +2785,27 @@ func (b *localBridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeBridgeJSON(w, http.StatusOK, resp)
+}
+
+func (b *localBridge) handleCancelUpload(w http.ResponseWriter, r *http.Request) {
+	serverID := r.URL.Query().Get("serverId")
+	avatar := r.URL.Query().Get("stage") == "avatar"
+	var cl *clientcore.Client
+	if serverID == "" && avatar {
+		cl = b.activeClient()
+	} else if b.multiMgr != nil {
+		b.multiMgr.mu.RLock()
+		if mc := b.multiMgr.conns[serverID]; mc != nil {
+			cl = mc.client
+		}
+		b.multiMgr.mu.RUnlock()
+	}
+	if cl == nil {
+		writeBridgeJSON(w, http.StatusNotFound, map[string]string{"error": "server not connected"})
+		return
+	}
+	cl.CancelUpload(avatar)
+	writeBridgeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (b *localBridge) handleAvatarUpload(w http.ResponseWriter, r *http.Request) {

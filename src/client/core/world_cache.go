@@ -33,6 +33,7 @@ type WorldAssetProgress struct {
 var worldTmpSeq atomic.Uint64
 
 var worldStreamHTTPClient = &http.Client{
+	Timeout: AssetDownloadTimeout,
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,

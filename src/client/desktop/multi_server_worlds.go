@@ -47,8 +47,8 @@ func (m *multiServerManager) RefreshServerWorlds(ctx context.Context, serverID s
 	return worlds, nil
 }
 
-func (m *multiServerManager) emitWorldUploadProgress(serverID, stage, filePath string, sent, total int64) {
-	if m.bridge == nil {
+func (b *localBridge) emitUploadProgress(serverID, stage, filePath string, sent, total, speed int64) {
+	if b == nil {
 		return
 	}
 	pct := 0.0
@@ -58,13 +58,18 @@ func (m *multiServerManager) emitWorldUploadProgress(serverID, stage, filePath s
 			pct = 1
 		}
 	}
-	m.bridge.emitEvent("world_upload_progress", map[string]any{
-		"serverId":   serverID,
-		"stage":      stage,
-		"fileName":   filepath.Base(strings.TrimSpace(filePath)),
-		"sentBytes":  sent,
-		"totalBytes": total,
-		"progress":   pct,
+	event := "world_upload_progress"
+	if stage == "avatar" {
+		event = "avatar_upload_progress"
+	}
+	b.emitEvent(event, map[string]any{
+		"bytesPerSecond": speed,
+		"serverId":       serverID,
+		"stage":          stage,
+		"fileName":       filepath.Base(strings.TrimSpace(filePath)),
+		"sentBytes":      sent,
+		"totalBytes":     total,
+		"progress":       pct,
 	})
 }
 
@@ -104,6 +109,11 @@ func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID str
 		return protocol.WorldInfo{}, nil, servercore.ErrAdminRequired
 	}
 
+	ctx, finish, err := cl.BeginWorldUpload(ctx)
+	if err != nil {
+		return protocol.WorldInfo{}, nil, err
+	}
+	defer finish()
 	assetHash := strings.TrimSpace(req.WorldAssetHash)
 	glbHash := strings.TrimSpace(req.WorldGlbHash)
 	coverHash := strings.TrimSpace(req.CoverHash)
@@ -114,8 +124,8 @@ func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID str
 		glbPath = servercore.FindExistingCompanionGLB(usdzPath)
 	}
 	if usdzPath != "" {
-		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total int64) {
-			m.emitWorldUploadProgress(serverID, "asset", usdzPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total, speed int64) {
+			m.bridge.emitUploadProgress(serverID, "asset", usdzPath, sent, total, speed)
 		})
 		if err != nil {
 			return protocol.WorldInfo{}, nil, err
@@ -123,8 +133,8 @@ func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID str
 		assetHash = meta.BlobHash
 	}
 	if glbPath != "" && !req.ClearGLB {
-		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total int64) {
-			m.emitWorldUploadProgress(serverID, "glb", glbPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total, speed int64) {
+			m.bridge.emitUploadProgress(serverID, "glb", glbPath, sent, total, speed)
 		})
 		if err != nil {
 			return protocol.WorldInfo{}, nil, err
@@ -132,13 +142,13 @@ func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID str
 		glbHash = meta.BlobHash
 	}
 	if cp := strings.TrimSpace(req.CoverPath); cp != "" && !req.ClearCover {
-		m.emitWorldUploadProgress(serverID, "cover", cp, 0, 1)
-		h, _, err := cl.UploadCoverFile(ctx, cp)
+		h, _, err := cl.UploadCoverFile(ctx, cp, func(sent, total, speed int64) {
+			m.bridge.emitUploadProgress(serverID, "cover", cp, sent, total, speed)
+		})
 		if err != nil {
 			return protocol.WorldInfo{}, nil, err
 		}
 		coverHash = h
-		m.emitWorldUploadProgress(serverID, "cover", cp, 1, 1)
 	}
 
 	created, err := cl.CreateWorld(ctx, protocol.WorldCreateRequest{
@@ -199,13 +209,18 @@ func (m *multiServerManager) UpdateServerWorld(ctx context.Context, serverID, wo
 		return protocol.WorldInfo{}, nil, servercore.ErrAdminRequired
 	}
 
+	ctx, finish, err := cl.BeginWorldUpload(ctx)
+	if err != nil {
+		return protocol.WorldInfo{}, nil, err
+	}
+	defer finish()
 	assetHash := strings.TrimSpace(req.WorldAssetHash)
 	glbHash := strings.TrimSpace(req.WorldGlbHash)
 	coverHash := strings.TrimSpace(req.CoverHash)
 
 	if usdzPath := strings.TrimSpace(req.USDZPath); usdzPath != "" {
-		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total int64) {
-			m.emitWorldUploadProgress(serverID, "asset", usdzPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total, speed int64) {
+			m.bridge.emitUploadProgress(serverID, "asset", usdzPath, sent, total, speed)
 		})
 		if err != nil {
 			return protocol.WorldInfo{}, nil, err
@@ -213,8 +228,8 @@ func (m *multiServerManager) UpdateServerWorld(ctx context.Context, serverID, wo
 		assetHash = meta.BlobHash
 	}
 	if glbPath := strings.TrimSpace(req.GLBPath); glbPath != "" && !req.ClearGLB {
-		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total int64) {
-			m.emitWorldUploadProgress(serverID, "glb", glbPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total, speed int64) {
+			m.bridge.emitUploadProgress(serverID, "glb", glbPath, sent, total, speed)
 		})
 		if err != nil {
 			return protocol.WorldInfo{}, nil, err
@@ -222,7 +237,9 @@ func (m *multiServerManager) UpdateServerWorld(ctx context.Context, serverID, wo
 		glbHash = meta.BlobHash
 	}
 	if cp := strings.TrimSpace(req.CoverPath); cp != "" && !req.ClearCover {
-		h, _, err := cl.UploadCoverFile(ctx, cp)
+		h, _, err := cl.UploadCoverFile(ctx, cp, func(sent, total, speed int64) {
+			m.bridge.emitUploadProgress(serverID, "cover", cp, sent, total, speed)
+		})
 		if err != nil {
 			return protocol.WorldInfo{}, nil, err
 		}

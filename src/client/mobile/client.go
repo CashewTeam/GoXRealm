@@ -538,7 +538,7 @@ func (m *MobileClient) PollRemoteStates(lastSeq int64) ([]byte, error) {
 // EnsurePlainAvatarFile downloads/decrypts an encrypted blob into the local cache and returns its file path.
 func (m *MobileClient) EnsurePlainAvatarFile(hash string, encrypted bool, iv string, timeoutMs int) (string, error) {
 	if timeoutMs <= 0 {
-		timeoutMs = 30000
+		timeoutMs = int(clientcore.AssetDownloadTimeout.Milliseconds())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -554,7 +554,7 @@ func (m *MobileClient) EnsurePlainAvatarFile(hash string, encrypted bool, iv str
 // and returns the resulting blob hash.
 func (m *MobileClient) UploadAvatarFile(filePath string, fileName string, timeoutMs int) (string, error) {
 	if timeoutMs <= 0 {
-		timeoutMs = 30000
+		timeoutMs = int(clientcore.AssetUploadTimeout.Milliseconds())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()

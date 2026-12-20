@@ -32,8 +32,8 @@ type blobIndexEntry struct {
 // shared across Desktop and Headless clients. When convergent indexing is enabled for
 // an embedded server, it structurally implements server/core.LocalPlainAvatarProvider.
 type AvatarCache struct {
-	dir        string
-	httpClient *http.Client
+	dir            string
+	downloadClient *http.Client
 
 	mu                sync.RWMutex
 	convergentIndexed bool
@@ -50,12 +50,10 @@ func NewAvatarCache(dir string) (*AvatarCache, error) {
 		return nil, fmt.Errorf("create client avatar cache dir: %w", err)
 	}
 	return &AvatarCache{
-		dir: dir,
-		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
-		},
-		blobIndex:  make(map[string]blobIndexEntry),
-		plainPaths: make(map[string]string),
+		dir:            dir,
+		downloadClient: &http.Client{Timeout: AssetDownloadTimeout},
+		blobIndex:      make(map[string]blobIndexEntry),
+		plainPaths:     make(map[string]string),
 	}, nil
 }
 
@@ -402,29 +400,28 @@ func (a *AvatarCache) EnsureUploaded(ctx context.Context, serverHTTPBase string,
 	if err != nil {
 		return "", false, err
 	}
-	return a.ensureUploadedHash(ctx, serverHTTPBase, hash, data)
+	return a.ensureUploadedHash(ctx, serverHTTPBase, hash, data, nil)
 }
 
 // EnsureUploadedRemoteOnly checks the server via HEAD and PUTs on a cache miss WITHOUT writing
 // the blob to local disk (used for encrypted blobs when plaintext is already cached locally).
 func (a *AvatarCache) EnsureUploadedRemoteOnly(ctx context.Context, serverHTTPBase string, data []byte) (hash string, uploaded bool, err error) {
 	hash = ComputeSHA256(data)
-	return a.ensureUploadedHash(ctx, serverHTTPBase, hash, data)
+	return a.ensureUploadedHash(ctx, serverHTTPBase, hash, data, nil)
 }
 
-func (a *AvatarCache) ensureUploadedHash(ctx context.Context, serverHTTPBase, hash string, data []byte) (string, bool, error) {
+func (a *AvatarCache) ensureUploadedHash(ctx context.Context, serverHTTPBase, hash string, data []byte, progress UploadProgress) (string, bool, error) {
 	url := fmt.Sprintf("%s/api/v1/avatars/%s", strings.TrimRight(serverHTTPBase, "/"), hash)
 
 	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return "", false, err
 	}
-	headResp, err := a.httpClient.Do(headReq)
+	status, _, err := doUpload(headReq, nil, 0)
 	if err != nil {
 		return "", false, fmt.Errorf("HEAD avatar: %w", err)
 	}
-	_ = headResp.Body.Close()
-	if headResp.StatusCode == http.StatusOK {
+	if status == http.StatusOK {
 		return hash, false, nil
 	}
 
@@ -435,17 +432,14 @@ func (a *AvatarCache) ensureUploadedHash(ctx context.Context, serverHTTPBase, ha
 	putReq.Header.Set("Content-Type", "application/octet-stream")
 	putReq.ContentLength = int64(len(data))
 
-	putResp, err := a.httpClient.Do(putReq)
+	status, msg, err := doUpload(putReq, progress, 512)
 	if err != nil {
 		return "", false, fmt.Errorf("PUT avatar: %w", err)
 	}
-	defer putResp.Body.Close()
-
-	if putResp.StatusCode != http.StatusCreated && putResp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(putResp.Body, 512))
-		return "", false, fmt.Errorf("PUT avatar failed (%d): %s", putResp.StatusCode, strings.TrimSpace(string(msg)))
+	if status != http.StatusCreated && status != http.StatusOK {
+		return "", false, fmt.Errorf("PUT avatar failed (%d): %s", status, strings.TrimSpace(string(msg)))
 	}
-	return hash, putResp.StatusCode == http.StatusCreated, nil
+	return hash, status == http.StatusCreated, nil
 }
 
 // FetchBytes downloads a verified avatar blob into memory without saving ciphertext to disk.
@@ -459,7 +453,7 @@ func (a *AvatarCache) FetchBytes(ctx context.Context, serverHTTPBase, hash strin
 	if err != nil {
 		return nil, err
 	}
-	resp, err := a.httpClient.Do(req)
+	resp, err := a.downloadClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("GET avatar: %w", err)
 	}
@@ -498,7 +492,7 @@ func (a *AvatarCache) EnsureDownloaded(ctx context.Context, serverHTTPBase, hash
 	if err != nil {
 		return "", false, err
 	}
-	resp, err := a.httpClient.Do(req)
+	resp, err := a.downloadClient.Do(req)
 	if err != nil {
 		return "", false, fmt.Errorf("GET avatar: %w", err)
 	}

@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
 	"vrmlanserver/src/shared/protocol"
@@ -26,29 +24,6 @@ type UploadedWorldAssetMeta struct {
 	FileName    string `json:"fileName"`
 	AssetKind   string `json:"assetKind,omitempty"`
 	BundleScene string `json:"bundleScene,omitempty"`
-}
-
-type progressReader struct {
-	r        io.Reader
-	total    int64
-	sent     int64
-	lastEmit time.Time
-	onProg   func(sent, total int64)
-}
-
-func (p *progressReader) Read(buf []byte) (int, error) {
-	n, err := p.r.Read(buf)
-	if n > 0 {
-		p.sent += int64(n)
-		if p.onProg != nil {
-			now := time.Now()
-			if p.sent >= p.total || now.Sub(p.lastEmit) >= 100*time.Millisecond {
-				p.lastEmit = now
-				p.onProg(p.sent, p.total)
-			}
-		}
-	}
-	return n, err
 }
 
 // SyncFriends sends the client's local friend UUID list to the server so mutual-friend
@@ -226,7 +201,7 @@ func (c *Client) VerifyWorldAdminPassword(ctx context.Context, password string) 
 
 // UploadWorldAssetFile streams a local .bundle/.usdz/.glb file to POST /api/v1/admin/world-assets
 // using this admin session's X-Session-Token without buffering the full file in RAM.
-func (c *Client) UploadWorldAssetFile(ctx context.Context, filePath string, onProgress func(sent, total int64)) (UploadedWorldAssetMeta, error) {
+func (c *Client) UploadWorldAssetFile(ctx context.Context, filePath string, onProgress UploadProgress) (UploadedWorldAssetMeta, error) {
 	cleanPath := strings.TrimSpace(filePath)
 	if cleanPath == "" {
 		return UploadedWorldAssetMeta{}, errors.New("world asset file path is empty")
@@ -245,16 +220,7 @@ func (c *Client) UploadWorldAssetFile(ctx context.Context, filePath string, onPr
 	if err != nil || info.IsDir() || info.Size() <= 0 {
 		return UploadedWorldAssetMeta{}, errors.New("invalid world asset file")
 	}
-	if onProgress != nil {
-		onProgress(0, info.Size())
-	}
-	pr := &progressReader{
-		r:        f,
-		total:    info.Size(),
-		onProg:   onProgress,
-		lastEmit: time.Now(),
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpBase+"/api/v1/admin/world-assets", pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpBase+"/api/v1/admin/world-assets", f)
 	if err != nil {
 		return UploadedWorldAssetMeta{}, err
 	}
@@ -263,35 +229,28 @@ func (c *Client) UploadWorldAssetFile(ctx context.Context, filePath string, onPr
 	req.Header.Set("X-Session-Token", tok)
 	req.Header.Set("X-Filename", url.QueryEscape(filepath.Base(cleanPath)))
 
-	hc := &http.Client{Timeout: 0} // bounded by ctx
-	resp, err := hc.Do(req)
+	status, raw, err := doUpload(req, onProgress, 256*1024)
 	if err != nil {
 		return UploadedWorldAssetMeta{}, err
 	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if status < 200 || status >= 300 {
 		var errObj map[string]any
 		if json.Unmarshal(raw, &errObj) == nil {
 			if msg, ok := errObj["error"].(string); ok && msg != "" {
 				return UploadedWorldAssetMeta{}, errors.New(msg)
 			}
 		}
-		return UploadedWorldAssetMeta{}, fmt.Errorf("upload world asset failed (%d)", resp.StatusCode)
+		return UploadedWorldAssetMeta{}, fmt.Errorf("upload world asset failed (%d)", status)
 	}
 	var meta UploadedWorldAssetMeta
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return UploadedWorldAssetMeta{}, err
 	}
-	if onProgress != nil {
-		onProgress(info.Size(), info.Size())
-	}
 	return meta, nil
 }
 
 // UploadCoverFile streams a local PNG/JPEG/WebP image to POST /api/v1/admin/covers using X-Session-Token.
-func (c *Client) UploadCoverFile(ctx context.Context, filePath string) (string, string, error) {
+func (c *Client) UploadCoverFile(ctx context.Context, filePath string, onProgress UploadProgress) (string, string, error) {
 	cleanPath := strings.TrimSpace(filePath)
 	if cleanPath == "" {
 		return "", "", errors.New("cover file path is empty")
@@ -319,22 +278,18 @@ func (c *Client) UploadCoverFile(ctx context.Context, filePath string) (string, 
 	req.Header.Set("X-Session-Token", tok)
 	req.Header.Set("X-Filename", url.QueryEscape(filepath.Base(cleanPath)))
 
-	hc := &http.Client{Timeout: 60 * time.Second}
-	resp, err := hc.Do(req)
+	status, raw, err := doUpload(req, onProgress, 64*1024)
 	if err != nil {
 		return "", "", err
 	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if status < 200 || status >= 300 {
 		var errObj map[string]any
 		if json.Unmarshal(raw, &errObj) == nil {
 			if msg, ok := errObj["error"].(string); ok && msg != "" {
 				return "", "", errors.New(msg)
 			}
 		}
-		return "", "", fmt.Errorf("upload cover failed (%d)", resp.StatusCode)
+		return "", "", fmt.Errorf("upload cover failed (%d)", status)
 	}
 	var out struct {
 		CoverHash string `json:"coverHash"`

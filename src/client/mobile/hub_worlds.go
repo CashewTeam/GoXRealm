@@ -23,9 +23,9 @@ func (h *MobileHub) emitWorldsUpdated(serverID string, worlds []protocol.WorldIn
 	}
 }
 
-func (h *MobileHub) emitWorldUploadProgress(serverID, stage, filePath string, sent, total int64) {
+func (h *MobileHub) emitUploadProgress(serverID, stage, filePath string, sent, total, speed int64) {
 	if l := h.getListener(); l != nil {
-		l.OnWorldUploadProgress(serverID, stage, filepath.Base(strings.TrimSpace(filePath)), sent, total)
+		l.OnUploadProgress(serverID, stage, filepath.Base(strings.TrimSpace(filePath)), sent, total, speed)
 	}
 }
 
@@ -94,7 +94,7 @@ func (h *MobileHub) FetchServerWorldsJSON(serverID string, timeoutMs int) (strin
 // or on a remote server where this user is an admin (streaming HTTP upload + WS world_create).
 func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeoutMs int) (string, error) {
 	if timeoutMs <= 0 {
-		timeoutMs = 300000 // allow large asset uploads up to 5 minutes
+		timeoutMs = int(clientcore.AssetUploadTimeout.Milliseconds())
 	}
 	h.mu.RLock()
 	mc := h.conns[serverID]
@@ -135,6 +135,11 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
+	ctx, finish, err := cl.BeginWorldUpload(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
 	assetHash := strings.TrimSpace(req.WorldAssetHash)
 	glbHash := strings.TrimSpace(req.WorldGlbHash)
 	coverHash := strings.TrimSpace(req.CoverHash)
@@ -145,8 +150,8 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 		glbPath = servercore.FindExistingCompanionGLB(usdzPath)
 	}
 	if usdzPath != "" {
-		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total int64) {
-			h.emitWorldUploadProgress(serverID, "asset", usdzPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "asset", usdzPath, sent, total, speed)
 		})
 		if err != nil {
 			return "", err
@@ -154,8 +159,8 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 		assetHash = meta.BlobHash
 	}
 	if glbPath != "" && !req.ClearGLB {
-		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total int64) {
-			h.emitWorldUploadProgress(serverID, "glb", glbPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "glb", glbPath, sent, total, speed)
 		})
 		if err != nil {
 			return "", err
@@ -163,13 +168,13 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 		glbHash = meta.BlobHash
 	}
 	if cp := strings.TrimSpace(req.CoverPath); cp != "" && !req.ClearCover {
-		h.emitWorldUploadProgress(serverID, "cover", cp, 0, 1)
-		hash, _, err := cl.UploadCoverFile(ctx, cp)
+		hash, _, err := cl.UploadCoverFile(ctx, cp, func(sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "cover", cp, sent, total, speed)
+		})
 		if err != nil {
 			return "", err
 		}
 		coverHash = hash
-		h.emitWorldUploadProgress(serverID, "cover", cp, 1, 1)
 	}
 
 	created, err := cl.CreateWorld(ctx, protocol.WorldCreateRequest{
@@ -197,7 +202,7 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 // UpdateServerWorldJSON edits a world on "__embedded__" or a remote server (admin streaming upload + WS world_update).
 func (h *MobileHub) UpdateServerWorldJSON(serverID string, worldID string, reqJSON string, timeoutMs int) (string, error) {
 	if timeoutMs <= 0 {
-		timeoutMs = 300000
+		timeoutMs = int(clientcore.AssetUploadTimeout.Milliseconds())
 	}
 	wid := strings.TrimSpace(worldID)
 	h.mu.RLock()
@@ -239,13 +244,18 @@ func (h *MobileHub) UpdateServerWorldJSON(serverID string, worldID string, reqJS
 	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
+	ctx, finish, err := cl.BeginWorldUpload(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
 	assetHash := strings.TrimSpace(req.WorldAssetHash)
 	glbHash := strings.TrimSpace(req.WorldGlbHash)
 	coverHash := strings.TrimSpace(req.CoverHash)
 
 	if usdzPath := strings.TrimSpace(req.USDZPath); usdzPath != "" {
-		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total int64) {
-			h.emitWorldUploadProgress(serverID, "asset", usdzPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, usdzPath, func(sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "asset", usdzPath, sent, total, speed)
 		})
 		if err != nil {
 			return "", err
@@ -253,8 +263,8 @@ func (h *MobileHub) UpdateServerWorldJSON(serverID string, worldID string, reqJS
 		assetHash = meta.BlobHash
 	}
 	if glbPath := strings.TrimSpace(req.GLBPath); glbPath != "" && !req.ClearGLB {
-		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total int64) {
-			h.emitWorldUploadProgress(serverID, "glb", glbPath, sent, total)
+		meta, err := cl.UploadWorldAssetFile(ctx, glbPath, func(sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "glb", glbPath, sent, total, speed)
 		})
 		if err != nil {
 			return "", err
@@ -262,7 +272,9 @@ func (h *MobileHub) UpdateServerWorldJSON(serverID string, worldID string, reqJS
 		glbHash = meta.BlobHash
 	}
 	if cp := strings.TrimSpace(req.CoverPath); cp != "" && !req.ClearCover {
-		hash, _, err := cl.UploadCoverFile(ctx, cp)
+		hash, _, err := cl.UploadCoverFile(ctx, cp, func(sent, total, speed int64) {
+			h.emitUploadProgress(serverID, "cover", cp, sent, total, speed)
+		})
 		if err != nil {
 			return "", err
 		}
