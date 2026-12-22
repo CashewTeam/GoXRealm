@@ -19,6 +19,7 @@ import (
 
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -795,6 +796,9 @@ func (h *MobileHub) CreateServerRoomJSON(serverID string, reqJSON string, timeou
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return "", err
 	}
+	if err := moderation.Validate(moderation.Room, req.Name); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(req.WorldID) == "" && req.WorldType != nil && *req.WorldType == protocol.WorldTypeUSD {
 		return "", errors.New("请先在世界管理中添加自定义 3D 世界，再选择该世界创建房间")
 	}
@@ -869,6 +873,9 @@ func (h *MobileHub) UpdateServerRoomJSON(serverID string, roomID int, reqJSON st
 	}
 	var req localEmbeddedRoomUpdateReq
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return "", err
+	}
+	if err := moderation.Validate(moderation.Room, req.Name); err != nil {
 		return "", err
 	}
 	if (req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD) ||
@@ -2045,7 +2052,7 @@ func (h *MobileHub) startAutoLoop(serverID string) {
 				h.mu.Unlock()
 				return
 			}
-			if strings.Contains(strings.ToLower(err.Error()), "invalid room password") {
+			if errors.Is(err, moderation.ErrNickname) || strings.Contains(strings.ToLower(err.Error()), "invalid room password") {
 				h.mu.Lock()
 				if mc2 := h.conns[serverID]; mc2 != nil && mc2.loopGen == gen {
 					mc2.connCancel = nil
@@ -2379,4 +2386,12 @@ func (h *MobileHub) emitPresenceUpdated() {
 	if l := h.getListener(); l != nil {
 		l.OnPresenceUpdated(h.GetPresenceSnapshotJSON())
 	}
+}
+
+// ValidateName returns a user-facing error or an empty string for valid input.
+func ValidateName(kind, value string) string {
+	if err := moderation.Validate(moderation.Kind(kind), value); err != nil {
+		return err.Error()
+	}
+	return ""
 }

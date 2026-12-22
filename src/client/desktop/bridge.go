@@ -27,6 +27,7 @@ import (
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
 	"vrmlanserver/src/shared/apppath"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -1064,6 +1065,9 @@ func (b *localBridge) handleProfileCreate(w http.ResponseWriter, r *http.Request
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
+	if !validateBridgeName(w, moderation.Nickname, req.Name) {
+		return
+	}
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
 	created := store.CreateProfile(req.Name)
@@ -1088,6 +1092,9 @@ func (b *localBridge) handleProfileUpdate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if req.Name != nil && !validateBridgeName(w, moderation.Nickname, *req.Name) {
+		return
+	}
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
 	idx := store.FindIndex(targetUUID)
@@ -2415,6 +2422,9 @@ func (b *localBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validateBridgeName(w, moderation.Nickname, req.Name) {
+		return
+	}
 	b.cfgMu.Lock()
 	store := b.loadStoreLocked()
 	targetUUID := protocol.NormalizeUUID(req.UUID)
@@ -3249,6 +3259,9 @@ func (b *localBridge) handleServerRoomCreate(w http.ResponseWriter, r *http.Requ
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 		return
 	}
+	if !validateBridgeName(w, moderation.Room, req.Name) {
+		return
+	}
 
 	var created protocol.RoomInfo
 	var err error
@@ -3386,6 +3399,9 @@ func (b *localBridge) handleServerRoomUpdate(w http.ResponseWriter, r *http.Requ
 	var req LocalRoomUpdateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if !validateBridgeName(w, moderation.Room, req.Name) {
 		return
 	}
 	if (req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD) ||
@@ -3683,4 +3699,12 @@ func writeBridgeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func validateBridgeName(w http.ResponseWriter, kind moderation.Kind, name string) bool {
+	if err := moderation.Validate(kind, name); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return false
+	}
+	return true
 }

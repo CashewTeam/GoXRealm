@@ -11,6 +11,7 @@ import (
 
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -74,6 +75,9 @@ func (b *localBridge) emitUploadProgress(serverID, stage, filePath string, sent,
 }
 
 func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID string, req LocalWorldUpsertRequest) (protocol.WorldInfo, []protocol.WorldInfo, error) {
+	if err := moderation.Validate(moderation.World, req.Name); err != nil {
+		return protocol.WorldInfo{}, nil, err
+	}
 	if serverID == embeddedServerConnID {
 		if m.bridge == nil || m.bridge.embedded == nil {
 			return protocol.WorldInfo{}, nil, errors.New("本地内置服务器不可用")
@@ -173,6 +177,9 @@ func (m *multiServerManager) CreateServerWorld(ctx context.Context, serverID str
 }
 
 func (m *multiServerManager) UpdateServerWorld(ctx context.Context, serverID, worldID string, req LocalWorldUpsertRequest) (protocol.WorldInfo, []protocol.WorldInfo, error) {
+	if err := moderation.Validate(moderation.World, req.Name); err != nil {
+		return protocol.WorldInfo{}, nil, err
+	}
 	wid := strings.TrimSpace(worldID)
 	if serverID == embeddedServerConnID {
 		if m.bridge == nil || m.bridge.embedded == nil {

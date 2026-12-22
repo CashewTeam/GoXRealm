@@ -1,6 +1,8 @@
 package main
 
 import (
+	"vrmlanserver/src/shared/moderation"
+
 	"context"
 	"fmt"
 	"net"
@@ -224,6 +226,9 @@ func (c *ServerController) CreateWorld(wc core.WorldConfig) (core.WorldSnapshot,
 	if strings.TrimSpace(wc.Name) == "" {
 		wc.Name = wid
 	}
+	if err := core.ValidateOfflineName(cfg.NamePolicyPath, moderation.World, wc.Name); err != nil {
+		return core.WorldSnapshot{}, err
+	}
 	if wc.DefaultMaxPlayers <= 0 || wc.DefaultMaxPlayers > cfg.MaxPlayers {
 		wc.DefaultMaxPlayers = cfg.MaxPlayers
 	}
@@ -271,6 +276,9 @@ func (c *ServerController) UpdateWorld(wc core.WorldConfig) (core.WorldSnapshot,
 
 	wc, err := c.prepareOfflineWorldConfig(cfg, wc)
 	if err != nil {
+		return core.WorldSnapshot{}, err
+	}
+	if err := core.ValidateOfflineName(cfg.NamePolicyPath, moderation.World, wc.Name); err != nil {
 		return core.WorldSnapshot{}, err
 	}
 	existing, _, err := core.LoadWorldsConfig(cfg.WorldsConfigPath)
@@ -480,6 +488,9 @@ func (c *ServerController) CreateRoom(req core.PersistentRoomConfig) (protocol.R
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = fmt.Sprintf("Room #%d", req.RoomID)
 	}
+	if err := core.ValidateOfflineName(cfg.NamePolicyPath, moderation.Room, req.Name); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	if req.MaxPlayers <= 0 || req.MaxPlayers > cfg.MaxPlayers {
 		req.MaxPlayers = cfg.MaxPlayers
 	}
@@ -559,6 +570,9 @@ func (c *ServerController) UpdateRoom(req core.PersistentRoomConfig) (protocol.R
 	}
 	existing, err := core.LoadPersistentRooms(cfg.RoomsConfigPath)
 	if err != nil {
+		return protocol.RoomInfo{}, err
+	}
+	if err := core.ValidateOfflineName(cfg.NamePolicyPath, moderation.Room, req.Name); err != nil {
 		return protocol.RoomInfo{}, err
 	}
 	if req.MaxPlayers <= 0 || req.MaxPlayers > cfg.MaxPlayers {
@@ -822,7 +836,7 @@ func (c *ServerController) Start() error {
 	cfg := c.cfg
 	c.mu.Unlock()
 
-	coreSrv := core.NewServer(cfg)
+	coreSrv := core.NewStandaloneServer(cfg)
 	subID, evCh := coreSrv.SubscribeEvents()
 	builtinDir := builtinworlds.DefaultExtractRoot(cfg.WorldCacheDir)
 	if prepared, bErr := builtinworlds.RegisterAll(coreSrv, builtinDir, cfg.MaxPlayers); bErr != nil {

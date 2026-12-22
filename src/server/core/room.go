@@ -22,6 +22,7 @@ var (
 	ErrInvalidSeat              = errors.New("invalid seat index")
 	ErrBuiltInDemoRoomProtected = errors.New("内置演示世界房间不可删除")
 	ErrInvalidBrowserURL        = errors.New("invalid browser url: only http:// and https:// are allowed")
+	errBrowserSiteDenied        = errors.New("此网站不符合公开房间的浏览器访问设置")
 	ErrInvalidBrowserAction     = errors.New("invalid browser control action")
 )
 
@@ -77,6 +78,7 @@ type Room struct {
 	pendingResetReceived   map[int]bool
 	pendingResetMeshes     map[string]protocol.XRMeshChunkData
 	worldSyncMu            sync.Mutex // serializes XR mesh mutations, snapshots, and outbound batch ordering
+	browserPolicy          *browserPolicy
 	browserState           protocol.BrowserStateData
 	players                map[uint32]*Player
 	seats                  map[int]uint32 // 1-based SeatIndex -> PlayerID
@@ -87,26 +89,27 @@ func newRoom(id uint32, name string, maxPlayers int, layoutType protocol.RoomLay
 	if len(worldType) > 0 {
 		wt = protocol.NormalizeRoomWorldType(worldType[0])
 	}
-	return newRoomWithRadius(id, name, maxPlayers, layoutType, wt, protocol.DefaultRoundRadius)
+	return newRoomWithRadius(id, name, maxPlayers, layoutType, wt, protocol.DefaultRoundRadius, nil)
 }
 
-func newRoomWithRadius(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType protocol.RoomWorldType, roundRadius float32) *Room {
+func newRoomWithRadius(id uint32, name string, maxPlayers int, layoutType protocol.RoomLayoutType, worldType protocol.RoomWorldType, roundRadius float32, policy *browserPolicy) *Room {
 	key, _ := vrmcrypto.GenerateRandomKey()
 	return &Room{
-		ID:           id,
-		Name:         name,
-		MaxPlayers:   maxPlayers,
-		Key:          key,
-		worldID:      protocol.BuiltInXRWorldID,
-		worldName:    protocol.BuiltInXRWorldName,
-		visibility:   protocol.RoomVisibilityPublic,
-		layoutType:   protocol.NormalizeRoomLayout(layoutType),
-		roundRadius:  protocol.NormalizeRoundRadius(roundRadius),
-		worldType:    protocol.NormalizeRoomWorldType(worldType),
-		xrMeshes:     make(map[string]protocol.XRMeshChunkData),
-		browserState: protocol.BrowserStateData{RoomID: id},
-		players:      make(map[uint32]*Player),
-		seats:        make(map[int]uint32),
+		ID:            id,
+		Name:          name,
+		MaxPlayers:    maxPlayers,
+		Key:           key,
+		worldID:       protocol.BuiltInXRWorldID,
+		worldName:     protocol.BuiltInXRWorldName,
+		visibility:    protocol.RoomVisibilityPublic,
+		layoutType:    protocol.NormalizeRoomLayout(layoutType),
+		roundRadius:   protocol.NormalizeRoundRadius(roundRadius),
+		worldType:     protocol.NormalizeRoomWorldType(worldType),
+		xrMeshes:      make(map[string]protocol.XRMeshChunkData),
+		browserState:  protocol.BrowserStateData{RoomID: id},
+		browserPolicy: policy,
+		players:       make(map[uint32]*Player),
+		seats:         make(map[int]uint32),
 	}
 }
 
@@ -265,14 +268,14 @@ func (r *Room) projectBrowserPositionLocked(nowMs int64) {
 	r.browserState.PositionSec = nextPos
 }
 
-func sanitizeBrowserURL(raw string) (string, bool) {
+func sanitizeBrowserURL(raw string, policy *browserPolicy) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return "", ErrInvalidBrowserURL
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] == 0x7f {
-			return "", false
+			return "", ErrInvalidBrowserURL
 		}
 	}
 	if len(s) > protocol.MaxBrowserURLLen {
@@ -284,16 +287,19 @@ func sanitizeBrowserURL(raw string) (string, bool) {
 	}
 	parsed, err := url.Parse(s)
 	if err != nil {
-		return "", false
+		return "", ErrInvalidBrowserURL
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", false
+		return "", ErrInvalidBrowserURL
 	}
 	if strings.TrimSpace(parsed.Host) == "" {
-		return "", false
+		return "", ErrInvalidBrowserURL
 	}
-	return s, true
+	if policy != nil && !policy.allows(parsed) {
+		return "", errBrowserSiteDenied
+	}
+	return s, nil
 }
 
 func sanitizeBrowserTitle(raw string) string {
@@ -324,6 +330,16 @@ func sanitizePlaybackRate(v float64, fallback float64) float64 {
 	return 1.0
 }
 
+func (r *Room) closeBrowserLocked(nowMs int64) protocol.BrowserStateData {
+	r.browserState = protocol.BrowserStateData{
+		RoomID:       r.ID,
+		Active:       false,
+		Revision:     r.browserState.Revision + 1,
+		ServerTimeMs: nowMs,
+	}
+	return r.browserState
+}
+
 // ApplyBrowserControl applies a member's shared browser control action against the room's authoritative state.
 // Returns (nextState, shouldBroadcast, err).
 func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRequest) (protocol.BrowserStateData, bool, error) {
@@ -339,15 +355,27 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 	if req.RoomID != nil && *req.RoomID != r.ID {
 		return r.browserState, false, nil
 	}
+	if action == protocol.BrowserActionHeartbeat && (r.browserState.ControllerPlayerID == 0 || r.browserState.ControllerPlayerID != player.ID) {
+		return r.browserState, false, nil
+	}
+	policy := r.browserPolicy
+	if r.visibility.IsPrivate() {
+		policy = nil
+	}
+	var cleanURL string
+	usesURL := action != protocol.BrowserActionClose && action != protocol.BrowserActionReleaseControl
+	if action == protocol.BrowserActionNavigate || (usesURL && strings.TrimSpace(req.URL) != "") {
+		var err error
+		cleanURL, err = sanitizeBrowserURL(req.URL, policy)
+		if err != nil {
+			return protocol.BrowserStateData{}, false, err
+		}
+	}
 	r.browserState.RoomID = r.ID
 
 	switch action {
 	case protocol.BrowserActionTakeControl:
-		if strings.TrimSpace(req.URL) != "" {
-			cleanURL, ok := sanitizeBrowserURL(req.URL)
-			if !ok {
-				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
-			}
+		if cleanURL != "" {
 			r.browserState.Active = true
 			r.browserState.URL = cleanURL
 			if title := sanitizeBrowserTitle(req.Title); title != "" {
@@ -388,10 +416,6 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 		return r.browserState, true, nil
 
 	case protocol.BrowserActionNavigate:
-		cleanURL, ok := sanitizeBrowserURL(req.URL)
-		if !ok {
-			return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
-		}
 		r.browserState.Active = true
 		r.browserState.ControllerPlayerID = player.ID
 		r.browserState.ControllerName = player.Name
@@ -414,11 +438,7 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 		return r.browserState, true, nil
 
 	case protocol.BrowserActionPlay, protocol.BrowserActionPause:
-		if strings.TrimSpace(req.URL) != "" {
-			cleanURL, ok := sanitizeBrowserURL(req.URL)
-			if !ok {
-				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
-			}
+		if cleanURL != "" {
 			r.browserState.Active = true
 			r.browserState.URL = cleanURL
 		}
@@ -454,14 +474,6 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 		return r.browserState, true, nil
 
 	case protocol.BrowserActionSeek:
-		var cleanURL string
-		if strings.TrimSpace(req.URL) != "" {
-			var ok bool
-			cleanURL, ok = sanitizeBrowserURL(req.URL)
-			if !ok {
-				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
-			}
-		}
 		if req.IsLive || r.browserState.IsLive {
 			if r.browserState.IsLive {
 				r.browserState.PositionSec = 0
@@ -494,14 +506,7 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 		return r.browserState, true, nil
 
 	case protocol.BrowserActionHeartbeat:
-		if r.browserState.ControllerPlayerID == 0 || r.browserState.ControllerPlayerID != player.ID {
-			return r.browserState, false, nil
-		}
-		if strings.TrimSpace(req.URL) != "" {
-			cleanURL, ok := sanitizeBrowserURL(req.URL)
-			if !ok {
-				return protocol.BrowserStateData{}, false, ErrInvalidBrowserURL
-			}
+		if cleanURL != "" {
 			r.browserState.Active = true
 			r.browserState.URL = cleanURL
 		}
@@ -529,13 +534,7 @@ func (r *Room) ApplyBrowserControl(player *Player, req protocol.BrowserControlRe
 		return r.browserState, true, nil
 
 	case protocol.BrowserActionClose:
-		r.browserState = protocol.BrowserStateData{
-			RoomID:       r.ID,
-			Active:       false,
-			Revision:     r.browserState.Revision + 1,
-			ServerTimeMs: nowMs,
-		}
-		return r.browserState, true, nil
+		return r.closeBrowserLocked(nowMs), true, nil
 
 	default:
 		return protocol.BrowserStateData{}, false, ErrInvalidBrowserAction
@@ -662,16 +661,26 @@ func (r *Room) InviteCode() string {
 	return r.inviteCode
 }
 
-func (r *Room) SetVisibility(vis protocol.RoomVisibility, inviteCode string) {
+// SetVisibility returns a close event when publishing a private room
+// would expose a URL that cannot be shared publicly.
+func (r *Room) SetVisibility(vis protocol.RoomVisibility, inviteCode string) *protocol.BrowserStateData {
 	norm := protocol.NormalizeRoomVisibility(vis)
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	wasPrivate := r.visibility.IsPrivate()
 	r.visibility = norm
 	if norm.IsPrivate() {
 		r.inviteCode = NormalizeInviteCode(inviteCode)
-	} else {
-		r.inviteCode = ""
+		return nil
 	}
-	r.mu.Unlock()
+	r.inviteCode = ""
+	if wasPrivate && r.browserState.Active {
+		if _, err := sanitizeBrowserURL(r.browserState.URL, r.browserPolicy); err != nil {
+			closed := r.closeBrowserLocked(time.Now().UnixMilli())
+			return &closed
+		}
+	}
+	return nil
 }
 
 func (r *Room) CreatorUUID() string {
@@ -1384,6 +1393,21 @@ func (r *Room) Snapshot() RoomSnapshot {
 func (r *Room) Targets(excludeID uint32) []*Player {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	return r.targetsLocked(excludeID)
+}
+
+// Snapshot recipients and revision together so a queued private navigation
+// cannot reach players who joined after the room became public.
+func (r *Room) browserTargets(revision uint64) []*Player {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if revision != r.browserState.Revision {
+		return nil
+	}
+	return r.targetsLocked(0)
+}
+
+func (r *Room) targetsLocked(excludeID uint32) []*Player {
 	targets := make([]*Player, 0, len(r.players))
 	for id, p := range r.players {
 		if id == excludeID {

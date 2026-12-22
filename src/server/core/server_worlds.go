@@ -8,6 +8,7 @@ import (
 	"time"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -181,6 +182,9 @@ func (s *Server) applyWorldConfigOnInit(wc WorldConfig) error {
 	if name == "" {
 		name = wid
 	}
+	if s.checkName(moderation.World, name) != nil {
+		name = "Custom World"
+	}
 	maxPlayers := wc.DefaultMaxPlayers
 	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
 		maxPlayers = s.cfg.MaxPlayers
@@ -247,6 +251,9 @@ func (s *Server) createAutoPersistentRoomForWorld(w *WorldEntry) (*Room, error) 
 	if name == "" {
 		name = fmt.Sprintf("Room #%d", id)
 	}
+	if err := s.checkName(moderation.Room, name); err != nil {
+		return nil, err
+	}
 	maxPlayers := w.DefaultMaxPlayers
 	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
 		maxPlayers = s.cfg.MaxPlayers
@@ -258,7 +265,7 @@ func (s *Server) createAutoPersistentRoomForWorld(w *WorldEntry) (*Room, error) 
 	}
 	radius = protocol.NormalizeRoundRadius(radius)
 
-	room := newRoomWithRadius(id, name, maxPlayers, layout, w.WorldType, radius)
+	room := newRoomWithRadius(id, name, maxPlayers, layout, w.WorldType, radius, s.browserPolicy)
 	room.SetWorldRef(w.WorldID, w.Name)
 	room.SetPersistent(true)
 	room.SetVisibility(protocol.RoomVisibilityPublic, "")
@@ -625,6 +632,9 @@ func (s *Server) CreateWorld(wc WorldConfig) (WorldSnapshot, error) {
 		name = "Custom World"
 	}
 
+	if err := s.checkName(moderation.World, name); err != nil {
+		return WorldSnapshot{}, err
+	}
 	s.mu.Lock()
 	wid := generateUniqueWorldID(wc.WorldID, name, s.worlds)
 	maxPlayers := wc.DefaultMaxPlayers
@@ -765,6 +775,9 @@ func (s *Server) UpdateWorld(wc WorldConfig) (WorldSnapshot, error) {
 	name := strings.TrimSpace(wc.Name)
 	if name == "" {
 		name = existing.Name
+	}
+	if err := s.checkName(moderation.World, name); err != nil {
+		return WorldSnapshot{}, err
 	}
 	maxPlayers := wc.DefaultMaxPlayers
 	if maxPlayers <= 0 {
@@ -1334,6 +1347,9 @@ func (s *Server) CreateRoomFromRequest(creator *Player, req protocol.RoomCreateR
 		}
 	}
 
+	if err := s.checkName(moderation.Room, name); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	persistent := false
 	if req.Persistent != nil && *req.Persistent {
 		if creator == nil || creator.IsAdmin() {
@@ -1341,7 +1357,7 @@ func (s *Server) CreateRoomFromRequest(creator *Player, req protocol.RoomCreateR
 		}
 	}
 
-	room := newRoomWithRadius(id, name, maxPlayers, layout, wt, radius)
+	room := newRoomWithRadius(id, name, maxPlayers, layout, wt, radius, s.browserPolicy)
 	room.SetWorldRef(w.WorldID, w.Name)
 	room.SetPersistent(persistent)
 	if w.CoverHash != "" {

@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/netutil"
 	"vrmlanserver/src/shared/protocol"
 )
@@ -394,6 +395,9 @@ func NormalizeServerURLs(raw string) (httpBase string, wsURL string, err error) 
 // (including zero-cert X25519 key exchange & optional room password auth),
 // and starts background read & heartbeat goroutines.
 func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.WelcomeData, error) {
+	if err := moderation.Validate(moderation.Nickname, opts.Name); err != nil {
+		return protocol.WelcomeData{}, err
+	}
 	httpBase, wsURL, err := NormalizeServerURLs(opts.ServerAddr)
 	if err != nil {
 		return protocol.WelcomeData{}, err
@@ -479,6 +483,9 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (protocol.Wel
 		var srvErr protocol.ErrorData
 		_ = json.Unmarshal(env.Data, &srvErr)
 		_ = conn.Close(websocket.StatusNormalClosure, srvErr.Code)
+		if srvErr.Message == moderation.ErrNickname.Error() {
+			return protocol.WelcomeData{}, moderation.ErrNickname
+		}
 		return protocol.WelcomeData{}, fmt.Errorf("server rejected join (%s): %s", srvErr.Code, srvErr.Message)
 	}
 	if env.Type != protocol.TypeWelcome {
@@ -848,6 +855,9 @@ func (c *Client) CreateRoomWithOptions(
 	worldType *protocol.RoomWorldType,
 	roundRadius ...*float32,
 ) error {
+	if err := moderation.Validate(moderation.Room, name); err != nil {
+		return err
+	}
 	var rr *float32
 	if len(roundRadius) > 0 && roundRadius[0] != nil && *roundRadius[0] > 0 {
 		v := protocol.NormalizeRoundRadius(*roundRadius[0])
@@ -1047,6 +1057,9 @@ func (c *Client) RequestRoomList(ctx context.Context) ([]protocol.RoomInfo, erro
 // UpdateRoom edits a non-USD room (roomId >= 0) on the connected server via authenticated admin WS signaling.
 // Rejects WorldTypeUSD targets or switching any room to WorldTypeUSD.
 func (c *Client) UpdateRoom(ctx context.Context, req protocol.RoomUpdateRequest) (protocol.RoomInfo, error) {
+	if err := moderation.Validate(moderation.Room, req.Name); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	if req.WorldType != nil && protocol.NormalizeRoomWorldType(*req.WorldType) == protocol.WorldTypeUSD {
 		return protocol.RoomInfo{}, errors.New("WORLD_TYPE_LOCKED: USD worlds are locked and can only be managed on standalone server")
 	}

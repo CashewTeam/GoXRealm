@@ -19,6 +19,7 @@ import (
 
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -857,7 +858,7 @@ func (m *multiServerManager) startAutoLoop(serverID string) {
 					m.mu.Unlock()
 					return
 				}
-				if strings.Contains(strings.ToLower(err.Error()), "invalid room password") {
+				if errors.Is(err, moderation.ErrNickname) || strings.Contains(strings.ToLower(err.Error()), "invalid room password") {
 					// Wait for user password instead of tight retry loop
 					m.mu.Lock()
 					if mc2 := m.conns[serverID]; mc2 != nil && mc2.loopGen == gen {

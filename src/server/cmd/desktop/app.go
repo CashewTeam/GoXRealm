@@ -22,6 +22,7 @@ import (
 
 	"vrmlanserver/src/server/core"
 	"vrmlanserver/src/shared/apppath"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -58,8 +59,11 @@ type ServerApp struct {
 	ctrl  *ServerController
 	theme *ui.Theme
 
-	activeTab int // 0 = 世界管理, 1 = 房间与玩家, 2 = 服务器配置, 3 = 调试与日志
-	logFilter int // 0 = 全部, 1 = Info, 2 = Warn, 3 = Error, 4 = Debug
+	activeTab                              int // 0 = 世界管理, 1 = 房间与玩家, 2 = 服务器配置, 3 = 调试与日志, 4 = 名称审核
+	policyLoaded                           bool
+	policyDeny, policyAllow, policyMessage string
+	policyOriginal                         string
+	logFilter                              int // 0 = 全部, 1 = Info, 2 = Warn, 3 = Error, 4 = Debug
 
 	// Persistent scroll states per tab so conditional expand/collapse and tab switches preserve scroll offset
 	worldsScroll ui.ScrollState
@@ -102,6 +106,9 @@ type ServerApp struct {
 
 	// Editable config form fields (string-bound for crisp native TextInput editing)
 	cfgAnnouncement    protocol.Announcement
+	cfgBrowserMode     int
+	cfgBrowserAllow    string
+	cfgBrowserDeny     string
 	cfgServerName      string
 	cfgListenHost      string
 	cfgListenPort      string
@@ -705,6 +712,15 @@ func (a *ServerApp) loadCachedCoverBitmap(coverHash, coverPath string) *ui.Bitma
 
 func (a *ServerApp) syncFormFromConfig(cfg core.Config) {
 	a.cfgAnnouncement = cfg.Announcement
+	a.cfgBrowserMode = 0
+	switch cfg.BrowserAccess.Mode {
+	case core.BrowserBlacklist:
+		a.cfgBrowserMode = 1
+	case core.BrowserOff:
+		a.cfgBrowserMode = 2
+	}
+	a.cfgBrowserAllow = strings.Join(cfg.BrowserAccess.Whitelist, "\n")
+	a.cfgBrowserDeny = strings.Join(cfg.BrowserAccess.Blacklist, "\n")
 	a.cfgServerName = cfg.ServerName
 	host, port, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr))
 	if err == nil && port != "" {
@@ -791,7 +807,12 @@ func (a *ServerApp) parseFormConfig() (core.Config, error) {
 	}
 	prev := a.ctrl.Snapshot().Config
 	cfg := core.Config{
-		Announcement:        a.cfgAnnouncement,
+		Announcement: a.cfgAnnouncement,
+		BrowserAccess: core.BrowserAccess{
+			Mode:      []string{core.BrowserWhitelist, core.BrowserBlacklist, core.BrowserOff}[a.cfgBrowserMode],
+			Whitelist: policyLines(a.cfgBrowserAllow),
+			Blacklist: policyLines(a.cfgBrowserDeny),
+		},
 		ServerName:          strings.TrimSpace(a.cfgServerName),
 		ListenAddr:          listen,
 		MaxPlayers:          maxPlayers,
@@ -835,7 +856,7 @@ func (a *ServerApp) View(c *ui.Context) {
 			})
 		}
 
-		ui.Tabs(c.Key("main-tabs"), &a.activeTab, "世界管理", "房间与玩家", "服务器配置", "调试与日志")
+		ui.Tabs(c.Key("main-tabs"), &a.activeTab, "世界管理", "房间与玩家", "服务器配置", "调试与日志", "名称审核")
 
 		switch a.activeTab {
 		case 0:
@@ -846,6 +867,8 @@ func (a *ServerApp) View(c *ui.Context) {
 			a.renderConfigTab(c, snap)
 		case 3:
 			a.renderLogsTab(c, snap)
+		case 4:
+			a.renderModeration(c, snap)
 		}
 	})
 }
@@ -1869,6 +1892,23 @@ func (a *ServerApp) renderConfigTab(c *ui.Context, snap DashboardSnapshot) {
 			})
 
 			ui.Divider(c)
+			ui.Text(c, "公开房间浏览器访问（重启服务后生效）").FontSize(16)
+			ui.Segmented(c, &a.cfgBrowserMode, "白名单", "黑名单", "关闭限制")
+			switch a.cfgBrowserMode {
+			case 0:
+				ui.Text(c, "只允许列表中的域名。每行一个，*.example.com 仅匹配子域名。空列表禁止全部。").FontSize(13).TextColor(colMuted)
+				ui.TextArea(c.Key("browser-allow"), &a.cfgBrowserAllow).FillWidth().Height(168).Placeholder("www.bilibili.com")
+				if ui.Button(c, "恢复默认视频站白名单").Clicked() {
+					a.cfgBrowserAllow = strings.Join(core.DefaultBrowserWhitelist(), "\n")
+				}
+			case 1:
+				ui.Text(c, "拦截列表中的域名及其子域名。每行一个，不带协议、端口或路径。").FontSize(13).TextColor(colMuted)
+				ui.TextArea(c.Key("browser-deny"), &a.cfgBrowserDeny).FillWidth().Height(168).Placeholder("example.com")
+			case 2:
+				ui.Text(c, "公开房间可同步任意 HTTP 或 HTTPS 网址。").FontSize(13).TextColor(colMuted)
+			}
+
+			ui.Divider(c)
 
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				if ui.Button(c, "仅保存配置").Clicked() {
@@ -1991,4 +2031,83 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func policyLines(text string) []string {
+	lines := []string{}
+	for _, line := range strings.Split(text, "\n") {
+		if word := strings.TrimSpace(line); word != "" {
+			lines = append(lines, word)
+		}
+	}
+	return lines
+}
+
+func (a *ServerApp) renderModeration(c *ui.Context, snap DashboardSnapshot) {
+	path := filepath.Join(filepath.Dir(snap.ConfigPath), "moderation.json")
+	load := func() {
+		a.policyLoaded = true
+		data, err := core.ReadNamePolicy(path)
+		if err != nil {
+			a.policyMessage = err.Error()
+			return
+		}
+		var lists moderation.Lists
+		if data != nil {
+			if lists, err = core.DecodeNamePolicy(data); err != nil {
+				a.policyMessage = err.Error()
+				return
+			}
+		}
+		a.policyOriginal = string(data)
+		a.policyDeny = strings.Join(lists.Blacklist, "\n")
+		a.policyAllow = strings.Join(lists.Whitelist, "\n")
+		a.policyMessage = ""
+	}
+	if !a.policyLoaded {
+		load()
+	}
+	ui.Column(c.Key("name-policy")).FillWidth().Grow(1).Padding(16).Radius(10).Background(colCard).Gap(10).Children(func() {
+		ui.Text(c, "昵称、房间名与世界名称").FontSize(17)
+		ui.Text(c, "每行一项。白名单只豁免自定义黑名单，不豁免内置审核和身份保护。").FontSize(13).TextColor(colMuted)
+		ui.Row(c).FillWidth().Gap(16).Children(func() {
+			ui.Column(c).Grow(1).Gap(6).Children(func() {
+				ui.Text(c, "黑名单 · 包含匹配")
+				ui.TextArea(c, &a.policyDeny).FillWidth().Height(210).Placeholder("输入要拦截的词语")
+			})
+			ui.Column(c).Grow(1).Gap(6).Children(func() {
+				ui.Text(c, "白名单 · 完整名称")
+				ui.TextArea(c, &a.policyAllow).FillWidth().Height(210).Placeholder("输入允许的完整名称")
+			})
+		})
+		ui.Text(c, path).FontSize(12).TextColor(colMuted)
+		ui.Row(c).Gap(12).Children(func() {
+			if ui.Button(c, "重新读取").Clicked() {
+				load()
+			}
+			if ui.PrimaryButton(c, "保存词库").Clicked() {
+				current, err := core.ReadNamePolicy(path)
+				if err != nil {
+					a.policyMessage = err.Error()
+					return
+				}
+				if string(current) != a.policyOriginal {
+					a.policyMessage = "文件已在外部修改，请先重新读取"
+					return
+				}
+				lists := moderation.Lists{Blacklist: policyLines(a.policyDeny), Whitelist: policyLines(a.policyAllow)}
+				if err := core.SaveNamePolicy(path, lists); err != nil {
+					a.policyMessage = err.Error()
+					return
+				}
+				load()
+				if a.policyMessage == "" {
+					a.policyMessage = "已保存，运行中的服务每 2 秒检查更新"
+				}
+			}
+		})
+		if a.policyMessage != "" {
+			ui.Text(c, a.policyMessage).FontSize(13)
+		}
+	})
 }

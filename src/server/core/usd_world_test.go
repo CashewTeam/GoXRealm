@@ -73,7 +73,7 @@ func TestUSDWorldStandaloneOnlyGuard(t *testing.T) {
 	admin, _, err := srv.RegisterPlayer(protocol.HelloData{
 		ProtocolVersion: protocol.ProtocolVersion,
 		UUID:            "00000000-0000-4000-8000-000000000001",
-		Name:            "Admin",
+		Name:            "WorldOwner",
 		ClientType:      protocol.ClientTypeDesktop,
 	}, adminSender)
 	if err != nil {
@@ -432,8 +432,8 @@ func TestParseAssetInfoScenesAndIsSpatialBundleFile(t *testing.T) {
 	// Plain USDZ should NOT be detected as a bundle
 	plainUSDZ := filepath.Join(tmp, "Office.usdz")
 	writeTestBundleZip(t, plainUSDZ, map[string][]byte{
-		"Office.usdc":     []byte("PXR-USDC"),
-		"textures/a.png":  []byte("png"),
+		"Office.usdc":    []byte("PXR-USDC"),
+		"textures/a.png": []byte("png"),
 	})
 	if IsSpatialBundleFile(plainUSDZ) {
 		t.Fatal("plain USDZ must not be detected as SpatialBundle")

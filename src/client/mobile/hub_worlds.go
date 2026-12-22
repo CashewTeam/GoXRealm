@@ -10,6 +10,7 @@ import (
 
 	clientcore "vrmlanserver/src/client/core"
 	servercore "vrmlanserver/src/server/core"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -132,6 +133,9 @@ func (h *MobileHub) CreateServerWorldJSON(serverID string, reqJSON string, timeo
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return "", err
 	}
+	if err := moderation.Validate(moderation.World, req.Name); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
@@ -239,6 +243,9 @@ func (h *MobileHub) UpdateServerWorldJSON(serverID string, worldID string, reqJS
 
 	var req localEmbeddedWorldUpsertReq
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return "", err
+	}
+	if err := moderation.Validate(moderation.World, req.Name); err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(h.rootCtx, time.Duration(timeoutMs)*time.Millisecond)

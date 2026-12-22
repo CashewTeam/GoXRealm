@@ -22,6 +22,8 @@ const (
 
 // Config holds persistent server configuration (saved as config.json).
 type Config struct {
+	BrowserAccess        BrowserAccess           `json:"browserAccess"`
+	NamePolicyPath       string                  `json:"-"`
 	Announcement         protocol.Announcement   `json:"announcement"`
 	ServerName           string                  `json:"serverName"`
 	ListenAddr           string                  `json:"listenAddr"`
@@ -37,7 +39,7 @@ type Config struct {
 	AvatarCacheTTLDays   int                     `json:"avatarCacheTtlDays"` // 0 = never expire; >0 = auto-prune unused files after N days
 	HeartbeatTimeoutSec  int                     `json:"heartbeatTimeoutSec"`
 	EmptyRoomTTL         time.Duration           `json:"emptyRoomTtl,omitempty"`
-	UplinkMbps           int                     `json:"uplinkMbps"` // Shared upload budget for downloads, 0 disables shaping.
+	UplinkMbps           int                     `json:"uplinkMbps"`       // Shared upload budget for downloads, 0 disables shaping.
 	VoiceMaxDistance     float32                 `json:"voiceMaxDistance"` // 0 = unlimited room-wide voice; >0 = distance culling in meters
 	EnableLANDiscovery   bool                    `json:"enableLanDiscovery"`
 	AdminUUIDs           []string                `json:"adminUuids,omitempty"`
@@ -72,6 +74,7 @@ func DefaultConfig() Config {
 }
 
 func (c *Config) Normalize() {
+	c.BrowserAccess.normalize()
 	def := DefaultConfig()
 	if c.ServerName == "" {
 		c.ServerName = def.ServerName
@@ -138,6 +141,7 @@ func (c *Config) Normalize() {
 // bundles (where cwd may be "/") do not attempt relative reads/writes under "/".
 func (c *Config) ResolveRelativePaths(configPath string) {
 	baseDir := filepath.Dir(strings.TrimSpace(configPath))
+	c.NamePolicyPath = filepath.Join(baseDir, "moderation.json")
 	resolvePath := func(p string) string {
 		trimmed := strings.TrimSpace(p)
 		if trimmed == "" {
@@ -188,6 +192,7 @@ func LoadOrCreateConfig(path string) (Config, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg := DefaultConfig()
+			cfg.BrowserAccess.normalize()
 			if saveErr := SaveConfig(path, cfg); saveErr != nil {
 				return cfg, saveErr
 			}
@@ -200,11 +205,14 @@ func LoadOrCreateConfig(path string) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Normalize()
-	return cfg, nil
+	return cfg, cfg.BrowserAccess.validate()
 }
 
 func SaveConfig(path string, cfg Config) error {
 	cfg.Normalize()
+	if err := cfg.BrowserAccess.validate(); err != nil {
+		return err
+	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err

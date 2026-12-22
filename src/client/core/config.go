@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -219,6 +220,9 @@ func (c *ClientProfile) Normalize() {
 		c.UUID = protocol.NewUUIDv4()
 	}
 	c.Name = strings.TrimSpace(c.Name)
+	if moderation.Validate(moderation.Nickname, c.Name) != nil {
+		c.Name = "玩家"
+	}
 	if c.Name == "" {
 		c.Name = fmt.Sprintf("Player-%03d", 100+rand.IntN(900))
 	}

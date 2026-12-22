@@ -32,7 +32,7 @@ func main() {
 	cfg.EnableUSDWorlds = true
 	cfg.ResolveRelativePaths(*cfgPath)
 
-	coreSrv := core.NewServer(cfg)
+	coreSrv := core.NewStandaloneServer(cfg)
 	subID, evCh := coreSrv.SubscribeEvents()
 	defer coreSrv.UnsubscribeEvents(subID)
 

@@ -99,7 +99,7 @@ jobs:
           go build -trimpath -ldflags="-H=windowsgui" -o "$out/vrm-server-ui.exe" ./src/server/cmd/desktop
           if ($LASTEXITCODE) { exit 1 }
           Copy-Item tools/world-toolkit -Destination $out -Recurse
-          Copy-Item README.server.md -Destination $out
+          Copy-Item README.server.md, moderation-licenses.txt -Destination $out
           Compress-Archive "$out/*" "packages/$env:PACKAGE.zip"
       - name: Build Unix CLI and GUI
         if: runner.os != 'Windows'
@@ -107,7 +107,7 @@ jobs:
         run: |
           mkdir packages
           bash scripts/build.sh --server-only
-          cp README.server.md bin/server/
+          cp README.server.md moderation-licenses.txt bin/server/
           test -x bin/server/vrm-server
           test -x bin/server/vrm-server-ui
           test -f bin/server/world-toolkit/README.md

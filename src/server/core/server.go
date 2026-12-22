@@ -14,6 +14,7 @@ import (
 	"time"
 
 	vrmcrypto "vrmlanserver/src/shared/crypto"
+	"vrmlanserver/src/shared/moderation"
 	"vrmlanserver/src/shared/protocol"
 )
 
@@ -26,7 +27,9 @@ type emptyRoomTimerEntry struct {
 
 // Server is the pure-Go core engine managing rooms, player sessions, crypto key distribution, and realtime relay.
 type Server struct {
-	cfg Config
+	browserPolicy *browserPolicy
+	policy        namePolicy
+	cfg           Config
 
 	serverPrivKey *ecdh.PrivateKey
 	serverPubKey  string
@@ -59,7 +62,15 @@ type Server struct {
 	coverStore  *CoverStore
 }
 
-func NewServer(cfg Config) *Server {
+// NewServer hosts an embedded session without standalone domain restrictions.
+func NewServer(cfg Config) *Server { return newServer(cfg, nil) }
+
+func NewStandaloneServer(cfg Config) *Server {
+	cfg.BrowserAccess.normalize()
+	return newServer(cfg, cfg.BrowserAccess.policy())
+}
+
+func newServer(cfg Config, policy *browserPolicy) *Server {
 	cfg.Normalize()
 	if !cfg.EnableUSDWorlds && cfg.DefaultRoomWorldType == protocol.WorldTypeUSD {
 		cfg.DefaultRoomWorldType = protocol.WorldTypeDefault
@@ -70,6 +81,7 @@ func NewServer(cfg Config) *Server {
 	priv, pub, _ := vrmcrypto.GenerateKeyPair()
 
 	s := &Server{
+		browserPolicy: policy,
 		cfg:           cfg,
 		serverPrivKey: priv,
 		serverPubKey:  pub,
@@ -81,6 +93,11 @@ func NewServer(cfg Config) *Server {
 		emptyTimers:   make(map[uint32]emptyRoomTimerEntry),
 		events:        newEventBus(),
 	}
+	s.policy.path = cfg.NamePolicyPath
+	// Load before restoring persisted names. Start checks configuration again before accepting traffic.
+	if _, err := s.policy.reload(); err != nil {
+		s.events.Publish(LevelWarn, "moderation", err.Error())
+	}
 	for _, u := range cfg.AdminUUIDs {
 		if norm := protocol.NormalizeUUID(u); norm != "" {
 			s.adminUUIDs[norm] = struct{}{}
@@ -88,7 +105,7 @@ func NewServer(cfg Config) *Server {
 	}
 	// Always register built-in XR World (Default 0 <-> XR 1) and built-in Public Lobby (Room 0).
 	s.worlds[protocol.BuiltInXRWorldID] = BuiltInXRWorldEntry(cfg.MaxPlayers, cfg.DefaultRoomLayout, cfg.DefaultRoundRadius)
-	lobby := newRoomWithRadius(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers, cfg.DefaultRoomLayout, cfg.DefaultRoomWorldType, cfg.DefaultRoundRadius)
+	lobby := newRoomWithRadius(protocol.LobbyRoomID, protocol.LobbyRoomName, cfg.MaxPlayers, cfg.DefaultRoomLayout, cfg.DefaultRoomWorldType, cfg.DefaultRoundRadius, s.browserPolicy)
 	lobby.SetWorldRef(protocol.BuiltInXRWorldID, protocol.BuiltInXRWorldName)
 	s.rooms[protocol.LobbyRoomID] = lobby
 
@@ -251,6 +268,12 @@ func (s *Server) loadPersistentRoomsOnInit() {
 
 func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
 	name := strings.TrimSpace(rc.Name)
+	if s.checkName(moderation.Room, name) != nil {
+		name = ""
+	}
+	if s.checkName(moderation.Nickname, rc.CreatorName) != nil {
+		rc.CreatorName = ""
+	}
 	maxPlayers := rc.MaxPlayers
 	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
 		maxPlayers = s.cfg.MaxPlayers
@@ -270,7 +293,7 @@ func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
 		if name == "" {
 			name = fmt.Sprintf("Room #%d", rc.RoomID)
 		}
-		room = newRoomWithRadius(rc.RoomID, name, maxPlayers, layout, protocol.WorldTypeDefault, radius)
+		room = newRoomWithRadius(rc.RoomID, name, maxPlayers, layout, protocol.WorldTypeDefault, radius, s.browserPolicy)
 		room.SetPersistent(true)
 		if rc.IsBuiltInDemo {
 			room.SetBuiltInDemo(true)
@@ -385,6 +408,9 @@ func (s *Server) applyPersistentRoomOnInit(rc PersistentRoomConfig) error {
 // CreatePersistentRoom creates a standalone persistent room (surviving empty-room reaping & restarts),
 // optionally backed by a registered WorldID or legacy USDZ world model and/or room cover image.
 func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomInfo, error) {
+	if err := s.checkName(moderation.Nickname, req.CreatorName); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	var linkedWorld *WorldEntry
 	if wid := strings.TrimSpace(req.WorldID); wid != "" {
 		s.mu.RLock()
@@ -464,6 +490,9 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 			name = fmt.Sprintf("Room #%d", id)
 		}
 	}
+	if err := s.checkName(moderation.Room, name); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	maxPlayers := req.MaxPlayers
 	if maxPlayers <= 0 && linkedWorld != nil && linkedWorld.DefaultMaxPlayers > 0 {
 		maxPlayers = linkedWorld.DefaultMaxPlayers
@@ -484,7 +513,7 @@ func (s *Server) CreatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 	}
 	radius = protocol.NormalizeRoundRadius(radius)
 
-	room := newRoomWithRadius(id, name, maxPlayers, layout, wt, radius)
+	room := newRoomWithRadius(id, name, maxPlayers, layout, wt, radius, s.browserPolicy)
 	if linkedWorld != nil {
 		room.SetWorldRef(linkedWorld.WorldID, linkedWorld.Name)
 	} else if wt != protocol.WorldTypeUSD {
@@ -634,6 +663,9 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 			name = room.Info().Name
 		}
 	}
+	if err := s.checkName(moderation.Room, name); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	maxPlayers := req.MaxPlayers
 	if maxPlayers <= 0 || maxPlayers > maxCap {
 		maxPlayers = maxCap
@@ -669,7 +701,9 @@ func (s *Server) UpdatePersistentRoom(req PersistentRoomConfig) (protocol.RoomIn
 				}
 				room.SetVisibility(vis, code)
 			} else {
-				room.SetVisibility(protocol.RoomVisibilityPublic, "")
+				if closed := room.SetVisibility(protocol.RoomVisibilityPublic, ""); closed != nil {
+					s.broadcastBrowserState(room, *closed)
+				}
 			}
 		}
 	}
@@ -777,6 +811,9 @@ func (s *Server) UpdateLocalClientRoom(
 			name = protocol.LobbyRoomName
 		}
 	}
+	if err := s.checkName(moderation.Room, name); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	maxPlayers := req.MaxPlayers
 	if maxPlayers <= 0 {
 		maxPlayers = curInfo.MaxPlayers
@@ -809,7 +846,9 @@ func (s *Server) UpdateLocalClientRoom(
 			}
 			room.SetVisibility(vis, code)
 		} else {
-			room.SetVisibility(protocol.RoomVisibilityPublic, "")
+			if closed := room.SetVisibility(protocol.RoomVisibilityPublic, ""); closed != nil {
+				s.broadcastBrowserState(room, *closed)
+			}
 		}
 	}
 	if updateCover {
@@ -1339,6 +1378,10 @@ func (s *Server) Start(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
+	if _, err := s.policy.reload(); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("moderation.json: %w", err)
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.running = true
@@ -1347,6 +1390,9 @@ func (s *Server) Start(ctx context.Context) error {
 
 	s.events.Publish(LevelInfo, "server", fmt.Sprintf("core engine started (%s, lobby max=%d, password=%v)",
 		s.cfg.ServerName, s.cfg.MaxPlayers, s.cfg.RoomPassword != ""))
+	if s.policy.path != "" {
+		go s.watchNamePolicy(runCtx)
+	}
 	go s.heartbeatLoop(runCtx)
 	return nil
 }
@@ -1501,6 +1547,9 @@ func (s *Server) CreateRoomWithOptions(
 	if trimmed == "" {
 		trimmed = fmt.Sprintf("Room #%d", s.nextRoomID.Load()+1)
 	}
+	if err := s.checkName(moderation.Room, trimmed); err != nil {
+		return protocol.RoomInfo{}, err
+	}
 	if maxPlayers <= 0 || maxPlayers > s.cfg.MaxPlayers {
 		maxPlayers = s.cfg.MaxPlayers
 	}
@@ -1523,7 +1572,7 @@ func (s *Server) CreateRoomWithOptions(
 		radius = protocol.NormalizeRoundRadius(*roundRadius[0])
 	}
 	id := s.nextRoomID.Add(1)
-	room := newRoomWithRadius(id, trimmed, maxPlayers, layout, wt, radius)
+	room := newRoomWithRadius(id, trimmed, maxPlayers, layout, wt, radius, s.browserPolicy)
 	room.SetWorldRef(protocol.BuiltInXRWorldID, protocol.BuiltInXRWorldName)
 
 	s.mu.Lock()
@@ -1552,6 +1601,13 @@ func (s *Server) RegisterPlayer(hello protocol.HelloData, sender Sender) (*Playe
 		}
 	}
 
+	hello.Name = strings.TrimSpace(hello.Name)
+	if hello.Name == "" {
+		hello.Name = "Player"
+	}
+	if err := s.checkName(moderation.Nickname, hello.Name); err != nil {
+		return nil, protocol.WelcomeData{}, err
+	}
 	socialMode := strings.EqualFold(strings.TrimSpace(hello.Mode), protocol.SessionModeSocial)
 
 	playerUUID := protocol.NormalizeUUID(hello.UUID)
@@ -2645,7 +2701,7 @@ func (s *Server) HandleTextMessage(playerID uint32, raw []byte) {
 		nextState, broadcast, err := room.ApplyBrowserControl(player, req)
 		if err != nil {
 			code := "INVALID_BROWSER_CONTROL"
-			if errors.Is(err, ErrInvalidBrowserURL) {
+			if errors.Is(err, ErrInvalidBrowserURL) || errors.Is(err, errBrowserSiteDenied) {
 				code = "INVALID_BROWSER_URL"
 			}
 			s.sendErrorSeq(player, env.Seq, code, err.Error())
@@ -2859,7 +2915,9 @@ func (s *Server) broadcastRoomWorldUpdated(room *Room, ev protocol.RoomWorldUpda
 
 func (s *Server) broadcastBrowserState(room *Room, st protocol.BrowserStateData) {
 	if out, err := protocol.MarshalEnvelope(protocol.TypeBrowserState, 0, st); err == nil {
-		s.broadcastText(room, out, 0)
+		for _, target := range room.browserTargets(st.Revision) {
+			s.sendText(target, out)
+		}
 	}
 }
 

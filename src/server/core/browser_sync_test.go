@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -177,7 +178,7 @@ func TestBrowserControlClaimTakeoverAndPlayback(t *testing.T) {
 func TestBrowserURLValidationAndTruncation(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AvatarCacheDir = t.TempDir()
-	srv := NewServer(cfg)
+	srv := NewStandaloneServer(cfg)
 
 	sA := &mockSender{}
 	pA, _, err := srv.RegisterPlayer(protocol.HelloData{
@@ -211,6 +212,14 @@ func TestBrowserURLValidationAndTruncation(t *testing.T) {
 		"about:blank",
 		"ftp://example.com/file.mp4",
 		"https://",
+		"https://www.bilibili.com.example.org/",
+		"https://fakebilibili.com/",
+		"https://www.bilibili.com@evil.example/",
+		"https://evil.example@www.bilibili.com/",
+		"https://mail.qq.com/",
+		"https://www.bilibili.com:8080/",
+		"http://127.0.0.1/",
+		"https://example.org/?site=www.bilibili.com",
 		"http://example.com/\r\nInjected",
 	}
 	for i, bad := range invalidURLs {
@@ -494,7 +503,7 @@ func TestPermanentRoomBrowserExpiresOnlyAfterContinuousVacancy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			const url = "https://example.org/watch"
+			const url = "https://v.qq.com/watch"
 			sendBrowserControl(t, srv, player.ID, 1, protocol.BrowserControlRequest{
 				Action: protocol.BrowserActionNavigate, URL: url, HasVideo: true, PositionSec: 15,
 			})
@@ -532,5 +541,84 @@ func TestPermanentRoomBrowserExpiresOnlyAfterContinuousVacancy(t *testing.T) {
 				t.Fatal("expiry must clear only the browser")
 			}
 		})
+	}
+}
+
+func TestPublicBrowserVisibilityAndControls(t *testing.T) {
+	room := newRoom(8, "Test", 4, protocol.RoomLayoutRound)
+	room.browserPolicy = BrowserAccess{Mode: BrowserWhitelist, Whitelist: DefaultBrowserWhitelist()}.policy()
+	player := &Player{ID: 1, Name: "Alice"}
+	for _, site := range []string{"https://LIVE.BILIBILI.COM:443/123", "https://v.qq.com/x", "http://www.iqiyi.com:80/", "https://v.youku.com/", "https://live.douyin.com/", "https://www.douyu.com/", "https://www.huya.com/"} {
+		if _, err := sanitizeBrowserURL(site, room.browserPolicy); err != nil {
+			t.Fatalf("%q: %v", site, err)
+		}
+	}
+	const allowed = "https://live.bilibili.com/123"
+	const external = "https://example.org/watch"
+	navigate := func(address string) protocol.BrowserStateData {
+		t.Helper()
+		state, changed, err := room.ApplyBrowserControl(player, protocol.BrowserControlRequest{Action: protocol.BrowserActionNavigate, URL: address})
+		if err != nil || !changed {
+			t.Fatalf("navigate %q: %v", address, err)
+		}
+		return state
+	}
+	initial := navigate(allowed)
+	for _, action := range []string{protocol.BrowserActionTakeControl, protocol.BrowserActionNavigate, protocol.BrowserActionPlay, protocol.BrowserActionPause, protocol.BrowserActionSeek, protocol.BrowserActionHeartbeat} {
+		_, changed, err := room.ApplyBrowserControl(player, protocol.BrowserControlRequest{Action: action, URL: external})
+		if err != errBrowserSiteDenied || changed || *room.BrowserStateSnapshot() != initial {
+			t.Errorf("unexpected state after %s: %v", action, err)
+		}
+	}
+	room.SetVisibility(protocol.RoomVisibilityPrivate, "123456")
+	if room.SetVisibility(protocol.RoomVisibilityPublic, "") != nil || room.BrowserStateSnapshot().URL != allowed {
+		t.Fatal("allowed URL should survive publication")
+	}
+	room.SetVisibility(protocol.RoomVisibilityPrivate, "123456")
+	private := navigate(external)
+	closed := room.SetVisibility(protocol.RoomVisibilityPublic, "")
+	if closed == nil || closed.Active || closed.URL != "" || closed.Revision <= private.Revision || room.BrowserStateSnapshot() != nil {
+		t.Fatal("private URL survived publication")
+	}
+}
+
+func TestStandaloneBrowserPolicy(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AvatarCacheDir = t.TempDir()
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg.BrowserAccess = BrowserAccess{Mode: BrowserBlacklist, Blacklist: []string{"Example.org"}, Whitelist: []string{"*.example.org"}}
+	if err := SaveConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadOrCreateConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(s *Server, site string, deny bool) {
+		t.Helper()
+		room := s.rooms[protocol.LobbyRoomID]
+		_, changed, err := room.ApplyBrowserControl(&Player{ID: 1}, protocol.BrowserControlRequest{Action: protocol.BrowserActionNavigate, URL: site})
+		if deny && (err != errBrowserSiteDenied || changed) || !deny && (err != nil || !changed) {
+			t.Fatalf("site %s, expected deny=%v, changed=%v, error=%v", site, deny, changed, err)
+		}
+	}
+	const site = "https://media.example.org/watch"
+	check(NewServer(cfg), site, false)
+	standalone := NewStandaloneServer(cfg)
+	check(standalone, site, true)
+	check(standalone, "https://EXAMPLE.org.:8443/", true)
+	check(standalone, "https://otherexample.org/", false)
+	cfg.BrowserAccess.Mode = BrowserWhitelist
+	standalone = NewStandaloneServer(cfg)
+	check(standalone, site, false)
+	check(standalone, "https://example.org/", true)
+	check(standalone, "https://www.bilibili.com/", true)
+	cfg.BrowserAccess.Whitelist = []string{}
+	check(NewStandaloneServer(cfg), site, true)
+	cfg.BrowserAccess.Mode = BrowserOff
+	check(NewStandaloneServer(cfg), site, false)
+	cfg.BrowserAccess.Blacklist = []string{"https://example.org/"}
+	if SaveConfig(path, cfg) == nil {
+		t.Fatal("accepted URL as hostname")
 	}
 }
