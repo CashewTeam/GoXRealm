@@ -21,7 +21,7 @@ func TestNamePolicyHotReload(t *testing.T) {
 	}
 	defer srv.Stop()
 	path := cfg.NamePolicyPath
-	if err := SaveNamePolicy(path, moderation.Lists{Blacklist: []string{"蓝莓", "Player"}, Whitelist: []string{"蓝莓影院"}}); err != nil {
+	if err := SaveNamePolicy(path, moderation.Lists{Blacklist: []string{"蓝莓", "蓝莓汽水", "Player"}, Whitelist: []string{"蓝莓影院"}}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(6 * time.Second)
@@ -31,7 +31,7 @@ func TestNamePolicyHotReload(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	for _, name := range []string{"蓝莓", ""} {
+	for _, name := range []string{"蓝莓", "LanMeiQiShui", "LMQS", ""} {
 		_, _, err := srv.RegisterPlayer(protocol.HelloData{ProtocolVersion: protocol.ProtocolVersion, Name: name}, &mockSender{})
 		if !errors.Is(err, moderation.ErrNickname) {
 			t.Fatalf("nickname %q: %v", name, err)
@@ -60,7 +60,7 @@ func TestNamePolicyHotReload(t *testing.T) {
 	if err := SaveNamePolicy(path, moderation.Lists{Blacklist: []string{}, Whitelist: []string{}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := srv.policy.reload(); err != nil || srv.checkName(moderation.Room, "蓝莓") != nil {
+	if _, err := srv.policy.reload(); err != nil || srv.checkName(moderation.Room, "蓝莓") != nil || srv.checkName(moderation.Room, "LMQS") != nil {
 		t.Fatal("could not reset policy")
 	}
 }

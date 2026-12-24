@@ -13,6 +13,7 @@ var packedDictionary []byte
 
 type dictionary struct {
 	exact   map[string]bool
+	aliases phoneticAliases
 	phrases []string
 }
 
@@ -21,11 +22,13 @@ var supplemental = sync.OnceValue(func() dictionary {
 	if err != nil {
 		panic("invalid embedded name dictionary: " + err.Error())
 	}
-	dict := dictionary{exact: make(map[string]bool)}
+	dict := dictionary{exact: make(map[string]bool), aliases: make(phoneticAliases)}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		if phrase, ok := strings.CutPrefix(line, "*"); ok {
 			dict.phrases = append(dict.phrases, phrase)
-		} else if line != "" {
+		} else if alias, ok := strings.CutPrefix(line, "@"); ok {
+			dict.aliases[alias] = true
+		} else if line != "" && !strings.HasPrefix(line, "!@") {
 			dict.exact[line] = true
 		}
 	}

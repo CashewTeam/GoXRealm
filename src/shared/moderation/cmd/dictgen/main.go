@@ -4,6 +4,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	swd "github.com/kirklin/go-swd"
 
 	"vrmlanserver/src/shared/moderation/internal/wordpack"
 )
@@ -31,6 +34,43 @@ func lines(data []byte) []string {
 	return strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n")
 }
 
+// Regenerate aliases from source entries on every merge, including deletions.
+func addSpellings(words map[string]bool) {
+	aliases := make(map[string]bool)
+	add := func(word string) {
+		full, initials := wordpack.Spellings(word)
+		if full == "" {
+			return
+		}
+		aliases["@"+full] = true
+		aliases["@"+initials] = true
+	}
+	for word := range words {
+		add(strings.TrimPrefix(word, "*"))
+	}
+	engine, err := swd.New(swd.WithMaxGap(1))
+	if err != nil {
+		log.Fatal(err)
+	}
+	for word := range engine.Words() {
+		for match := range engine.Matches(word) {
+			if match.Word == word && wordpack.BlockedMatch(match) {
+				add(wordpack.Compact(wordpack.Normalized(word)))
+				break
+			}
+		}
+	}
+	// Omit ambiguous generated abbreviations only. Literal dictionary rules and
+	// operator overrides remain authoritative.
+	for entry := range words {
+		if alias, ok := strings.CutPrefix(entry, "!@"); ok {
+			delete(aliases, "@"+alias)
+		}
+	}
+	fmt.Printf("%d phonetic aliases\n", len(aliases))
+	maps.Copy(words, aliases)
+}
+
 func main() {
 	out := flag.String("out", "src/shared/moderation/dictionary.bin", "destination")
 	merge := flag.Bool("merge", false, "retain current entries")
@@ -38,7 +78,7 @@ func main() {
 	numbers := flag.Bool("numbers", false, "include numeric entries, honoring the substring prefix")
 	fixtures := flag.Bool("fixtures", false, "pack test samples without normalization")
 	flag.Parse()
-	if flag.NArg() == 0 && (!*merge || *exclude == "") {
+	if flag.NArg() == 0 && !*merge {
 		log.Fatal("provide at least one input")
 	}
 	purpose := "names-v1"
@@ -55,11 +95,24 @@ func main() {
 			log.Fatal(err)
 		}
 		for _, s := range lines(data) {
-			words[s] = true
+			if *fixtures || !strings.HasPrefix(s, "@") {
+				words[s] = true
+			}
 		}
 	}
 	for _, path := range flag.Args() {
-		for _, raw := range lines(read(path)) {
+		var input []byte
+		if path == "-" {
+			// Allow an in-memory source without leaving a plaintext input file.
+			var err error
+			input, err = io.ReadAll(os.Stdin)
+			if err != nil {
+				log.Fatal(err)
+			}
+		} else {
+			input = read(path)
+		}
+		for _, raw := range lines(input) {
 			line := strings.TrimSpace(raw)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
@@ -75,7 +128,10 @@ func main() {
 			if !*numbers && strings.TrimFunc(key, unicode.IsDigit) == "" {
 				continue
 			}
-			if strings.HasPrefix(line, "*") {
+			switch {
+			case strings.HasPrefix(line, "!@"):
+				key = "!@" + key
+			case strings.HasPrefix(line, "*"):
 				key = "*" + key
 			}
 			words[key] = true
@@ -84,14 +140,21 @@ func main() {
 	if *exclude != "" {
 		for _, line := range lines(read(*exclude)) {
 			key := wordpack.Compact(wordpack.Normalized(line))
-			delete(words, key)
-			delete(words, "*"+key)
+			if strings.HasPrefix(strings.TrimSpace(line), "!@") {
+				delete(words, "!@"+key)
+			} else {
+				delete(words, key)
+				delete(words, "*"+key)
+			}
 		}
 	}
 	for word := range words {
 		if !*fixtures && strings.HasPrefix(word, "*") {
 			delete(words, word[1:])
 		}
+	}
+	if !*fixtures && len(words) > 0 {
+		addSpellings(words)
 	}
 	data := []byte(strings.Join(slices.Sorted(maps.Keys(words)), "\n"))
 	packed, err := wordpack.Encode(data, purpose)

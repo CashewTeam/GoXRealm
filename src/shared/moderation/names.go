@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	swd "github.com/kirklin/go-swd"
-	"github.com/mozillazg/go-pinyin"
 
 	"vrmlanserver/src/shared/moderation/internal/wordpack"
 )
@@ -31,15 +30,22 @@ var builtin = sync.OnceValue(func() *swd.Engine {
 	return engine
 })
 
-// Transliterate only for protected roles. Applying homophone matching to the
-// whole dictionary would reject many unrelated short names.
-func reserved(key string) bool {
-	args := pinyin.NewArgs()
-	args.Fallback = func(r rune, _ pinyin.Args) []string { return []string{string(r)} }
-	sound := strings.Join(pinyin.LazyPinyin(key, args), "")
-	return sound == "admin" || sound == "administrator" || sound == "system" ||
-		strings.Contains(sound, "guanliyuan") || strings.Contains(sound, "guanfangkefu") ||
-		strings.Contains(sound, "xitongtongzhi") || strings.Contains(sound, "goxrealmguanfang")
+var reservedInitials = phoneticAliases{"gly": true, "gfkf": true, "xttz": true}
+
+func reserved(folded string, phonetic phoneticName) bool {
+	sound := folded
+	if phonetic.mixedSound != "" {
+		sound = phonetic.mixedSound
+	} else if strings.ContainsFunc(folded, isHan) {
+		sound = transliterate(folded)
+	}
+	if sound == "admin" || sound == "administrator" || sound == "system" {
+		return true
+	}
+	sound = removeToneNumbers(sound)
+	return strings.Contains(sound, "guanliyuan") || strings.Contains(sound, "guanfangkefu") ||
+		strings.Contains(sound, "xitongtongzhi") || strings.Contains(sound, "goxrealmguanfang") ||
+		reservedInitials.matches(phonetic)
 }
 
 func Validate(kind Kind, name string) error { return (*Rules)(nil).Validate(kind, name) }
@@ -47,8 +53,9 @@ func Validate(kind Kind, name string) error { return (*Rules)(nil).Validate(kind
 // Rules are immutable after compilation. The allowlist exempts a whole name
 // from operator-defined rules only, never a substring of another name.
 type Rules struct {
-	deny  *swd.Engine
-	allow map[string]bool
+	deny    *swd.Engine
+	aliases phoneticAliases
+	allow   map[string]bool
 }
 
 type Lists struct {
@@ -57,7 +64,7 @@ type Lists struct {
 }
 
 func Compile(l Lists) (*Rules, error) {
-	r := &Rules{allow: make(map[string]bool)}
+	r := &Rules{allow: make(map[string]bool), aliases: make(phoneticAliases)}
 	words := make(map[string]swd.Category)
 	if len(l.Blacklist)+len(l.Whitelist) > 20000 {
 		return nil, errors.New("自定义词条总数不能超过 20000")
@@ -70,7 +77,12 @@ func Compile(l Lists) (*Rules, error) {
 		}
 	}
 	for _, word := range l.Blacklist {
-		words[wordpack.Compact(wordpack.Normalized(word))] = swd.Custom
+		key := wordpack.Compact(wordpack.Normalized(word))
+		words[key] = swd.Custom
+		if full, initials := wordpack.Spellings(key); full != "" {
+			r.aliases[full] = true
+			r.aliases[initials] = true
+		}
 	}
 	for _, word := range l.Whitelist {
 		r.allow[wordpack.Normalized(word)] = true
@@ -106,27 +118,30 @@ func (r *Rules) Validate(kind Kind, name string) error {
 	}
 	clean := wordpack.Normalized(name)
 	key := wordpack.Compact(clean)
-	if clean == "" || (kind == Nickname && reserved(key)) {
+	if clean == "" {
 		return invalid
 	}
 	for _, m := range builtin().MatchAll(key) {
-		if m.Risk == swd.RiskHigh {
-			return invalid
-		}
-		switch m.Label {
-		case swd.PoliticalFigure, swd.PoliticalEntity,
-			swd.SexualSuggestive, swd.SexualTerms,
-			swd.ViolentIncidents, swd.ContrabandEntity,
-			swd.InappropriateProfanity, swd.InappropriateOral, swd.InappropriateEthics,
-			swd.InappropriateSuperstition, swd.ReligionGeneral:
+		if wordpack.BlockedMatch(m) {
 			return invalid
 		}
 	}
-	if supplemental().matches(key) {
+	dict := supplemental()
+	if dict.matches(key) {
 		return invalid
 	}
-	if r != nil && r.deny != nil && !r.allow[clean] && r.deny.Detect(key) {
+	folded := foldTones(key)
+	phonetic := newPhoneticName(name, folded)
+	if kind == Nickname && reserved(folded, phonetic) {
 		return invalid
+	}
+	if dict.aliases.matches(phonetic) {
+		return invalid
+	}
+	if r != nil && r.deny != nil && !r.allow[clean] {
+		if r.deny.Detect(key) || r.aliases.matches(phonetic) {
+			return invalid
+		}
 	}
 	return nil
 }
